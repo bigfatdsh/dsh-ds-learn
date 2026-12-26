@@ -1,0 +1,1207 @@
+import React from 'react'
+import type {
+  ImportBatch, ImportCommitResult, ImportPreview, ImportProposalEdge, ImportProposalNode, ImportProposalQuestion,
+} from '../../shared/types.ts'
+import { api } from '../api.ts'
+import { useDsl } from '../app.tsx'
+import { Icon, type IconName } from '../icons.tsx'
+import { MathText, plainPreview } from '../math.tsx'
+import {
+  Badge, Button, Card, EmptyState, IconButton, InlineNotice, Modal, PageHeader, SectionHeader, Spinner, cx,
+} from '../ui.tsx'
+import importCss from './import.css'
+
+type ImportTab = 'file' | 'text' | 'link'
+type BadgeTone = NonNullable<React.ComponentProps<typeof Badge>['tone']>
+
+interface PreviewSelection {
+  questions: Set<string>
+  nodes: Set<string>
+  edges: Set<string>
+}
+
+const MAX_FILE_BYTES = 20 * 1024 * 1024
+const FILE_EXTENSIONS = ['docx', 'pdf', 'xlsx', 'csv', 'md', 'markdown', 'txt', 'json']
+const FILE_ACCEPT = FILE_EXTENSIONS.map(ext => `.${ext}`).join(',')
+const FILE_HINT = FILE_EXTENSIONS.map(ext => `.${ext}`).join('、')
+
+const TEXT_PLACEHOLDER = [
+  '1. 题干……',
+  'A. 选项一',
+  'B. 选项二',
+  'C. 选项三',
+  'D. 选项四',
+  '答案：B',
+  '解析：……',
+  '',
+  '2. 下一题……',
+].join('\n')
+
+const IMPORT_TABS: Array<{ id: ImportTab; label: string; hint: string; icon: IconName }> = [
+  { id: 'file', label: '文件', hint: 'Word、PDF、Excel、CSV、Markdown、TXT、JSON', icon: 'file' },
+  { id: 'text', label: '文本', hint: '粘贴题目、答案与解析', icon: 'edit' },
+  { id: 'link', label: '链接', hint: 'DeepSeek 分享链接', icon: 'link' },
+]
+
+const QUESTION_TYPE_LABEL: Record<string, string> = {
+  single: '单选', multiple: '多选', true_false: '判断', fill: '填空',
+  numeric: '数值', short: '简答', calculation: '计算', essay: '论述',
+}
+
+const NODE_KIND_LABEL: Record<string, string> = {
+  concept: '概念', mistake: '错因', technique: '方法', formula: '公式',
+  pitfall: '易错点', example: '例题', link: '关联', other: '其他',
+}
+
+const RELATION_LABEL: Record<string, string> = {
+  prerequisite: '前置', contains: '包含', related: '相关', contrast: '对比', applies: '应用',
+}
+
+const SOURCE_KIND_META: Record<string, { label: string; icon: IconName }> = {
+  file: { label: '文件', icon: 'file' },
+  share: { label: '分享链接', icon: 'link' },
+  text: { label: '粘贴文本', icon: 'edit' },
+}
+
+const BATCH_STATUS_META: Record<string, { label: string; tone: BadgeTone; icon: IconName }> = {
+  preview: { label: '预览 · 未确认', tone: 'warning', icon: 'clock' },
+  committed: { label: '已导入', tone: 'success', icon: 'check' },
+  undone: { label: '已撤销', tone: 'neutral', icon: 'undo' },
+  failed: { label: '失败', tone: 'error', icon: 'alert' },
+}
+
+function errorText(error: unknown, fallback: string): string {
+  const message = (error as { message?: unknown } | null | undefined)?.message
+  return typeof message === 'string' && message.trim() ? message : fallback
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
+function formatDateTime(iso?: string): string {
+  if (!iso) return ''
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+}
+
+function validateFile(file: File): string | null {
+  const lower = file.name.toLowerCase()
+  const dot = lower.lastIndexOf('.')
+  const ext = dot >= 0 ? lower.slice(dot + 1) : ''
+  if (!ext || !FILE_EXTENSIONS.includes(ext)) {
+    return `不支持这种文件格式。请选择 ${FILE_HINT} 文件。`
+  }
+  if (file.size > MAX_FILE_BYTES) {
+    return `文件大小 ${formatBytes(file.size)}，超过 20 MB 上限，请拆分后再导入。`
+  }
+  if (file.size === 0) return '这个文件是空的，请换一个文件。'
+  return null
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('读取本地文件失败，请重试。'))
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : ''
+      const comma = result.indexOf(',')
+      if (comma < 0) reject(new Error('读取本地文件失败，请重试。'))
+      else resolve(result.slice(comma + 1))
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
+function sourceKindMeta(kind: string): { label: string; icon: IconName } {
+  return SOURCE_KIND_META[kind] ?? { label: kind || '未知来源', icon: 'file' }
+}
+
+function engineMeta(engine: ImportPreview['engine']): { label: string; tone: BadgeTone; icon: IconName; title: string } {
+  if (engine === 'ai') {
+    return { label: 'AI 整理', tone: 'ai', icon: 'sparkles', title: '这份识别结果由 AI 整理生成。' }
+  }
+  if (engine === 'mixed') {
+    return { label: 'AI + 本地整理', tone: 'ai', icon: 'sparkles', title: '这份识别结果由 AI 与本地解析器共同生成。' }
+  }
+  return { label: '本地规则解析', tone: 'info', icon: 'file', title: '这份识别结果由本地规则解析生成，没有调用 AI。' }
+}
+
+function emptySelection(): PreviewSelection {
+  return { questions: new Set<string>(), nodes: new Set<string>(), edges: new Set<string>() }
+}
+
+function selectionFromPreview(preview: ImportPreview): PreviewSelection {
+  return {
+    questions: new Set(preview.questions.filter(item => item.selected !== false).map(item => item.key)),
+    nodes: new Set(preview.nodes.filter(item => item.selected !== false).map(item => item.key)),
+    edges: new Set(preview.edges.filter(item => item.selected !== false).map(item => item.key)),
+  }
+}
+
+function SelectAllCheck({ total, selected, label, onChange }: {
+  total: number; selected: number; label: string; onChange: (next: boolean) => void
+}) {
+  const ref = React.useRef<HTMLInputElement>(null)
+  const all = total > 0 && selected >= total
+  const some = selected > 0 && selected < total
+  React.useEffect(() => {
+    if (ref.current) ref.current.indeterminate = some
+  }, [some])
+  return (
+    <label className="dsl-check dsl-import-allcheck">
+      <input
+        ref={ref}
+        type="checkbox"
+        checked={all}
+        disabled={total === 0}
+        onChange={event => onChange(event.target.checked)}
+        aria-label={all ? `取消全选${label}` : `全选${label}`}
+      />
+      <span>{all ? '取消全选' : '全选'}</span>
+    </label>
+  )
+}
+
+function PrefixBadge({ children, tone = 'info' }: { children: React.ReactNode; tone?: BadgeTone }) {
+  return <Badge tone={tone}>{children}</Badge>
+}
+
+function PreviewBody({ preview, selection, onChange }: {
+  preview: ImportPreview
+  selection: PreviewSelection
+  onChange: (next: PreviewSelection) => void
+}) {
+  const engine = engineMeta(preview.engine)
+  const kind = sourceKindMeta(preview.sourceKind)
+  const qTotal = preview.questions.length
+  const nTotal = preview.nodes.length
+  const eTotal = preview.edges.length
+  const nodeTitles = new Map<string, string>(preview.nodes.map(node => [node.key, node.title || node.key] as [string, string]))
+
+  const withGroup = (group: keyof PreviewSelection, value: Set<string>): PreviewSelection => {
+    if (group === 'questions') return { ...selection, questions: value }
+    if (group === 'nodes') return { ...selection, nodes: value }
+    return { ...selection, edges: value }
+  }
+  const toggleOne = (group: keyof PreviewSelection, key: string, checked: boolean) => {
+    const next = new Set(selection[group])
+    if (checked) next.add(key)
+    else next.delete(key)
+    onChange(withGroup(group, next))
+  }
+  const setAll = (group: keyof PreviewSelection, keys: string[], checked: boolean) => {
+    onChange(withGroup(group, new Set(checked ? keys : [])))
+  }
+
+  return (
+    <div className="dsl-import-preview">
+      <div className="dsl-import-preview-summary">
+        <div className="dsl-import-preview-badges">
+          <Badge tone="info" icon={kind.icon}>{kind.label}</Badge>
+          <Badge tone={engine.tone} icon={engine.icon} title={engine.title}>{engine.label}</Badge>
+        </div>
+        <p className="dsl-import-preview-summary-text">
+          {preview.summary || `识别 ${qTotal} 道题、${nTotal} 个知识点、${eTotal} 条关系。`}
+        </p>
+        <p className="dsl-import-preview-tip">
+          核对下面的识别结果，取消勾选不想导入的条目。确认前不会写入题库；关闭弹窗后可用页面上的「继续核对」回来。
+        </p>
+      </div>
+
+      {preview.warnings.length > 0 ? (
+        <InlineNotice tone="warn">
+          <ul className="dsl-import-warn-list">
+            {preview.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+          </ul>
+        </InlineNotice>
+      ) : null}
+
+      {preview.textPreview ? (
+        <details className="dsl-import-origin">
+          <summary>查看原文片段<span className="dsl-import-origin-meta">前 {preview.textPreview.length} 个字符</span></summary>
+          <pre className="dsl-import-origin-pre">{preview.textPreview}</pre>
+        </details>
+      ) : null}
+
+      <section className="dsl-import-pick-section" aria-labelledby="dsl-import-pick-q-title">
+        <div className="dsl-import-pick-head">
+          <div className="dsl-import-pick-heading">
+            <h3 id="dsl-import-pick-q-title" className="dsl-import-pick-title">题目<span className="dsl-import-pick-total">{qTotal}</span></h3>
+            <span className="dsl-import-pick-count">已选 {selection.questions.size} / {qTotal}</span>
+          </div>
+          {qTotal > 0 ? (
+            <SelectAllCheck
+              total={qTotal}
+              selected={selection.questions.size}
+              label="题目"
+              onChange={checked => setAll('questions', preview.questions.map(item => item.key), checked)}
+            />
+          ) : null}
+        </div>
+        {qTotal === 0 ? (
+          <p className="dsl-import-pick-empty">没有识别到题目。可以补充「答案：」「解析：」后重新解析，或改用其他导入方式。</p>
+        ) : (
+          <div className="dsl-import-picks">
+            {preview.questions.map((question, index) => (
+              <QuestionPick
+                key={`${question.key}-${index}`}
+                question={question}
+                checked={selection.questions.has(question.key)}
+                onToggle={checked => toggleOne('questions', question.key, checked)}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="dsl-import-pick-section" aria-labelledby="dsl-import-pick-n-title">
+        <div className="dsl-import-pick-head">
+          <div className="dsl-import-pick-heading">
+            <h3 id="dsl-import-pick-n-title" className="dsl-import-pick-title">知识点<span className="dsl-import-pick-total">{nTotal}</span></h3>
+            <span className="dsl-import-pick-count">已选 {selection.nodes.size} / {nTotal}</span>
+          </div>
+          {nTotal > 0 ? (
+            <SelectAllCheck
+              total={nTotal}
+              selected={selection.nodes.size}
+              label="知识点"
+              onChange={checked => setAll('nodes', preview.nodes.map(item => item.key), checked)}
+            />
+          ) : null}
+        </div>
+        {nTotal === 0 ? (
+          <p className="dsl-import-pick-empty">没有识别到知识点。题目仍可单独导入，也可以给文本加上「## 知识点标题」后重新解析。</p>
+        ) : (
+          <div className="dsl-import-picks">
+            {preview.nodes.map((node, index) => (
+              <NodePick
+                key={`${node.key}-${index}`}
+                node={node}
+                checked={selection.nodes.has(node.key)}
+                onToggle={checked => toggleOne('nodes', node.key, checked)}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="dsl-import-pick-section" aria-labelledby="dsl-import-pick-e-title">
+        <div className="dsl-import-pick-head">
+          <div className="dsl-import-pick-heading">
+            <h3 id="dsl-import-pick-e-title" className="dsl-import-pick-title">关系<span className="dsl-import-pick-total">{eTotal}</span></h3>
+            <span className="dsl-import-pick-count">已选 {selection.edges.size} / {eTotal}</span>
+          </div>
+          {eTotal > 0 ? (
+            <SelectAllCheck
+              total={eTotal}
+              selected={selection.edges.size}
+              label="关系"
+              onChange={checked => setAll('edges', preview.edges.map(item => item.key), checked)}
+            />
+          ) : null}
+        </div>
+        {eTotal > 0 ? <p className="dsl-import-pick-note">关系需要两端知识点都被勾选才会写入知识树；取消其中一端，关系会自动跳过。</p> : null}
+        {eTotal === 0 ? (
+          <p className="dsl-import-pick-empty">没有识别到知识点之间的关系。</p>
+        ) : (
+          <div className="dsl-import-picks">
+            {preview.edges.map((edge, index) => (
+              <EdgePick
+                key={`${edge.key}-${index}`}
+                edge={edge}
+                fromTitle={nodeTitles.get(edge.fromKey) ?? edge.fromKey}
+                toTitle={nodeTitles.get(edge.toKey) ?? edge.toKey}
+                checked={selection.edges.has(edge.key)}
+                onToggle={checked => toggleOne('edges', edge.key, checked)}
+              />
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
+function QuestionPick({ question, checked, onToggle }: {
+  question: ImportProposalQuestion; checked: boolean; onToggle: (checked: boolean) => void
+}) {
+  const typeLabel = QUESTION_TYPE_LABEL[String(question.type ?? '')] ?? '题目'
+  return (
+    <label className={cx('dsl-import-pick', checked && 'is-checked')}>
+      <input
+        type="checkbox"
+        className="dsl-import-pick-check"
+        checked={checked}
+        onChange={event => onToggle(event.target.checked)}
+        aria-label={`选择题目 ${question.key}`}
+      />
+      <div className="dsl-import-pick-body">
+        <div className="dsl-import-pick-meta">
+          <span className="dsl-import-key dsl-mono">{question.key}</span>
+          <Badge tone="info">{typeLabel}</Badge>
+          {typeof question.confidence === 'number' ? (
+            <span className={cx('dsl-import-confidence', question.confidence < 0.6 && 'is-low')}>
+              置信度 {Math.round(question.confidence * 100)}%
+            </span>
+          ) : null}
+          {question.warning ? <Badge tone="warning" icon="alert">待检查</Badge> : null}
+        </div>
+        <div className="dsl-import-q-stem">
+          <MathText text={question.content || '（题干为空）'} />
+        </div>
+        {question.options && question.options.length > 0 ? (
+          <ul className="dsl-import-options" aria-label="选项">
+            {question.options.map(option => (
+              <li key={option.key} className="dsl-import-option">
+                <span className="dsl-import-option-key dsl-mono">{option.key}</span>
+                <span className="dsl-import-option-text">{option.text}</span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        <div className="dsl-import-answers">
+          <div className={cx('dsl-import-answer-row', !question.answerText && 'is-missing')}>
+            <span className="dsl-import-answer-label">答案</span>
+            <span className="dsl-import-answer-value">
+              {question.answerText ? plainPreview(question.answerText, 120) : '未识别到明确答案'}
+            </span>
+          </div>
+          {question.explanation ? (
+            <div className="dsl-import-answer-row">
+              <span className="dsl-import-answer-label">解析</span>
+              <span className="dsl-import-answer-value">{plainPreview(question.explanation, 150)}</span>
+            </div>
+          ) : null}
+        </div>
+        {question.warning ? (
+          <div className="dsl-import-pick-warning">
+            <Icon name="alert" size={13} />
+            <span>{question.warning}</span>
+          </div>
+        ) : null}
+      </div>
+    </label>
+  )
+}
+
+function NodePick({ node, checked, onToggle }: {
+  node: ImportProposalNode; checked: boolean; onToggle: (checked: boolean) => void
+}) {
+  const kindLabel = NODE_KIND_LABEL[String(node.kind ?? '')] ?? '知识点'
+  return (
+    <label className={cx('dsl-import-pick', checked && 'is-checked')}>
+      <input
+        type="checkbox"
+        className="dsl-import-pick-check"
+        checked={checked}
+        onChange={event => onToggle(event.target.checked)}
+        aria-label={`选择知识点 ${node.title || node.key}`}
+      />
+      <div className="dsl-import-pick-body">
+        <div className="dsl-import-pick-meta">
+          <span className="dsl-import-key dsl-mono">{node.key}</span>
+          <Badge tone="accent">{kindLabel}</Badge>
+          {typeof node.confidence === 'number' ? (
+            <span className={cx('dsl-import-confidence', node.confidence < 0.6 && 'is-low')}>
+              置信度 {Math.round(node.confidence * 100)}%
+            </span>
+          ) : null}
+        </div>
+        <div className="dsl-import-node-title">{node.title || '（未命名知识点）'}</div>
+        {node.summary ? <div className="dsl-import-node-summary">{plainPreview(node.summary, 180)}</div> : null}
+      </div>
+    </label>
+  )
+}
+
+function EdgePick({ edge, fromTitle, toTitle, checked, onToggle }: {
+  edge: ImportProposalEdge; fromTitle: string; toTitle: string; checked: boolean; onToggle: (checked: boolean) => void
+}) {
+  const relationLabel = RELATION_LABEL[String(edge.relation ?? '')] ?? String(edge.relation || '关联')
+  return (
+    <label className={cx('dsl-import-pick', checked && 'is-checked')}>
+      <input
+        type="checkbox"
+        className="dsl-import-pick-check"
+        checked={checked}
+        onChange={event => onToggle(event.target.checked)}
+        aria-label={`选择关系 ${edge.key}`}
+      />
+      <div className="dsl-import-pick-body">
+        <div className="dsl-import-edge-line">
+          <span className="dsl-import-key dsl-mono">{edge.key}</span>
+          <span className="dsl-import-edge-node" title={`知识点 key：${edge.fromKey}`}>{fromTitle}</span>
+          <span className="dsl-import-edge-arrow" aria-hidden="true"><Icon name="arrowRight" size={14} /></span>
+          <span className="dsl-import-edge-node" title={`知识点 key：${edge.toKey}`}>{toTitle}</span>
+          <Badge tone="info">{relationLabel}</Badge>
+        </div>
+      </div>
+    </label>
+  )
+}
+
+function BatchRow({ batch, onUndo }: { batch: ImportBatch; onUndo: (batch: ImportBatch) => void }) {
+  const kind = sourceKindMeta(batch.sourceKind)
+  const status = BATCH_STATUS_META[batch.status] ?? { label: batch.status || '未知状态', tone: 'neutral' as BadgeTone, icon: 'info' as IconName }
+  const counts = batch.counts
+  return (
+    <article className={cx('dsl-import-batch', `is-${batch.status}`)}>
+      <span className="dsl-import-batch-icon" aria-hidden="true"><Icon name={kind.icon} size={18} /></span>
+      <div className="dsl-import-batch-main">
+        <div className="dsl-import-batch-titleline">
+          <h3 className="dsl-import-batch-name" title={batch.sourceName}>{batch.sourceName || '未命名资料'}</h3>
+          <PrefixBadge>{kind.label}</PrefixBadge>
+          <Badge tone={status.tone} icon={status.icon}>{status.label}</Badge>
+        </div>
+        <p className="dsl-import-batch-summary">{batch.summary || '（没有摘要）'}</p>
+        <div className="dsl-import-batch-meta">
+          <span className="dsl-import-batch-date"><Icon name="clock" size={13} /> {formatDateTime(batch.createdAt) || '时间未知'}</span>
+          {counts ? (
+            <span className="dsl-import-counts">
+              <span><b>{counts.questions}</b> 题</span>
+              <span><b>{counts.nodes}</b> 个知识点</span>
+              <span><b>{counts.edges}</b> 条关系</span>
+            </span>
+          ) : (
+            <span>尚未入库</span>
+          )}
+        </div>
+      </div>
+      <div className="dsl-import-batch-action">
+        {batch.status === 'committed' ? (
+          <Button variant="secondary" size="sm" icon="undo" onClick={() => onUndo(batch)}>撤销</Button>
+        ) : null}
+      </div>
+    </article>
+  )
+}
+
+export function ImportPage() {
+  const dsl = useDsl()
+  const { activeSpace, refreshKey, invalidate, toast, navigate } = dsl
+
+  const [tab, setTab] = React.useState<ImportTab>('file')
+  const [file, setFile] = React.useState<File | null>(null)
+  const [dragOver, setDragOver] = React.useState(false)
+  const [text, setText] = React.useState('')
+  const [link, setLink] = React.useState('')
+  const [entryError, setEntryError] = React.useState<string | null>(null)
+  const [entryNotice, setEntryNotice] = React.useState<string | null>(null)
+  const [busy, setBusy] = React.useState<ImportTab | null>(null)
+  const [busyLabel, setBusyLabel] = React.useState('')
+
+  const [preview, setPreview] = React.useState<ImportPreview | null>(null)
+  const [previewOpen, setPreviewOpen] = React.useState(false)
+  const [selection, setSelection] = React.useState<PreviewSelection>(() => emptySelection())
+  const [committing, setCommitting] = React.useState(false)
+  const [commitError, setCommitError] = React.useState<string | null>(null)
+
+  const [batches, setBatches] = React.useState<ImportBatch[]>([])
+  const [batchesLoading, setBatchesLoading] = React.useState(true)
+  const [batchesError, setBatchesError] = React.useState<string | null>(null)
+
+  const [undoTarget, setUndoTarget] = React.useState<ImportBatch | null>(null)
+  const [undoError, setUndoError] = React.useState<string | null>(null)
+  const [undoing, setUndoing] = React.useState(false)
+
+  const [lastResult, setLastResult] = React.useState<ImportCommitResult | null>(null)
+
+  const fileInputRef = React.useRef<HTMLInputElement>(null)
+  const dropzoneRef = React.useRef<HTMLDivElement>(null)
+  const resultRef = React.useRef<HTMLDivElement>(null)
+  const spaceIdRef = React.useRef(activeSpace.id)
+  const previewSeqRef = React.useRef(0)
+  const listSeqRef = React.useRef(0)
+  spaceIdRef.current = activeSpace.id
+
+  // Switching learning space: drop every transient UI state so nothing from the previous space leaks in.
+  React.useEffect(() => {
+    previewSeqRef.current += 1
+    listSeqRef.current += 1
+    setDragOver(false)
+    setEntryError(null)
+    setEntryNotice(null)
+    setFile(null)
+    setText('')
+    setLink('')
+    setBusy(null)
+    setBusyLabel('')
+    setPreview(null)
+    setPreviewOpen(false)
+    setSelection(emptySelection())
+    setCommitError(null)
+    setCommitting(false)
+    setUndoTarget(null)
+    setUndoError(null)
+    setUndoing(false)
+    setLastResult(null)
+    setBatches([])
+    setBatchesError(null)
+    setBatchesLoading(true)
+  }, [activeSpace.id])
+
+  const loadBatches = React.useCallback(async () => {
+    const seq = ++listSeqRef.current
+    setBatchesLoading(true)
+    setBatchesError(null)
+    try {
+      const list = await api.listImports(activeSpace.id)
+      if (seq !== listSeqRef.current) return
+      setBatches(Array.isArray(list) ? list : [])
+    } catch (error) {
+      if (seq !== listSeqRef.current) return
+      setBatchesError(errorText(error, '加载导入记录失败，请重试。'))
+    } finally {
+      if (seq === listSeqRef.current) setBatchesLoading(false)
+    }
+  }, [activeSpace.id])
+
+  React.useEffect(() => { void loadBatches() }, [loadBatches, refreshKey])
+
+  React.useEffect(() => {
+    if (lastResult) resultRef.current?.focus({ preventScroll: true })
+  }, [lastResult])
+
+  const openPreviewFrom = (next: ImportPreview) => {
+    setPreview(next)
+    setSelection(selectionFromPreview(next))
+    setCommitError(null)
+    setPreviewOpen(true)
+  }
+
+  const changeTab = (next: ImportTab) => {
+    if (busy && next !== tab) return
+    setTab(next)
+    setEntryError(null)
+    setEntryNotice(null)
+    setDragOver(false)
+  }
+
+  const onTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (busy) return
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % IMPORT_TABS.length
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + IMPORT_TABS.length) % IMPORT_TABS.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = IMPORT_TABS.length - 1
+    if (nextIndex === null) return
+    event.preventDefault()
+    const next = IMPORT_TABS[nextIndex]!
+    changeTab(next.id)
+    window.requestAnimationFrame(() => document.getElementById(`dsl-import-tab-${next.id}`)?.focus())
+  }
+
+  // ── file entry ────────────────────────────────────────────────────────────
+  const openFilePicker = () => {
+    if (busy) return
+    fileInputRef.current?.click()
+  }
+
+  const acceptPickedFile = (picked: File, count: number) => {
+    setEntryError(null)
+    setEntryNotice(null)
+    const problem = validateFile(picked)
+    if (problem) {
+      setFile(null)
+      setEntryError(problem)
+      return
+    }
+    setFile(picked)
+    if (count > 1) setEntryNotice(`一次只处理一个文件，已选择「${picked.name}」。其余 ${count - 1} 个文件请分批导入。`)
+  }
+
+  const onPickFile = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files
+    const picked = files && files.length > 0 ? files[0]! : null
+    const count = files ? files.length : 0
+    event.target.value = ''
+    if (picked) acceptPickedFile(picked, count)
+  }
+
+  const onDropzoneKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    event.preventDefault()
+    openFilePicker()
+  }
+
+  const onDropzoneDragEnter = (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    if (!busy) setDragOver(true)
+  }
+
+  const onDropzoneDragOver = (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    if (busy) return
+    event.dataTransfer.dropEffect = 'copy'
+    if (!dragOver) setDragOver(true)
+  }
+
+  const onDropzoneDragLeave = (event: React.DragEvent<HTMLDivElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+    setDragOver(false)
+  }
+
+  const onDropzoneDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    setDragOver(false)
+    if (busy) return
+    const files = event.dataTransfer.files
+    if (!files || files.length === 0) return
+    acceptPickedFile(files[0]!, files.length)
+  }
+
+  const startFilePreview = async () => {
+    if (busy) return
+    if (!file) {
+      setEntryError('请先选择要导入的文件。')
+      return
+    }
+    const problem = validateFile(file)
+    if (problem) {
+      setEntryError(problem)
+      setEntryNotice(null)
+      return
+    }
+    const current = file
+    const seq = ++previewSeqRef.current
+    const requestSpaceId = spaceIdRef.current
+    setEntryError(null)
+    setEntryNotice(null)
+    setBusy('file')
+    setBusyLabel('正在读取文件…')
+    let base64: string
+    try {
+      base64 = await readFileAsBase64(current)
+    } catch (error) {
+      if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
+        setEntryError(errorText(error, '读取本地文件失败，请重试。'))
+        setBusy(null)
+        setBusyLabel('')
+      }
+      return
+    }
+    if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+    setBusyLabel('正在解析文档…')
+    try {
+      const next = await api.previewImport(requestSpaceId, { fileName: current.name, mime: current.type || '', base64 })
+      if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      openPreviewFrom(next)
+    } catch (error) {
+      if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
+        setEntryError(errorText(error, '文档解析失败，请重试。'))
+      }
+    } finally {
+      if (seq === previewSeqRef.current) {
+        setBusy(null)
+        setBusyLabel('')
+      }
+    }
+  }
+
+  // ── text / link entries ───────────────────────────────────────────────────
+  const requestPreview = async (
+    kind: 'text' | 'link',
+    label: string,
+    load: (spaceId: string) => Promise<ImportPreview>,
+  ): Promise<void> => {
+    const seq = ++previewSeqRef.current
+    const requestSpaceId = spaceIdRef.current
+    setEntryError(null)
+    setEntryNotice(null)
+    setBusy(kind)
+    setBusyLabel(label)
+    try {
+      const next = await load(requestSpaceId)
+      if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      openPreviewFrom(next)
+    } catch (error) {
+      if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
+        setEntryError(errorText(error, kind === 'link' ? '分享链接分析失败，请重试或改用粘贴正文。' : '解析失败，请重试。'))
+      }
+    } finally {
+      if (seq === previewSeqRef.current) {
+        setBusy(null)
+        setBusyLabel('')
+      }
+    }
+  }
+
+  const startTextPreview = async () => {
+    if (busy) return
+    const value = text.trim()
+    if (!value) {
+      setEntryError('请先粘贴要解析的题目或笔记。')
+      return
+    }
+    await requestPreview('text', '正在解析文本…', spaceId => api.previewImport(spaceId, { text: value, fileName: '粘贴的文本' }))
+  }
+
+  const startLinkPreview = async () => {
+    if (busy) return
+    const value = link.trim()
+    if (!value) {
+      setEntryError('请先输入分享链接。')
+      return
+    }
+    let valid = false
+    try { valid = new URL(value).protocol === 'https:' } catch { valid = false }
+    if (!valid) {
+      setEntryError('请输入以 https:// 开头的完整分享链接，例如 https://chat.deepseek.com/share/…。')
+      return
+    }
+    await requestPreview('link', '正在分析分享链接…（可能需要几秒）', spaceId => api.previewImport(spaceId, { url: value }))
+  }
+
+  // ── preview modal actions ─────────────────────────────────────────────────
+  const closePreview = () => {
+    if (committing) return
+    setPreviewOpen(false)
+    setCommitError(null)
+  }
+
+  const selectedTotal = selection.questions.size + selection.nodes.size + selection.edges.size
+
+  const confirmImport = async () => {
+    if (!preview || committing) return
+    const questions = preview.questions.filter(item => selection.questions.has(item.key)).map(item => item.key)
+    const nodes = preview.nodes.filter(item => selection.nodes.has(item.key)).map(item => item.key)
+    const edges = preview.edges.filter(item => selection.edges.has(item.key)).map(item => item.key)
+    if (questions.length + nodes.length + edges.length === 0) {
+      setCommitError('至少选择 1 项后才能确认导入。')
+      return
+    }
+    const requestSpaceId = spaceIdRef.current
+    const sourceKind = preview.sourceKind
+    const batchId = preview.batchId
+    setCommitting(true)
+    setCommitError(null)
+    try {
+      const result = await api.commitImport(requestSpaceId, batchId, { questions, nodes, edges })
+      if (spaceIdRef.current !== requestSpaceId) return
+      const created = result.created ?? { questions: [], nodes: [], edges: [], duplicates: 0 }
+      const duplicateText = created.duplicates > 0 ? `跳过 ${created.duplicates} 项重复` : '没有重复项'
+      setPreviewOpen(false)
+      setPreview(null)
+      setSelection(emptySelection())
+      setLastResult(result)
+      if (sourceKind === 'file') setFile(null)
+      else if (sourceKind === 'share') setLink('')
+      else setText('')
+      toast(
+        `已导入：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系，${duplicateText}。`,
+        'success',
+      )
+      setBatches(prev => (
+        prev.some(item => item.id === result.batch.id)
+          ? prev.map(item => (item.id === result.batch.id ? result.batch : item))
+          : [result.batch, ...prev]
+      ))
+      invalidate()
+    } catch (error) {
+      if (spaceIdRef.current === requestSpaceId) {
+        setCommitError(errorText(error, '确认导入失败，请重试。'))
+      }
+    } finally {
+      if (spaceIdRef.current === requestSpaceId) setCommitting(false)
+    }
+  }
+
+  // ── undo ──────────────────────────────────────────────────────────────────
+  const requestUndo = (batch: ImportBatch) => {
+    setUndoTarget(batch)
+    setUndoError(null)
+  }
+
+  const closeUndo = () => {
+    if (undoing) return
+    setUndoTarget(null)
+    setUndoError(null)
+  }
+
+  const confirmUndo = async () => {
+    if (!undoTarget || undoing) return
+    const target = undoTarget
+    const requestSpaceId = spaceIdRef.current
+    setUndoing(true)
+    setUndoError(null)
+    try {
+      await api.undoImport(requestSpaceId, target.id)
+      if (spaceIdRef.current !== requestSpaceId) return
+      setUndoTarget(null)
+      setUndoError(null)
+      setLastResult(prev => (prev && prev.batch.id === target.id ? null : prev))
+      setBatches(prev => prev.map(item => (item.id === target.id ? { ...item, status: 'undone' as const } : item)))
+      toast('已撤销这次导入。', 'success')
+      invalidate()
+    } catch (error) {
+      if (spaceIdRef.current === requestSpaceId) {
+        setUndoError(errorText(error, '撤销失败，请重试。'))
+      }
+    } finally {
+      if (spaceIdRef.current === requestSpaceId) setUndoing(false)
+    }
+  }
+
+  const focusDropzone = () => {
+    changeTab('file')
+    window.setTimeout(() => dropzoneRef.current?.focus(), 0)
+  }
+
+  const pendingPreview = preview && !previewOpen ? preview : null
+  const liveText = busy
+    ? busyLabel
+    : preview && previewOpen
+      ? `识别完成，共 ${preview.questions.length} 道题、${preview.nodes.length} 个知识点、${preview.edges.length} 条关系。请在弹窗中核对。`
+      : pendingPreview
+        ? '还有一份识别结果等待确认。'
+        : ''
+
+  const previewEngine = preview ? engineMeta(preview.engine) : null
+
+  return (
+    <>
+      <style>{importCss}</style>
+      <div className="dsl-import-page">
+        <PageHeader
+          eyebrow="IMPORT"
+          title="导入中心"
+          description="支持 Word、PDF、Excel、CSV、Markdown、TXT、粘贴文本与 DeepSeek 分享链接。先预览、再入库，导入后仍可撤销；资料只进入当前学习区。"
+          actions={<IconButton icon="refresh" label="刷新" loading={batchesLoading} onClick={() => void loadBatches()} />}
+        />
+
+        <div className="dsl-import-sr" role="status" aria-live="polite">{liveText}</div>
+
+        <div className="dsl-import-content">
+          {lastResult ? (
+            <div ref={resultRef} className="dsl-import-result" tabIndex={-1} aria-live="polite">
+              <InlineNotice
+                tone="success"
+                icon="check"
+                action={(
+                  <div className="dsl-import-result-actions">
+                    <Button size="sm" variant="secondary" onClick={() => navigate('bank')}>去题库</Button>
+                    <Button size="sm" variant="secondary" onClick={() => navigate('graph')}>看知识树</Button>
+                    <IconButton icon="close" label="关闭导入结果提示" size="sm" onClick={() => setLastResult(null)} />
+                  </div>
+                )}
+              >
+                <b>导入完成。</b>新增 {lastResult.created.questions.length} 题、{lastResult.created.nodes.length} 个知识点、{lastResult.created.edges.length} 条关系；
+                {lastResult.created.duplicates > 0 ? `跳过 ${lastResult.created.duplicates} 项重复。` : '没有重复项。'}
+              </InlineNotice>
+            </div>
+          ) : null}
+
+          {pendingPreview ? (
+            <div className="dsl-import-pending">
+              <InlineNotice
+                tone="info"
+                icon="file"
+                action={<Button size="sm" variant="primary" icon="eye" disabled={busy !== null} onClick={() => setPreviewOpen(true)}>继续核对</Button>}
+              >
+                <b>还有一份识别结果等你确认：</b>「{pendingPreview.sourceName}」· {pendingPreview.questions.length} 题 · {pendingPreview.nodes.length} 个知识点 · {pendingPreview.edges.length} 条关系。
+                未确认前不会写入题库；该批次会以「预览 · 未确认」保留在“最近导入”里。
+              </InlineNotice>
+            </div>
+          ) : null}
+
+          <section className="dsl-import-entry" aria-label="导入方式">
+            <div className="dsl-import-methods" role="tablist" aria-label="导入方式">
+              {IMPORT_TABS.map((item, index) => {
+                const active = tab === item.id
+                return (
+                  <button
+                    key={item.id}
+                    id={`dsl-import-tab-${item.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    aria-controls="dsl-import-panel"
+                    tabIndex={active ? 0 : -1}
+                    disabled={busy !== null && !active}
+                    className={cx('dsl-import-method', active && 'is-active')}
+                    onClick={() => changeTab(item.id)}
+                    onKeyDown={event => onTabKeyDown(event, index)}
+                  >
+                    <span className="dsl-import-method-icon" aria-hidden="true"><Icon name={item.icon} size={19} /></span>
+                    <span className="dsl-import-method-text">
+                      <span className="dsl-import-method-title">{item.label}</span>
+                      <span className="dsl-import-method-hint">{item.hint}</span>
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <Card className="dsl-import-panel" role="tabpanel" id="dsl-import-panel" aria-labelledby={`dsl-import-tab-${tab}`}>
+              {tab === 'file' ? (
+                <>
+                  <div
+                    ref={dropzoneRef}
+                    className={cx('dsl-import-dropzone', dragOver && 'is-dragover', busy === 'file' && 'is-busy')}
+                    role="button"
+                    tabIndex={0}
+                    aria-label="选择要导入的文件"
+                    aria-disabled={busy !== null}
+                    onClick={openFilePicker}
+                    onKeyDown={onDropzoneKeyDown}
+                    onDragEnter={onDropzoneDragEnter}
+                    onDragOver={onDropzoneDragOver}
+                    onDragLeave={onDropzoneDragLeave}
+                    onDrop={onDropzoneDrop}
+                  >
+                    <span className="dsl-import-dropzone-icon" aria-hidden="true">
+                      <Icon name={dragOver ? 'download' : 'upload'} size={23} />
+                    </span>
+                    <span className="dsl-import-dropzone-title">{dragOver ? '松手导入' : '把资料拖到这里'}</span>
+                    <span className="dsl-import-dropzone-desc">
+                      {dragOver ? '把文件放在这里，马上开始解析。' : `支持 ${FILE_HINT} · 一次一个文件，单文件 ≤ 20 MB`}
+                    </span>
+                    <span className="dsl-btn dsl-btn--primary dsl-btn--md dsl-import-dropzone-cta" aria-hidden="true">
+                      <Icon name="file" size={17} />
+                      <span className="dsl-btn-label">选择文件</span>
+                    </span>
+                  </div>
+                  <input
+                    ref={fileInputRef}
+                    className="dsl-import-file-input"
+                    type="file"
+                    accept={FILE_ACCEPT}
+                    onChange={onPickFile}
+                    tabIndex={-1}
+                    aria-label="选择文件"
+                  />
+                  {file ? (
+                    <div className="dsl-import-filecard">
+                      <span className="dsl-import-filecard-icon" aria-hidden="true"><Icon name="file" size={19} /></span>
+                      <div className="dsl-import-filecard-info">
+                        <div className="dsl-import-filecard-name" title={file.name}>{file.name}</div>
+                        <div className="dsl-import-filecard-meta">{formatBytes(file.size)} · 已就绪，尚未解析</div>
+                      </div>
+                      <div className="dsl-import-filecard-actions">
+                        <IconButton
+                          icon="trash"
+                          label="移除已选文件"
+                          size="md"
+                          disabled={busy !== null}
+                          onClick={() => { setFile(null); setEntryError(null); setEntryNotice(null) }}
+                        />
+                        <Button
+                          variant="primary"
+                          icon="eye"
+                          loading={busy === 'file'}
+                          disabled={busy !== null}
+                          onClick={() => void startFilePreview()}
+                        >
+                          解析并预览
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+
+              {tab === 'text' ? (
+                <>
+                  <div className="dsl-import-fieldwrap">
+                    <label className="dsl-field-label" htmlFor="dsl-import-text">粘贴题目、答案与解析</label>
+                    <textarea
+                      id="dsl-import-text"
+                      className="dsl-textarea dsl-import-textarea"
+                      rows={9}
+                      value={text}
+                      disabled={busy !== null}
+                      spellCheck={false}
+                      placeholder={TEXT_PLACEHOLDER}
+                      onChange={event => { setText(event.target.value); if (entryError) setEntryError(null) }}
+                      aria-describedby="dsl-import-text-hint"
+                    />
+                    <div id="dsl-import-text-hint" className="dsl-field-hint">
+                      用「答案：」「解析：」标出答案与解析更易识别；多道题之间建议空一行。整段笔记会尝试提取知识点。
+                    </div>
+                  </div>
+                  <div className="dsl-import-submit-row">
+                    <span className="dsl-import-counter">{text.trim() ? `已输入 ${text.length} 个字符` : '支持直接粘贴题目、解析或课堂笔记'}</span>
+                    <Button
+                      variant="primary"
+                      icon="eye"
+                      loading={busy === 'text'}
+                      disabled={busy !== null || !text.trim()}
+                      onClick={() => void startTextPreview()}
+                    >
+                      解析文本
+                    </Button>
+                  </div>
+                </>
+              ) : null}
+
+              {tab === 'link' ? (
+                <form
+                  className="dsl-import-linkform"
+                  noValidate
+                  onSubmit={event => { event.preventDefault(); void startLinkPreview() }}
+                >
+                  <div className="dsl-import-fieldwrap">
+                    <label className="dsl-field-label" htmlFor="dsl-import-link">DeepSeek 分享链接</label>
+                    <div className="dsl-import-linkrow">
+                      <span className="dsl-input-icon">
+                        <Icon name="link" size={16} />
+                        <input
+                          id="dsl-import-link"
+                          className="dsl-input"
+                          type="url"
+                          inputMode="url"
+                          autoComplete="off"
+                          spellCheck={false}
+                          placeholder="https://chat.deepseek.com/share/…"
+                          value={link}
+                          disabled={busy !== null}
+                          onChange={event => { setLink(event.target.value); if (entryError) setEntryError(null) }}
+                          aria-describedby="dsl-import-link-hint"
+                        />
+                      </span>
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        icon="eye"
+                        loading={busy === 'link'}
+                        disabled={busy !== null || !link.trim()}
+                      >
+                        分析分享链接
+                      </Button>
+                    </div>
+                    <div id="dsl-import-link-hint" className="dsl-field-hint">
+                      粘贴公开分享链接（以 https:// 开头）。分析可能需要几秒；若链接失效或需要登录，可改用「文本」粘贴正文。
+                    </div>
+                  </div>
+                </form>
+              ) : null}
+
+              {busy ? (
+                <div className="dsl-import-progress">
+                  <Spinner label={busyLabel || '正在处理…'} />
+                </div>
+              ) : null}
+
+              {tab === 'file' && entryNotice ? <InlineNotice tone="info">{entryNotice}</InlineNotice> : null}
+
+              {entryError ? (
+                <InlineNotice
+                  tone="error"
+                  action={tab === 'link' ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        changeTab('text')
+                        window.setTimeout(() => document.getElementById('dsl-import-text')?.focus(), 0)
+                      }}
+                    >
+                      改用粘贴正文
+                    </Button>
+                  ) : undefined}
+                >
+                  {entryError}
+                </InlineNotice>
+              ) : null}
+            </Card>
+          </section>
+
+          <section className="dsl-import-recent" aria-label="最近导入">
+            <SectionHeader
+              icon="clock"
+              title="最近导入"
+              description="确认后的批次才会写入当前学习区；导入后可在这里撤销。"
+              action={batches.length > 0 ? <span className="dsl-import-recent-count">共 {batches.length} 批</span> : undefined}
+            />
+            {batchesError ? (
+              <div className="dsl-import-recent-error">
+                <InlineNotice tone="error" action={<Button size="sm" variant="secondary" onClick={() => void loadBatches()}>重试</Button>}>
+                  {batchesError}
+                </InlineNotice>
+              </div>
+            ) : null}
+            {batchesLoading && batches.length === 0 ? (
+              <Card className="dsl-import-recent-loading"><Spinner label="正在加载导入记录…" /></Card>
+            ) : null}
+            {!batchesLoading && !batchesError && batches.length === 0 ? (
+              <EmptyState
+                icon="upload"
+                title="还没有导入记录"
+                description="从上方选择文件、粘贴文本或分析分享链接。识别结果会先进入预览，确认后才会写入当前学习区。"
+                actionLabel="导入第一份资料"
+                onAction={focusDropzone}
+              />
+            ) : null}
+            {batches.length > 0 ? (
+              <div className={cx('dsl-import-batches', batchesLoading && 'is-refreshing')} aria-busy={batchesLoading}>
+                {batches.map(batch => <BatchRow key={batch.id} batch={batch} onUndo={requestUndo} />)}
+              </div>
+            ) : null}
+          </section>
+        </div>
+
+        <Modal
+          open={previewOpen && preview !== null}
+          onClose={closePreview}
+          title="核对识别结果"
+          description={preview ? `${preview.sourceName} · ${formatDateTime(preview.parsedAt) || '刚刚解析'}` : undefined}
+          icon="eye"
+          size="xl"
+          footer={preview ? (
+            <div className="dsl-import-preview-foot">
+              {commitError ? <InlineNotice tone="error">{commitError}</InlineNotice> : null}
+              <div className="dsl-import-preview-footrow">
+                <span className="dsl-import-preview-footinfo" aria-live="polite">
+                  {selectedTotal > 0
+                    ? `已选 ${selection.questions.size} 题 · ${selection.nodes.size} 个知识点 · ${selection.edges.size} 条关系${previewEngine ? ` · ${previewEngine.label}` : ''}`
+                    : '至少选择 1 项才能导入'}
+                </span>
+                <Button variant="secondary" disabled={committing} onClick={closePreview}>稍后确认</Button>
+                <Button
+                  variant="primary"
+                  icon="check"
+                  loading={committing}
+                  disabled={committing || selectedTotal === 0}
+                  onClick={() => void confirmImport()}
+                >
+                  确认导入
+                </Button>
+              </div>
+            </div>
+          ) : undefined}
+        >
+          {preview ? <PreviewBody preview={preview} selection={selection} onChange={setSelection} /> : null}
+        </Modal>
+
+        <Modal
+          open={undoTarget !== null}
+          onClose={closeUndo}
+          title="撤销这次导入？"
+          description={undoTarget ? `「${undoTarget.sourceName}」` : undefined}
+          icon="undo"
+          size="md"
+          footer={(
+            <>
+              <Button variant="secondary" data-autofocus disabled={undoing} onClick={closeUndo}>保留</Button>
+              <Button variant="danger" loading={undoing} onClick={() => void confirmUndo()}>撤销导入</Button>
+            </>
+          )}
+        >
+          {undoError ? <div className="dsl-import-undo-error"><InlineNotice tone="error">{undoError}</InlineNotice></div> : null}
+          <p className="dsl-import-undo-text">
+            将移除这次导入新增的题目、知识点和关系。如果其中已有作答记录或其他学习证据，系统会拒绝整批撤销并保留数据。
+          </p>
+        </Modal>
+      </div>
+    </>
+  )
+}

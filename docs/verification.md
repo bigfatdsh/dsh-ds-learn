@@ -1,0 +1,75 @@
+# DS Learn 验证记录（2026-12-26）
+
+基线：DSH `0.3.0-rc.5`（desktop profile），Node `v24.22.3`。环境限制：遵循本机约束，不操作前台 GUI、不使用 CUA、不做截图预览；下列“未验证”项不按通过计。
+
+## 已执行并通过
+
+| 检查 | 结果 |
+|---|---|
+| `tsc --noEmit` | exit 0（src 全部） |
+| `node scripts/build.mjs` | 成功；`index.js` 约 5.0 MiB、`tools.js` 约 18 KiB、`client.js` 约 1.17 MiB（KaTeX CSS/woff2 已内嵌） |
+| `node scripts/check.mjs` | 44 项静态门禁通过：包导出、bundle patch（Host + 专用预设 25 项工具）、文件存在、`node --check`、DSH module-loader 包装/id |
+| `node --test test/*.test.mjs` | **36 / 36** 通过（约 3.5 s）：判分、掌握度、SQLite 状态机、导入（文本 + DOCX/PDF/XLSX/CSV fixture）、RPC 服务流、撤销安全、配额/截止/草稿过期、指纹标点、SSRF 限制，以及 Client 契约门禁（inject 覆盖直接服务访问、原生主区域壳层、科目模型、题目来源标注、原生会话返回学习工作台按钮） |
+| `plugin_manager install_bundle`（绝对路径 `dsh-ds-learn`） | `application: "applied"`，`enabled: true`，version `0.1.0` |
+| `plugin_manager list_plugins` | `include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled: true / fiberPhase: active` |
+| Client `Slots.listSubTree` | `sidebar.panellist` 中 `ds-learn-client / ds-learn / order -100 / active: true`；`shell.overlay` 中 `ds-learn.overlay / order -100 / active: true` |
+| Host 路由（独立 bundle 冒烟） | 用假 Cordis 上下文加载打包后的 `index.js`：`/api/ds-learn/rpc` 注册成功；`app.bootstrap` 200、`questions.create` 200、坏 JSON 返回 400 `BAD_REQUEST`，数据库/文件写入给定 dataDir |
+| 数据目录 | `~/.dsh/ds-learn/desktop/learn.sqlite` 已初始化；验证时 `spaces/questions/nodes/attempts/quizzes/import_batches` 均为 0，未向真实库写测试数据 |
+
+## 安装/重载说明
+
+- 包以 `link:` 方式链接到 profile（pnpm peer 警告是链接包常态；`@deepseek-ai/dsh-tools` 由 DSH 宿主解析，与已有本地插件模式一致）。
+- 插件 `set_plugin` 对该未托管链接返回过 `restart-required`（reason: unmanaged-plugin）；最后一次通过 `remove_bundle` + `install_bundle` 重新应用并得到 `applied`。若当前已打开的 DSH 窗口仍显示旧 bundle，刷新页面或重启 DSH 即可载入最新构建；这属于 DSH 对链接插件的重载边界。
+- 验证前的 profile 控制文件备份在项目 `.rollback/20261226-210651/`（未放进交付包）。
+
+## 独立审查与修复
+
+两组只读独立审查（Host 正确性/安全、Client 壳层/DSH 契约）发现并推动修复：
+
+- Import 撤销误删复用已有知识点/边 → 记录 created 前先判存在；撤销前检查 attempts、quiz_items、其它题目的 question_nodes 关联、非本批子节点与其它边，冲突即 `UNDO_BLOCKED`；审计标记 `undone`。
+- 客户端伪造 `aiGrades` / `autoSubmit` 绕过截止 → submitQuiz 完全忽略客户端 AI 分数（主观题先 pending，再由 Host AI 服务写回）；统一 1.5s 宽限，截止后 saveDraft 会直接触发终态交卷不再改写草稿，截止后提交只采信已存草稿。
+- AI 变式部分落库 → 变式创建与建卷放进同一事务，不足即回滚。
+- AI 预算并发超发、无超时、错误被吞 → resolveCallConfig 后二次预算校验、90s AbortSignal、关键预算错误上抛、批改/分析任务去重锁。
+- AI `score/correct` 不一致 → 统一以 `score >= 0.5` 为正确；存储与证据展示一致。
+- 任意 URL 导入 SSRF → 移除任意网页服务端抓取，仅保留 `chat.deepseek.com/share/<id>` 的公开 share/content API；其它 URL 明确提示改用粘贴正文（导入 UI 也只宣传 DeepSeek 分享链接）。
+- 掌握度/报告在自动交卷后的快照不一致、graph 空会话返回全图、附件跨空间、上传 HTML/JS 风险、RPC 参数缺失 500、备份含宿主路径、指纹吞数学标点 等已修并有回归测试。
+- Client：Modal 抢焦点（onClose ref + 仅 open 变化触发初始聚焦）、焦点回收/Tab 外部回收；顶栏安全区改用 `--dsh-frame-top-clearance`；openChat 代次/取消/卸载守卫与创建反馈；宿主侧栏 rail 时隐藏 DS 侧栏并给导航按钮（不再修改宿主侧栏布局）；waitForWorkspace 超时不再盲建；IME Enter 不提前提交；bootstrap 单飞；pending 提示条不压移动顶栏；安全链接/图片 URL 分离；绝对 `/api/ds-learn/rpc` 路径；插件卸载复位模块状态。
+
+## 明确未验证（不声称通过）
+
+- 真实页面的像素/排版/对比度/滚动/焦点/动画/移动端手势，以及完整点击流程（进入 Learn、建学习区、建题、基础/智能测验、图谱编辑、导入、备份）。
+- 客户端 bundle 在真实 DSH Web/Desktop 页面内的实际执行与 RPC 往返；目前只有：client 模块已注册到 live 槽位（active）+ 生产 bundle 的同构打包/语法检查 + Host 路由 fake-Cordis 冒烟 + Host 服务单测。
+- 真实模型调用（DeepSeek account provider 的 `ctx.llm.stream`、reasoning effort、图片 `attachments.saveImages`、分享链接外网可用性）；模型不可用/额度为 0 的降级路径有代码与单测覆盖，但没有在线调用证据。
+- 新会话创建 + `ds-learn-tutor` 预设的实际激活、`learn_*` 工具是否出现在该会话、CUA 工具在自定义预设的可用性（基于 DSH 源码语义推断，未在 GUI 新建会话实测）。
+- Windows / Android / Linux：未构建或真机运行；仅代码层使用跨平台 API（`node:sqlite`、纯 JS 解析依赖）与响应式 CSS。
+- 独立 UI/UX 评分：因缺少真实呈现证据，不给出“≥9.1”的总体认证；可静态确认的设计 token、状态处理与代码审查已完成。
+
+## 2026-12-26 21:36 用户实测后修复（第二轮）
+
+- **根因（对话不可用）**：Client 插件 `inject` 只有 `slots/layout`，却直接读取 `ctx.uiWorkspace.openSession`；Cordis 对未注入服务的属性访问抛错，`openChat` catch 后回今日页。会话已在报错前创建成功，所以真实库留下 3 条只有初始化事件、预设为 `ds-learn-tutor` 的空会话。修复：`export const inject` 补齐 `uiWorkspace/sessions/workspaces/uiSession/remote`，并用 `ctx.get('uiWorkspace')` 取打开会话服务；新增 Client 静态契约测试（34 项）。
+- **会话删除/归档**：为每条会话行加移除按钮与确认 Modal，调用 DSH `workspaces.archiveSession(id, {stopActivity:true})`；成功后按 `archivedSessionIds` 过滤列表，清理当前会话、`chatSessionId` 与本地记住的 tutor 会话；当前会话归档时调用 `uiWorkspace.clearMain()` 并回今日页。
+- **科目新增**：侧栏科目区新增「＋ 科目」入口，Modal 中可添加/删除科目（最多 8 个），保存走 `spaces.update({patch:{subjectTags}})` 并刷新 bootstrap；测验「科目范围」旁新增「＋ 管理科目」；新建学习区仍保留标签字段。
+- **重复空会话**：按学习区用 module map + localStorage 记住最近一次 tutor 会话，优先复用；列表找不到 projection 时以最近一条本区会话兜底；「＋ 新对话」仍显式创建。
+- 仍需用户实际刷新/重启 DSH 后用真实点击复验；本轮受“禁止前台 GUI/CUA”约束，没有由我执行页面点击。构建产物时间 21:35:53，profile install 21:36:01（`application: applied`），compiled client 已包含 `inject ["slots","layout","uiWorkspace","sessions","workspaces","uiSession","remote"]`。
+
+## 2026-12-26 22:00 壳层/分区第二轮（本轮）
+
+- 废除 overlay 壳层：删除 `shell.overlay` 注册、LearnEntry/learnOpen store、自绘 `.dsl-sidebar`、侧栏宽度测量/ResizeObserver/MutationObserver hack；`main` 槽位 key `ds-learn` 直接渲染 `LearnRoot → LearnFrame`（原生主区域页面）。
+- 新的原生主区域页面：`.dsl-root.dsl-embedded` + `.dsl-shellbar`（学习区（科目）下拉、新建科目、新对话、AI 导师、返回 DSH、8 个功能 tab）+ 原移动端 top bar/bottom nav；DSH 原生侧栏保持可见；AI 导师/新对话通过 `uiWorkspace.openSession` 切到原生 conversation；进入会话后 LearnFrame 随 main 面板切换自动卸载，返回学习工作台 = 点原生侧栏置顶 DS Learn。
+- DslProvider：`initialView` 恢复上次 Learn 页面（不把 chat 当页面）；`navigate('chat', intent)` 直接走 `onOpenChat`，不设置 Learn 视图；移除 `updateSubjects`。
+- 分区模型选 A（学习区=科目）：移除 `＋ 科目`/管理科目弹窗、设置页科目标签字段、新学习区弹窗标签字段；Today/Reports/Quiz/Bank/Graph 不再读取旧 `subjectTags`；题目级字段文案由「科目」改为「主题」。数据库旧 `subject_tags` 暂保留用于兼容，不作为 UI 分类。
+- 会话管理：不再自绘会话列表/删除弹窗，DSH 原生侧栏可见后使用其会话菜单归档（`workspaces.archiveSession` 由 DSH 原生提供）。
+- 回归门禁：`test/client-contract.test.mjs` 更新为断言 main 槽位注册、无 overlay/sidebar、chat 不再成为 Learn view、无旧 subjectTags 读取。自动测试 34/34 通过，tsc 0 错误，构建并 44 项静态门禁通过。
+- 构建：22:04:03 `client.js` 1167 KiB、`index.js` 5099 KiB；安装返回 `restart-required (unmanaged-plugin)`。安装后 live `Slots` 检查显示 `main` 中 `ds-learn` active、`shell.overlay` 已无 ds-learn occupant（新 client 已重载）。仍须用户在前台真实刷新/重启后做点击验收（本会话按红线不执行 GUI 操作）。
+- 独立只读复核（shell-final-audit，新原生壳层）：**P0 清零**；确认 main 容器高度契约、DslProvider chat 路由/initialView、uiWorkspace.selection 运行期存在与 priority -1000 预设锁、6 个 inject 服务存在、无残留 overlay/sidebar 渲染。复核指出的 CSS 构建时序问题已在本轮重新构建时解决（artifact 22:04:03 晚于源码）。
+
+## 题库来源标注（2026-12-26 22:10 追加）
+
+- `src/client/pages/Bank.tsx` 新增 `questionOrigin()`：`aiGenerated === true` 或 `source.kind === 'ai'` → 徽标「AI 生成」；其余 → 徽标「原题」。卡片顶部、详情顶部徽标和详情「题目来源」都显示；详情副标题与来源行同时保留具体来源（手动创建 / 来自文件 / 来自会话 / AI 出题流程 / 测验 / 分享）。
+- `learn_add_question` 工具新增 `aiGenerated`（默认 false）与 `parentQuestionId` 参数；工具描述要求模型在生成/改写变式题时传 true，在录入用户原题/错题时传 false；Host 据此写入 `ai_generated` 与 `source.kind`（`ai` vs `session`）。
+- 35/35 测试通过（新增 Bank 来源标注断言）、tsc 0、构建与 44 项静态门禁通过；构建后重新安装（`restart-required/unmanaged-plugin`），仍需刷新/重启 DSH 让新 client/tools 生效。
+
+## 原生会话返回路径（2026-12-26 22:25 追加）
+
+- 新增 DSH 原生槽位 `conversation.session.header.actions` 入口 `ds-learn.back`（order -20，注册方 `ds-learn-client`，active）。组件 `LearnSessionBackButton` 渲染「学习工作台」按钮，点击 `ctx.layout.selectPanel('ds-learn')` 返回 Learn 主区域（恢复上次页面）；不新增 overlay/自绘侧栏，原生侧栏置顶 DS Learn 入口仍可用。
+- 36/36 测试通过（新增原生会话返回按钮契约断言）；tsc 0；重新构建与 44 项静态门禁通过；构建后重新安装（`restart-required/unmanaged-plugin`），仍需刷新/重启 DSH 让新 client 生效。live Slots 已确认 `conversation.session.header.actions` 中有 `ds-learn-client / ds-learn.back / active`。

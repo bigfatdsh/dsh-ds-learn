@@ -1,0 +1,67 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const clientDir = path.join(here, '..', 'src', 'client')
+const src = fs.readFileSync(path.join(clientDir, 'index.tsx'), 'utf8')
+const appSrc = fs.readFileSync(path.join(clientDir, 'app.tsx'), 'utf8')
+const page = name => fs.readFileSync(path.join(clientDir, 'pages', name), 'utf8')
+
+test('every DS service read through ctx.<name> is declared in the client plugin inject list', () => {
+  // Regression: reading ctx.uiWorkspace without injecting it throws under Cordis, so the
+  // "AI 导师" flow created a session and then bounced back to Today without opening it.
+  const m = /export const inject = \[([^\]]+)\]/.exec(src)
+  assert.ok(m, 'client inject list exists')
+  const injected = new Set([...m[1].matchAll(/'([^']+)'/g)].map(x => x[1]))
+  const direct = new Set([...src.matchAll(/\bctx\.(uiWorkspace|sessions|workspaces|uiSession|remote)\b/g)].map(x => x[1]))
+  for (const name of direct) assert.ok(injected.has(name), `ctx.${name} must be injected (got: ${[...injected].join(', ')})`)
+  assert.ok(direct.has('uiWorkspace'), 'the openSession service is still used')
+})
+
+test('Learn is a native main panel with no full-window overlay or custom sidebar', () => {
+  assert.match(src, /name: 'main', key: 'ds-learn'/)
+  assert.doesNotMatch(src, /name: 'shell\.overlay'/)
+  assert.doesNotMatch(src, /dsl-overlay/)
+  assert.doesNotMatch(src, /dsl-sidebar/)
+  assert.match(src, /dsl-root dsl-embedded/)
+  assert.match(src, /className="dsl-shellbar"/)
+  assert.match(src, /className="dsl-shelltabs"/)
+})
+
+test('chat opens the native conversation and DslProvider never sets chat as a Learn page', () => {
+  assert.match(src, /uiWorkspace\.openSession\(target\)/)
+  assert.match(src, /markTutorSession\(target\)/)
+  assert.match(src, /readLastTutorSession\(activeAtStart\)/)
+  assert.match(appSrc, /if \(nextView === 'chat'\)/)
+  assert.match(appSrc, /onOpenChat\?\.\(nextIntent\)/)
+  assert.doesNotMatch(src, /dsl-overlay--chat|const chrome =/)
+})
+
+test('subject model is one level: a learning area is a subject', () => {
+  assert.match(src, /新建学习区（科目）/)
+  assert.doesNotMatch(src, /管理科目|科目标签|dsl-subject-add/)
+  for (const name of ['Today.tsx', 'Bank.tsx', 'Quiz.tsx', 'Graph.tsx', 'Reports.tsx']) {
+    assert.doesNotMatch(page(name), /(?:space|activeSpace)\.subjectTags/, `${name} must not read legacy subjectTags`)
+  }
+})
+
+test('question bank labels every question as 原题 or AI 生成, and the tutor tool can mark generated questions', () => {
+  const bank = page('Bank.tsx')
+  assert.match(bank, /function questionOrigin\(/)
+  assert.match(bank, /label: 'AI 生成'/)
+  assert.match(bank, /label: '原题'/)
+  assert.match(bank, /questionOrigin\(question\)/)
+  const tools = fs.readFileSync(path.join(here, '..', 'src', 'host', 'tools.ts'), 'utf8')
+  assert.match(tools, /aiGenerated: args\.aiGenerated === true/)
+  assert.match(tools, /parentQuestionId/)
+})
+
+test('native conversation header exposes a persistent return path to the Learn workspace', () => {
+  assert.match(src, /conversation\.session\.header\.actions/)
+  assert.match(src, /id: 'ds-learn\.back'/)
+  assert.match(src, /LearnSessionBackButton/)
+  assert.match(src, /selectPanel\?\.\('ds-learn'\)/)
+})

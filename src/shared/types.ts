@@ -1,0 +1,558 @@
+/** Shared domain types. Host and Client compile against this file; no runtime imports. */
+
+export type ID = string
+export type ISODate = string
+
+export type QuestionType =
+  | 'single' | 'multiple' | 'true_false' | 'fill' | 'numeric'
+  | 'short' | 'calculation' | 'essay'
+
+export type AttemptContext = 'quiz' | 'practice' | 'review' | 'manual' | 'import'
+export type Confidence = 'sure' | 'unsure' | 'guess'
+export type GradedBy = 'code' | 'ai' | 'manual' | 'pending'
+export type QuestionStatus = 'active' | 'archived' | 'needs_review'
+export type QuizMode = 'basic' | 'smart'
+export type QuizStatus = 'active' | 'submitted' | 'graded' | 'analyzed' | 'cancelled'
+export type NodeKind = 'concept' | 'mistake' | 'technique' | 'formula' | 'pitfall' | 'example' | 'link' | 'other'
+export type EdgeRelation = 'prerequisite' | 'contains' | 'related' | 'contrast' | 'applies'
+export type MasteryBand = 'none' | 'red' | 'orange' | 'lime' | 'green'
+
+export interface SourceRef {
+  kind: 'session' | 'file' | 'quiz' | 'manual' | 'ai' | 'share' | 'text'
+  sessionId?: string
+  sessionTitle?: string
+  turn?: number
+  seq?: number
+  fileId?: string
+  fileName?: string
+  page?: number
+  batchId?: string
+  parentQuestionId?: string
+  url?: string
+  note?: string
+  at?: ISODate
+}
+
+export interface QuestionOption {
+  key: string
+  text: string
+}
+
+export interface AnswerSpec {
+  type: QuestionType
+  /** single: option key; multiple: option keys; true_false: "true"/"false". */
+  choice?: string | string[]
+  accepted?: string[]
+  caseSensitive?: boolean
+  value?: number
+  tolerance?: number
+  unit?: string
+  /** Human readable reference answer for subjective types. */
+  reference?: string
+  rubric?: string
+}
+
+export interface QuestionInput {
+  spaceId: string
+  content: string
+  type?: QuestionType
+  options?: QuestionOption[]
+  answer?: AnswerSpec
+  answerText?: string
+  explanation?: string
+  subject?: string
+  tags?: string[]
+  difficulty?: number
+  knowledgeNodeIds?: string[]
+  knowledgeTitles?: string[]
+  source?: SourceRef
+  aiGenerated?: boolean
+  parentQuestionId?: string
+  status?: QuestionStatus
+}
+
+export interface WrongState {
+  unresolved: boolean
+  everWrong: boolean
+  wrongCount: number
+  correctAfterWrong: number
+  lastWrongAt?: ISODate
+  lastCorrectAt?: ISODate
+  lastAttemptAt?: ISODate
+}
+
+export interface QuestionStats {
+  attempts: number
+  correct: number
+  lastCorrect: boolean | null
+  lastAttemptAt?: ISODate
+  streak: number
+  wrong: WrongState
+}
+
+export interface Question {
+  id: string
+  spaceId: string
+  content: string
+  type: QuestionType
+  options: QuestionOption[]
+  answer: AnswerSpec
+  answerText: string
+  explanation: string
+  subject: string
+  tags: string[]
+  difficulty: number
+  knowledgeNodeIds: string[]
+  source: SourceRef
+  aiGenerated: boolean
+  parentQuestionId?: string
+  fingerprint: string
+  status: QuestionStatus
+  autoGradable: boolean
+  createdAt: ISODate
+  updatedAt: ISODate
+  version: number
+  stats?: QuestionStats
+  /** Only present when explicitly requested for an editable view. */
+  duplicate?: boolean
+}
+
+export interface AttemptAnswer {
+  /** Choice key(s) for objective types. */
+  choice?: string | string[]
+  /** True/false answer. */
+  boolean?: boolean
+  /** Fill-in, numeric, short or essay answer as typed. */
+  text?: string
+  /** Stored local file ids (uploaded answer images). */
+  images?: string[]
+}
+
+export interface AttemptInput {
+  questionId: string
+  answer: AttemptAnswer
+  confidence?: Confidence
+  hintsUsed?: number
+  durationMs?: number
+  context?: AttemptContext
+  quizId?: string
+  quizItemId?: string
+  /** Optional self score for subjective non-smart practice. */
+  selfScore?: number
+  feedback?: string
+}
+
+export interface Attempt {
+  id: string
+  spaceId: string
+  questionId: string
+  quizId?: string
+  quizItemId?: string
+  context: AttemptContext
+  answer: AttemptAnswer
+  score: number
+  correct: boolean
+  confidence?: Confidence
+  hintsUsed: number
+  durationMs: number
+  gradedBy: GradedBy
+  feedback: string
+  errorTags: string[]
+  createdAt: ISODate
+}
+
+export interface QuizConfig {
+  subject?: string
+  count: number
+  timeLimitSec: number
+  mode: QuizMode
+  wrongFirst?: boolean
+  knowledgeNodeIds?: string[]
+  includeAiVariants?: boolean
+  difficulty?: 'mixed' | 'easy' | 'medium' | 'hard'
+}
+
+export interface QuizQuestionView {
+  id: string
+  order: number
+  content: string
+  type: QuestionType
+  options: QuestionOption[]
+  difficulty: number
+  tags: string[]
+  knowledgeNodeIds: string[]
+  source: SourceRef
+  aiGenerated: boolean
+  autoGradable: boolean
+}
+
+export interface Quiz {
+  id: string
+  spaceId: string
+  title: string
+  mode: QuizMode
+  status: QuizStatus
+  config: QuizConfig
+  questionCount: number
+  startedAt: ISODate
+  deadlineAt: ISODate
+  submittedAt?: ISODate
+  gradedAt?: ISODate
+  score: number | null
+  total: number | null
+  createdAt: ISODate
+  updatedAt: ISODate
+  /** Active quizzes expose content without answers. */
+  questions?: QuizQuestionView[]
+  answers?: Record<string, AttemptAnswer>
+  durationMs?: number
+  /** Report rows exist once submitted. */
+  results?: QuizResultItem[]
+  report?: QuizReport | null
+}
+
+export interface QuizResultItem {
+  questionId: string
+  order: number
+  content: string
+  type: QuestionType
+  options: QuestionOption[]
+  yourAnswer: AttemptAnswer
+  answer: AnswerSpec
+  answerText: string
+  explanation: string
+  correct: boolean
+  score: number
+  gradedBy: GradedBy
+  feedback: string
+  errorTags?: string[]
+  knowledgeNodeIds: string[]
+  aiGenerated: boolean
+  source: SourceRef
+}
+
+export interface KnowledgeDelta {
+  nodeId: string
+  title: string
+  before: number
+  after: number
+  delta: number
+}
+
+export interface QuizReport {
+  score: number
+  total: number
+  accuracy: number
+  durationMs: number
+  correctCount: number
+  wrongCount: number
+  pendingCount: number
+  byKnowledge: Array<{ nodeId: string; title: string; correct: number; total: number; rate: number }>
+  masteryDelta: KnowledgeDelta[]
+  errorTags: Array<{ tag: string; count: number }>
+  headline: string
+  nextAction?: { label: string; view: string; payload?: Record<string, unknown> }
+  aiAnalysis?: string
+}
+
+export interface QuizSubmission {
+  answers: Record<string, AttemptAnswer>
+  confidence?: Record<string, Confidence>
+  hintsUsed?: Record<string, number>
+  durationMs?: Record<string, number>
+  /** Results of AI grading for subjective/short-answer items, keyed by question id. */
+  aiGrades?: Record<string, { score: number; feedback?: string; errorTags?: string[]; correct?: boolean }>
+  autoSubmit?: boolean
+}
+
+export interface KnowledgeNodeInput {
+  spaceId: string
+  kind?: NodeKind
+  title: string
+  summary?: string
+  contentMarkdown?: string
+  parentId?: string | null
+  tags?: string[]
+  source?: SourceRef
+  sessionIds?: string[]
+  aiGenerated?: boolean
+  status?: 'pending' | 'confirmed'
+  positionX?: number | null
+  positionY?: number | null
+  pinned?: boolean
+}
+
+export interface KnowledgeNode {
+  id: string
+  spaceId: string
+  kind: NodeKind
+  title: string
+  summary: string
+  contentMarkdown: string
+  parentId: string | null
+  tags: string[]
+  source?: SourceRef
+  sessionIds: string[]
+  aiGenerated: boolean
+  status: 'pending' | 'confirmed'
+  positionX: number | null
+  positionY: number | null
+  pinned: boolean
+  createdAt: ISODate
+  updatedAt: ISODate
+  mastery?: MasteryView
+  questionCount?: number
+  wrongCount?: number
+  children?: KnowledgeNode[]
+}
+
+export interface KnowledgeEdge {
+  id: string
+  spaceId: string
+  from: string
+  to: string
+  relation: EdgeRelation
+  label: string
+  weight: number
+  aiGenerated: boolean
+  status: 'pending' | 'confirmed'
+  createdAt: ISODate
+}
+
+export interface KnowledgeEdgeInput {
+  spaceId: string
+  from: string
+  to: string
+  relation?: EdgeRelation
+  label?: string
+  weight?: number
+  aiGenerated?: boolean
+  status?: 'pending' | 'confirmed'
+}
+
+export interface MasteryView {
+  nodeId: string
+  spaceId: string
+  /** 0..100 */
+  value: number
+  alpha: number
+  beta: number
+  evidenceCount: number
+  confidence: number
+  band: MasteryBand
+  color: string
+  colorSoft: string
+  redFlag: boolean
+  wrongCount: number
+  lastEvidenceAt?: ISODate
+  updatedAt: ISODate
+  label: string
+}
+
+export interface MasteryEvidence {
+  attemptId: string
+  questionId: string
+  questionContent: string
+  correct: boolean
+  score: number
+  weight: number
+  confidence?: Confidence
+  hintsUsed: number
+  difficulty: number
+  createdAt: ISODate
+  effect: number
+  reason: string
+}
+
+export interface GraphPayload {
+  spaceId: string
+  nodes: KnowledgeNode[]
+  edges: KnowledgeEdge[]
+  mastery: Record<string, MasteryView>
+  sessions: Array<{ id: string; title: string; updatedAt?: string; source: 'dsh' | 'deepseek' | 'learn' }>
+  generatedAt: ISODate
+}
+
+export interface NodeDetail {
+  node: KnowledgeNode
+  mastery?: MasteryView
+  evidence: MasteryEvidence[]
+  children: KnowledgeNode[]
+  questions: Question[]
+  edges: KnowledgeEdge[]
+}
+
+export interface QuestionListResult {
+  items: Question[]
+  total: number
+}
+
+export interface Space {
+  id: string
+  name: string
+  subjectTags: string[]
+  color: string
+  icon: string
+  workspaceId?: string
+  description: string
+  createdAt: ISODate
+  updatedAt: ISODate
+  counts?: { questions: number; wrong: number; nodes: number; quizzes: number }
+}
+
+export interface Settings {
+  theme: 'system' | 'light' | 'dark'
+  motion: 'system' | 'full' | 'reduced'
+  gradient: boolean
+  highContrast: boolean
+  autoCapture: boolean
+  autoAnalyze: boolean
+  autoVariants: boolean
+  dailyAiLimit: number
+  backgroundModel: string
+  defaultQuestionCount: number
+  defaultTimeLimitSec: number
+  dailyReviewLimit: number
+  halfLifeDays: number
+  activeSpaceId?: string
+  lastView?: string
+  onboardingDone: boolean
+}
+
+export interface TodayPayload {
+  spaceId: string
+  headline: string
+  due: Array<{ nodeId: string; title: string; value: number; band: MasteryBand; reason: string }>
+  weakNodes: Array<{ nodeId: string; title: string; value: number; band: MasteryBand }>
+  wrongQuestions: Array<{ question: Question; wrong: WrongState }>
+  recentQuizzes: Array<{ id: string; title: string; score: number | null; total: number | null; mode: QuizMode; submittedAt?: ISODate; status: QuizStatus }>
+  stats: {
+    questions: number
+    wrong: number
+    nodes: number
+    mastered: number
+    avgMastery: number
+    attempts: number
+    correct: number
+    sessions: number
+  }
+  plan: { label: string; detail: string; action: 'review' | 'quiz' | 'graph' | 'bank' | 'chat' }
+}
+
+export interface ReportPayload {
+  spaceId: string
+  masteryDistribution: Array<{ band: MasteryBand; count: number }>
+  radar: Array<{ nodeId: string; title: string; value: number; band: MasteryBand }>
+  trend: Array<{ date: string; attempts: number; correct: number; accuracy: number }>
+  errorTags: Array<{ tag: string; count: number }>
+  totalAttempts: number
+  accuracy: number
+  independentAccuracy: number
+  retention: number | null
+  quizCount: number
+  studyDays: number
+  generatedAt: ISODate
+}
+
+export interface ImportProposalQuestion extends QuestionInput {
+  key: string
+  selected?: boolean
+  confidence?: number
+  warning?: string
+}
+
+export interface ImportProposalNode extends KnowledgeNodeInput {
+  key: string
+  selected?: boolean
+  confidence?: number
+}
+
+export interface ImportProposalEdge {
+  key: string
+  fromKey: string
+  toKey: string
+  relation: EdgeRelation
+  selected?: boolean
+}
+
+export interface ImportPreview {
+  batchId: string
+  spaceId: string
+  sourceName: string
+  sourceKind: 'file' | 'share' | 'text'
+  textPreview: string
+  summary: string
+  questions: ImportProposalQuestion[]
+  nodes: ImportProposalNode[]
+  edges: ImportProposalEdge[]
+  warnings: string[]
+  parsedAt: ISODate
+  engine: 'local' | 'ai' | 'mixed'
+}
+
+export interface ImportBatch {
+  id: string
+  spaceId: string
+  sourceName: string
+  sourceKind: string
+  status: 'preview' | 'committed' | 'undone' | 'failed'
+  summary: string
+  createdAt: ISODate
+  committedAt?: ISODate
+  counts?: { questions: number; nodes: number; edges: number }
+}
+
+export interface ImportCommitResult {
+  batch: ImportBatch
+  created: { questions: string[]; nodes: string[]; edges: string[]; duplicates: number }
+}
+
+export interface FileInfo {
+  id: string
+  spaceId?: string
+  name: string
+  mime: string
+  size: number
+  kind: string
+  createdAt: ISODate
+}
+
+export interface NodeMasterySnapshot {
+  nodes: KnowledgeNode[]
+  questions: Question[]
+  attempts: Attempt[]
+  views: Record<string, MasteryView>
+  wrongStates: Record<string, WrongState>
+}
+
+export interface BootstrapPayload {
+  version: string
+  spaces: Space[]
+  settings: Settings
+  aiAvailable: boolean
+  today?: TodayPayload | null
+  serverTime: ISODate
+}
+
+export interface ApiErrorShape {
+  code: string
+  message: string
+  details?: unknown
+}
+
+export interface LlmStatus {
+  available: boolean
+  reason?: string
+  models?: string[]
+}
+
+export interface AIJob {
+  id: string
+  spaceId?: string
+  kind: string
+  status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+  summary: string
+  error?: string
+  createdAt: ISODate
+  finishedAt?: ISODate
+}

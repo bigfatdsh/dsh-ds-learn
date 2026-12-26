@@ -1,0 +1,85 @@
+import type {
+  AttemptAnswer, AttemptInput, KnowledgeEdgeInput, KnowledgeNodeInput, QuestionInput, QuizConfig,
+  QuizSubmission, Settings,
+} from '../shared/types.ts'
+import { RpcError, type LearnRpc, type RpcMethod, type RpcParams, type RpcResult, type RpcTransport } from '../shared/rpc.ts'
+
+let transport: RpcTransport | null = null
+
+export function installTransport(next: RpcTransport): void {
+  transport = next
+}
+
+export function hasTransport(): boolean {
+  return transport !== null
+}
+
+export async function rpc<M extends RpcMethod>(method: M, params?: RpcParams<M>): Promise<RpcResult<M>> {
+  if (!transport) throw new RpcError('NO_TRANSPORT', 'DS Learn 还没有连接到 DSH 后台。')
+  try {
+    const p = (params ?? {}) as RpcParams<M>
+    return await transport(method, p)
+  } catch (error: any) {
+    if (error instanceof RpcError) throw error
+    const code = error?.code ?? error?.rpcError?.code ?? 'RPC_FAILED'
+    const message = error?.message ?? error?.rpcError?.message ?? '操作失败，请重试。'
+    throw new RpcError(String(code), String(message), error?.details)
+  }
+}
+
+function uploadParts(file: File): Promise<{ name: string; mime: string; base64: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new RpcError('FILE_READ_FAILED', '读取本地文件失败。'))
+    reader.onload = () => {
+      const result = String(reader.result ?? '')
+      const comma = result.indexOf(',')
+      resolve({ name: file.name, mime: file.type || 'application/octet-stream', base64: comma >= 0 ? result.slice(comma + 1) : result })
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
+export const api = {
+  bootstrap: () => rpc('app.bootstrap', {}),
+  createSpace: (name: string, subjectTags: string[] = [], description = '') => rpc('spaces.create', { name, subjectTags, description }),
+  updateSpace: (id: string, patch: LearnRpc['spaces.update']['params']['patch']) => rpc('spaces.update', { id, patch }),
+  deleteSpace: (id: string) => rpc('spaces.delete', { id }),
+  selectSpace: (id: string) => rpc('spaces.select', { id }),
+  ensureWorkspace: (id: string) => rpc('spaces.ensureWorkspace', { id }),
+  listQuestions: (spaceId: string, filters: Record<string, unknown> = {}) => rpc('questions.list', { spaceId, filters }),
+  getQuestion: (spaceId: string, id: string) => rpc('questions.get', { spaceId, id }),
+  createQuestion: (spaceId: string, input: Omit<QuestionInput, 'spaceId'> & { spaceId?: string }) => rpc('questions.create', { spaceId, input }),
+  updateQuestion: (spaceId: string, id: string, patch: LearnRpc['questions.update']['params']['patch']) => rpc('questions.update', { spaceId, id, patch }),
+  archiveQuestion: (spaceId: string, id: string) => rpc('questions.archive', { spaceId, id }),
+  restoreQuestion: (spaceId: string, id: string) => rpc('questions.restore', { spaceId, id }),
+  attempt: (spaceId: string, input: AttemptInput) => rpc('questions.attempt', { spaceId, input }),
+  createQuiz: (spaceId: string, config: QuizConfig) => rpc('quizzes.create', { spaceId, config }),
+  getQuiz: (spaceId: string, id: string) => rpc('quizzes.get', { spaceId, id }),
+  listQuizzes: (spaceId: string) => rpc('quizzes.list', { spaceId }),
+  saveDraft: (spaceId: string, id: string, answers: Record<string, AttemptAnswer>) => rpc('quizzes.saveDraft', { spaceId, id, answers }),
+  submitQuiz: (spaceId: string, id: string, submission: QuizSubmission) => rpc('quizzes.submit', { spaceId, id, submission }),
+  analyzeQuiz: (spaceId: string, id: string) => rpc('quizzes.analyze', { spaceId, id }),
+  getGraph: (spaceId: string, sessionId?: string) => rpc('graph.get', { spaceId, sessionId }),
+  getNode: (spaceId: string, nodeId: string) => rpc('graph.node', { spaceId, nodeId }),
+  createNode: (spaceId: string, input: Partial<KnowledgeNodeInput> & { title: string }) => rpc('graph.createNode', { spaceId, input }),
+  updateNode: (spaceId: string, nodeId: string, patch: Partial<KnowledgeNodeInput> & { status?: 'pending' | 'confirmed'; pinned?: boolean }) => rpc('graph.updateNode', { spaceId, nodeId, patch }),
+  deleteNode: (spaceId: string, nodeId: string) => rpc('graph.deleteNode', { spaceId, nodeId }),
+  createEdge: (spaceId: string, input: Partial<KnowledgeEdgeInput> & { from: string; to: string }) => rpc('graph.createEdge', { spaceId, input }),
+  updateEdge: (spaceId: string, edgeId: string, patch: Partial<KnowledgeEdgeInput> & { status?: 'pending' | 'confirmed' }) => rpc('graph.updateEdge', { spaceId, edgeId, patch }),
+  deleteEdge: (spaceId: string, edgeId: string) => rpc('graph.deleteEdge', { spaceId, edgeId }),
+  getToday: (spaceId: string) => rpc('today.get', { spaceId }),
+  getReport: (spaceId: string) => rpc('report.get', { spaceId }),
+  updateSettings: (patch: Partial<Settings>) => rpc('settings.update', { patch }),
+  listImports: (spaceId: string) => rpc('imports.list', { spaceId }),
+  previewImport: (spaceId: string, input: { text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('imports.preview', { spaceId, ...input }),
+  commitImport: (spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }) => rpc('imports.commit', { spaceId, batchId, selected }),
+  undoImport: (spaceId: string, batchId: string) => rpc('imports.undo', { spaceId, batchId }),
+  uploadFile: async (spaceId: string, file: File, kind = 'attachment') => {
+    const data = await uploadParts(file)
+    return rpc('files.upload', { spaceId, ...data, kind })
+  },
+  aiStatus: () => rpc('ai.status', {}),
+  listAiJobs: (spaceId: string) => rpc('ai.jobs', { spaceId }),
+  exportBackup: (spaceId: string) => rpc('backup.export', { spaceId }),
+}

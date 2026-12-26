@@ -1,0 +1,91 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { LearnStore } from '../src/host/store.ts'
+import { LearnService } from '../src/host/service.ts'
+
+function makeService() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-learn-service-'))
+  const store = new LearnStore(path.join(dir, 'learn.sqlite'))
+  const ctx = { get: () => undefined }
+  const service = new LearnService(ctx, store, dir)
+  return { service, store, dir, cleanup: () => { store.close(); fs.rmSync(dir, { recursive: true, force: true }) } }
+}
+
+test('RPC service flow: bootstrap → create → quiz → report → backup', async () => {
+  const { service, dir, cleanup } = makeService()
+  try {
+    const boot = await service.dispatch('app.bootstrap', {})
+    assert.equal(boot.version, '0.1.0')
+    assert.equal(boot.spaces.length, 1)
+    assert.equal(boot.aiAvailable, false)
+    const space = boot.spaces[0]
+    assert.ok(space.id)
+    const created = await service.dispatch('spaces.create', { name: '数学', subjectTags: ['数学'] })
+    assert.equal(created.name, '数学')
+    const q1 = await service.dispatch('questions.create', { spaceId: created.id, input: { content: '2+2=?', type: 'numeric', answer: { type: 'numeric', value: 4 }, subject: '数学', knowledgeTitles: ['加法'] } })
+    const q2 = await service.dispatch('questions.create', { spaceId: created.id, input: { content: '3+3=?', type: 'numeric', answer: { type: 'numeric', value: 6 }, subject: '数学', knowledgeTitles: ['加法'] } })
+    assert.equal((await service.dispatch('questions.list', { spaceId: created.id, filters: {} })).total, 2)
+    const quiz = await service.dispatch('quizzes.create', { spaceId: created.id, config: { mode: 'basic', subject: '数学', count: 2, timeLimitSec: 600 } })
+    assert.equal(quiz.status, 'active')
+    assert.equal(quiz.questions.length, 2)
+    assert.equal('answer' in quiz.questions[0], false)
+    const submitted = await service.dispatch('quizzes.submit', { spaceId: created.id, id: quiz.id, submission: { answers: { [q1.id]: { text: '4' }, [q2.id]: { text: '5' } }, confidence: { [q1.id]: 'sure', [q2.id]: 'sure' } } })
+    assert.equal(submitted.status, 'graded')
+    assert.equal(submitted.report.correctCount, 1)
+    assert.equal(submitted.report.wrongCount, 1)
+    assert.ok(submitted.report.masteryDelta.length >= 1)
+    const wrong = await service.dispatch('questions.list', { spaceId: created.id, filters: { view: 'wrong' } })
+    assert.equal(wrong.total, 1)
+    const today = await service.dispatch('today.get', { spaceId: created.id })
+    assert.equal(today.stats.questions, 2)
+    assert.equal(today.stats.wrong, 1)
+    const report = await service.dispatch('report.get', { spaceId: created.id })
+    assert.equal(report.totalAttempts, 2)
+    const backup = await service.dispatch('backup.export', { spaceId: created.id })
+    assert.equal(backup.format, 'ds-learn-backup')
+    assert.equal(backup.tables.questions.length, 2)
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const file = await service.dispatch('files.upload', { spaceId: created.id, name: 'answer.png', mime: 'image/png', base64: pngHeader.toString('base64'), kind: 'answer' })
+    assert.equal(file.size, 8)
+    assert.ok(fs.existsSync(path.join(dir, 'files', file.id + '.png')))
+    await assert.rejects(() => service.dispatch('files.upload', { spaceId: created.id, name: 'x.html', mime: 'text/html', base64: Buffer.from('<script>').toString('base64') }), /只支持上传/)
+  } finally { cleanup() }
+})
+
+test('RPC import preview → commit → undo without AI', async () => {
+  const { service, cleanup } = makeService()
+  try {
+    const boot = await service.dispatch('app.bootstrap', {})
+    const space = boot.spaces[0]
+    const preview = await service.dispatch('imports.preview', { spaceId: space.id, text: '# 力学\n1. 力等于质量乘什么？\n答案：加速度\n解析：F=ma。\n2. 1+1=?\n答案：2', fileName: '物理.md' })
+    assert.equal(preview.engine, 'local')
+    assert.ok(preview.questions.length >= 2)
+    assert.ok(preview.nodes.length >= 1)
+    const commit = await service.dispatch('imports.commit', { spaceId: space.id, batchId: preview.batchId })
+    assert.equal(commit.batch.status, 'committed')
+    assert.ok(commit.created.questions.length >= 1)
+    assert.equal((await service.dispatch('imports.list', { spaceId: space.id }))[0].status, 'committed')
+    assert.ok((await service.dispatch('questions.list', { spaceId: space.id, filters: { search: '1+1' } })).total >= 1)
+    await service.dispatch('imports.undo', { spaceId: space.id, batchId: preview.batchId })
+    assert.equal((await service.dispatch('imports.list', { spaceId: space.id }))[0].status, 'undone')
+    assert.equal((await service.dispatch('questions.list', { spaceId: space.id, filters: { search: '1+1' } })).total, 0)
+  } finally { cleanup() }
+})
+
+test('errors map to LearnError codes and cross-space isolation', async () => {
+  const { service, cleanup } = makeService()
+  try {
+    const boot = await service.dispatch('app.bootstrap', {})
+    const a = boot.spaces[0]
+    const b = await service.dispatch('spaces.create', { name: '物理', subjectTags: ['物理'] })
+    await assert.rejects(() => service.dispatch('quizzes.create', { spaceId: a.id, config: { mode: 'basic', count: 5, timeLimitSec: 0 } }), /不够 5 道|可用题目不足|只有/)
+    await assert.rejects(() => service.dispatch('quizzes.create', { spaceId: a.id, config: { mode: 'smart', count: 5, timeLimitSec: 0 } }), /不够 5 道|AI 补题/)
+    await assert.rejects(() => service.dispatch('graph.get', { spaceId: 'nope' }), /学习区不存在/)
+    const x = await service.dispatch('graph.createNode', { spaceId: a.id, input: { title: '集合', summary: '数学' } })
+    await assert.rejects(() => service.dispatch('graph.node', { spaceId: b.id, nodeId: x.id }), /知识点不存在/)
+    await assert.rejects(() => service.dispatch('no.such.method', {}), /未知操作/)
+  } finally { cleanup() }
+})
