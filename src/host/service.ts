@@ -3,7 +3,7 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import type {
   AttemptAnswer, BootstrapPayload, FileInfo, ImportPreview, ImportCommitResult, KnowledgeEdgeInput,
-  KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizSubmission, Space, TodayPayload,
+  KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizResultItem, QuizSubmission, Space, TodayPayload,
   QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
   ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
   ImportBatch, ImportJobState, ImportJobProgress, ImportAnswerKey,
@@ -22,13 +22,100 @@ export interface WorkspaceBridge {
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.8.0'
+export const APP_VERSION = '0.9.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
 const ANSWER_BATCH_SIZE = 30
+const MIN_STRUCTURED_SPLIT_CHARS = 600
 function typeLabel(t: QuestionType): string {
   return ({ single: '单选', multiple: '多选', true_false: '判断', fill: '填空', numeric: '数值', short: '简答', calculation: '计算', essay: '论述' } as Record<QuestionType, string>)[t]
+}
+
+function importErrorMessage(error: unknown): string {
+  const err = error as any
+  const message = String(err?.message ?? error ?? '')
+  const code = typeof err?.code === 'string' ? err.code : ''
+  return (code && !message.includes(code) ? `${code}: ${message}` : message).slice(0, 600)
+}
+
+function splitTextForStructuredRetry(text: string): [string, string] | null {
+  if (text.length <= 1) return null
+  const mid = Math.floor(text.length / 2)
+  const candidates: number[] = []
+  const before = text.lastIndexOf('\n', mid)
+  const after = text.indexOf('\n', mid)
+  if (before > 0 && before < text.length - 1) candidates.push(before)
+  if (after > 0 && after < text.length - 1) candidates.push(after)
+  candidates.sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid))
+  for (const cut of candidates) {
+    const left = text.slice(0, cut)
+    const right = text.slice(cut)
+    if (left.trim() && right.trim() && left.length < text.length && right.length < text.length) return [left, right]
+  }
+  let cut = mid
+  // Never split a UTF-16 surrogate pair in half.
+  const prev = text.charCodeAt(cut - 1)
+  if (prev >= 0xd800 && prev <= 0xdbff && cut < text.length) cut += 1
+  const left = text.slice(0, cut)
+  const right = text.slice(cut)
+  if (!left.trim() || !right.trim() || cut <= 0 || cut >= text.length) return null
+  return [left, right]
+}
+
+interface StructuredImportPart {
+  summary?: string
+  nodes?: ImportProposalNode[]
+  edges?: ImportProposalEdge[]
+  questions?: ImportProposalQuestion[]
+  answerKeys?: ImportAnswerKey[]
+}
+
+/** Concatenate per-shard AI results, re-keying nodes/edges so shards cannot collide. */
+function mergeStructuredImportParts(parts: StructuredImportPart[]): {
+  summary: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]
+  questions: ImportProposalQuestion[]; answerKeys: ImportAnswerKey[]
+} {
+  const nodes: ImportProposalNode[] = []
+  const edges: ImportProposalEdge[] = []
+  const questions: ImportProposalQuestion[] = []
+  const answerKeys: ImportAnswerKey[] = []
+  const summaries: string[] = []
+  let nodeSeq = 0
+  let edgeSeq = 0
+  for (const part of parts) {
+    const summary = String(part?.summary ?? '').trim()
+    if (summary) summaries.push(summary)
+    const keyMap = new Map<string, string>()
+    const nodeStart = nodes.length
+    for (const node of Array.isArray(part?.nodes) ? part.nodes : []) {
+      if (!node) continue
+      const oldKey = String((node as any).key ?? '')
+      const newKey = `n${++nodeSeq}`
+      if (oldKey) keyMap.set(oldKey, newKey)
+      nodes.push({ ...node, key: newKey })
+    }
+    for (let i = nodeStart; i < nodes.length; i++) {
+      const parent = nodes[i]!.parentId
+      if (!parent) continue
+      const mapped = keyMap.get(String(parent))
+      nodes[i] = { ...nodes[i]!, parentId: mapped && mapped !== nodes[i]!.key ? mapped : undefined }
+    }
+    for (const edge of Array.isArray(part?.edges) ? part.edges : []) {
+      if (!edge) continue
+      const fromKey = keyMap.get(String(edge.fromKey))
+      const toKey = keyMap.get(String(edge.toKey))
+      if (!fromKey || !toKey || fromKey === toKey) continue
+      edges.push({ ...edge, key: `e${++edgeSeq}`, fromKey, toKey, relation: edge.relation, selected: true })
+    }
+    for (const q of Array.isArray(part?.questions) ? part.questions : []) {
+      if (q) questions.push({ ...q })
+    }
+    for (const ak of Array.isArray(part?.answerKeys) ? part.answerKeys : []) {
+      if (ak) answerKeys.push({ ...ak })
+    }
+  }
+  return { summary: summaries.join(' '), nodes, edges, questions, answerKeys }
 }
 
 export class LearnService {
@@ -93,6 +180,12 @@ export class LearnService {
     return id
   }
 
+  private noteAiWarning(spaceId: string, kind: string, summary: string, diff: Record<string, unknown> = {}, entity = '', entityId = ''): void {
+    try {
+      this.store.recordAudit(spaceId, 'ai.warning', summary.replace(/\s+/g, ' ').slice(0, 400), diff, entity, entityId)
+    } catch { /* a diagnostic warning must not replace the original success or failure */ }
+  }
+
   private async createQuiz(spaceId: string, config: QuizConfig): Promise<Quiz> {
     let count = clamp(Math.trunc(Number(config.count) || 5), 1, 60)
     const timeLimitSec = clamp(Math.trunc(Number(config.timeLimitSec) || 0), 0, 7200)
@@ -148,6 +241,7 @@ export class LearnService {
     let aiJobId = ''
     let seedParent: string | undefined
     let seeds: Question[] = []
+    let requestedVariants = count - ids.length
     if (ids.length < count && full.includeAiVariants !== false && this.store.getSettings().autoVariants) {
       try {
         const settings = this.store.getSettings()
@@ -161,17 +255,27 @@ export class LearnService {
         const plan = shortage()
         const planList = QUIZ_TYPES.filter(t => (plan[t] ?? 0) > 0).map(t => ({ type: t, count: plan[t]! }))
         const need = typeCounts ? planList.reduce((s, p) => s + p.count, 0) : count - ids.length
+        requestedVariants = need
         const gen = await this.ai.generateQuizVariants({
           spaceId, config: full, need, seeds: seedsPayload,
           typePlan: typeCounts ? planList : undefined,
         })
-        if (gen.data.length < need) {
-          throw new LearnError('AI_VARIANTS_SHORT', `AI 只生成了 ${gen.data.length} 道可用变式，还需要 ${need} 道`)
-        }
         variants = gen.data.slice(0, need)
         aiJobId = gen.jobId
+        const batchWarnings = (gen.warnings ?? []).map(w => String(w).slice(0, 180))
+        if (variants.length < need) {
+          aiWarning = `AI 只生成了 ${variants.length} 道可用变式，还需要 ${need - variants.length} 道${batchWarnings.length > 0 ? `（${batchWarnings.join('；')}）` : ''}`
+        } else if (batchWarnings.length > 0) {
+          aiWarning = batchWarnings.join('；')
+        }
       } catch (error: any) {
         aiWarning = error?.message ?? 'AI 补题失败'
+      }
+      if (aiWarning) {
+        this.noteAiWarning(spaceId, 'quiz.variants', `AI 补题警告：${aiWarning}`, {
+          requested: requestedVariants,
+          generated: variants.length, jobId: aiJobId,
+        })
       }
     }
     if (variants.length > 0) {
@@ -199,7 +303,8 @@ export class LearnService {
         }
         if (ids.length < count) {
           const missing = typeCounts ? `缺少：${shortageLabel()}。` : ''
-          throw new LearnError('NOT_ENOUGH_QUESTIONS', `AI 变式没有补齐所需题型（可用 ${ids.length}/${count} 道${typeCounts ? `，${missing}` : ''}）。请重试或调整题型数量。`, { requested: count, available: ids.length, shortage: shortage() })
+          const warningSuffix = aiWarning ? `；AI 补题警告：${aiWarning}` : ''
+          throw new LearnError('NOT_ENOUGH_QUESTIONS', `AI 变式没有补齐所需题型（可用 ${ids.length}/${count} 道${typeCounts ? `，${missing}` : ''}）${warningSuffix}。请重试或调整题型数量。`, { requested: count, available: ids.length, shortage: shortage(), ai: aiWarning })
         }
         return this.store.createQuiz(spaceId, full, { questionIds: ids })
       })
@@ -228,8 +333,56 @@ export class LearnService {
     if (quiz.status === 'active') return quiz
     const pending = (quiz.results ?? []).filter(r => r.gradedBy === 'pending')
     if (pending.length === 0) return quiz
-    const grades = await this.ai.gradeQuiz(spaceId, quizId, pending)
-    if (Object.keys(grades).length > 0) quiz = this.store.applyAiGrades(spaceId, quizId, grades)
+    const warnings: string[] = []
+    let failedItems = 0
+    const hooks = {
+      // Persist each completed grade immediately: a later fatal error must not discard it.
+      onGrade: async (questionId: string, grade: { score: number; feedback: string; errorTags?: string[]; correct?: boolean }) => {
+        quiz = this.store.applyAiGrades(spaceId, quizId, { [questionId]: grade })
+      },
+      onItemFailure: (item: QuizResultItem, error: any) => {
+        failedItems += 1
+        if (warnings.length < 4) {
+          warnings.push(`第 ${Number(item?.order ?? 0) + 1} 题 AI 批改失败：${String(error?.message ?? error).slice(0, 160)}`)
+        }
+      },
+    }
+    try {
+      const grades = await this.ai.gradeQuiz(spaceId, quizId, pending, hooks)
+      if (grades && Object.keys(grades).length > 0) quiz = this.store.applyAiGrades(spaceId, quizId, grades)
+    } catch (error: any) {
+      // onGrade already saved earlier items; refresh to return those partial results.
+      quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
+      warnings.push(`AI 批改中断：${String(error?.message ?? error).slice(0, 180)}`)
+    }
+    const remainingPending = quiz.report?.pendingCount ?? 0
+    if (warnings.length === 0 && remainingPending > 0) warnings.push(`${remainingPending} 道题未返回批改结果。`)
+    if (warnings.length > 0) {
+      const limit = failedItems > 4 ? `；共 ${failedItems} 道题批改失败` : ''
+      const detail = `${[...new Set(warnings)].slice(0, 3).join('；')}${limit}`
+      const summary = `${remainingPending > 0 ? `仍有 ${remainingPending} 道待批改；` : ''}${detail}`
+      quiz = this.annotateQuizGradingWarning(spaceId, quizId, summary)
+      this.noteAiWarning(spaceId, 'quiz.grade', `测验批改警告：${summary}`, {
+        quizId, warnings, failedItems, pendingBefore: pending.length, pendingAfter: quiz.report?.pendingCount ?? remainingPending,
+      }, 'quiz', quizId)
+    }
+    return quiz
+  }
+
+  /** Persist a bounded grading warning in the existing report headline so it stays visible after refresh. */
+  private annotateQuizGradingWarning(spaceId: string, quizId: string, warning: string): Quiz {
+    const message = String(warning ?? '').replace(/\s+/g, ' ').trim().slice(0, 220)
+    let quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
+    if (!message || !quiz.report) return quiz
+    const base = String(quiz.report.headline ?? '').replace(/；?批改提示：[\s\S]*$/, '')
+    const report = { ...quiz.report, headline: `${base}；批改提示：${message}` }
+    try {
+      this.store.db.prepare('UPDATE quiz_reports SET report=?, updated_at=? WHERE quiz_id=?')
+        .run(JSON.stringify(report), nowIso(), quizId)
+      quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
+    } catch {
+      quiz.report = report
+    }
     return quiz
   }
 
@@ -310,88 +463,172 @@ export class LearnService {
     }
     let aborted = false
     let stopped = false
+    const processAnswerBatch = async (batch: ImportProposalQuestion[], context: string): Promise<'continue' | 'stop'> => {
+      if (aborted) { unresolved += batch.length; return 'continue' }
+      if (input.shouldStop?.()) { stopped = true; return 'stop' }
+      const items = batch.map(q => ({
+        id: q.key, content: q.content, type: q.type as QuestionType,
+        options: (q.options ?? []).map(o => ({ key: o.key, text: o.text })), subject: q.subject || undefined,
+      }))
+      let passA: Awaited<ReturnType<LearnAI['answerQuestions']>>
+      let passB: Awaited<ReturnType<LearnAI['answerQuestions']>>
+      try {
+        passA = await this.ai.answerQuestions({ spaceId: input.spaceId, sourceName: input.sourceName, context, items, passLabel: '独立解 A' })
+        passB = await this.ai.answerQuestions({ spaceId: input.spaceId, sourceName: input.sourceName, context, items, passLabel: '独立解 B' })
+      } catch (error: any) {
+        if (String(error?.code ?? '') === 'AI_OUTPUT_TRUNCATED' && batch.length > 1) {
+          // One oversized answer batch: split in half and retry each half recursively.
+          const mid = Math.ceil(batch.length / 2)
+          const firstResult = await processAnswerBatch(batch.slice(0, mid), context)
+          if (firstResult === 'stop') return 'stop'
+          return await processAnswerBatch(batch.slice(mid), context)
+        }
+        lastError = importErrorMessage(error).slice(0, 240)
+        unresolved += batch.length
+        if (/BUDGET|AI_DISABLED|AI_UNAVAILABLE|AI_TIMEOUT/i.test(lastError)) aborted = true
+        return 'continue'
+      }
+      const mapA = new Map(passA.data.map(a => [a.id, a]))
+      const mapB = new Map(passB.data.map(a => [a.id, a]))
+      for (const q of batch) {
+        const first = mapA.get(q.key)
+        const second = mapB.get(q.key)
+        if (!first?.solvable || !second?.solvable || !first.answer || !second.answer) { unresolved += 1; continue }
+        const subjective = SUBJECTIVE_QUESTION_TYPES.includes(q.type as QuestionType)
+        let agree = false
+        let judgeReason = ''
+        if (subjective) {
+          const textA = first.answer.answerText || String((first.answer.answer as any)?.reference ?? '') || first.reasoning || ''
+          const textB = second.answer.answerText || String((second.answer.answer as any)?.reference ?? '') || second.reasoning || ''
+          if (textA.trim() && textB.trim()) {
+            try {
+              const judged = await this.ai.judgeAnswerAgreement({ spaceId: input.spaceId, content: q.content, type: q.type as QuestionType, first: textA, second: textB })
+              agree = judged.data.agree
+              judgeReason = judged.data.reason
+            } catch (error: any) {
+              lastError = importErrorMessage(error).slice(0, 240)
+              unresolved += 1
+              continue
+            }
+          }
+        } else {
+          agree = this.objectiveAnswersAgree(q.type as QuestionType, first.answer, second.answer)
+        }
+        const confidence = Math.round(Math.max(0, Math.min(first.confidence, second.confidence)) * 100) / 100
+        if (agree) {
+          q.answer = first.answer.answer
+          q.answerText = first.answer.answerText || first.reasoning?.slice(0, 200) || ''
+          q.explanation = q.explanation?.trim() ? q.explanation : (first.answer.explanation || first.reasoning || '')
+          q.status = subjective ? 'needs_review' : 'active'
+          q.answerSource = 'ai_verified'
+          q.answerStatus = 'ready'
+          q.answerConfidence = confidence
+          q.answerVerifiedAt = nowIso()
+          q.answerReasoning = first.reasoning || first.answer.explanation || ''
+          delete q.answerDraft
+          q.warning = subjective
+            ? `答案由 AI 两次独立解答一致后补齐（AI 参考答案，置信度 ${Math.round(confidence * 100)}%）；建议人工复核。`
+            : undefined
+          filled += 1
+        } else {
+          q.status = 'needs_review'
+          q.answerSource = 'ai_conflict'
+          q.answerStatus = 'conflict'
+          q.answerConfidence = confidence
+          q.answerVerifiedAt = nowIso()
+          q.warning = `两次独立 AI 解答不一致，已进入待复核；不用于自动判分。${judgeReason ? ` 复核意见：${judgeReason}` : ''}`
+          q.answerDraft = JSON.stringify({
+            first: { answer: first.answer.answer, answerText: first.answer.answerText, confidence: first.confidence, evidence: first.evidence, reasoning: first.reasoning },
+            second: { answer: second.answer.answer, answerText: second.answer.answerText, confidence: second.confidence, evidence: second.evidence, reasoning: second.reasoning },
+            judgeReason: judgeReason || undefined,
+          }).slice(0, 6000)
+          conflicts += 1
+        }
+      }
+      if (input.checkpoint) await input.checkpoint()
+      return 'continue'
+    }
     outer: for (const [chunkIndex, group] of [...groups.entries()].sort((a, b) => a[0] - b[0])) {
       const context = chunkIndex >= 0 ? input.chunks[chunkIndex]!.text : input.fullText.slice(0, 8000)
       for (let offset = 0; offset < group.length; offset += ANSWER_BATCH_SIZE) {
         if (aborted) { unresolved += Math.min(ANSWER_BATCH_SIZE, group.length - offset); continue }
         if (input.shouldStop?.()) { stopped = true; break outer }
         const batch = group.slice(offset, offset + ANSWER_BATCH_SIZE)
-        const items = batch.map(q => ({
-          id: q.key, content: q.content, type: q.type as QuestionType,
-          options: (q.options ?? []).map(o => ({ key: o.key, text: o.text })), subject: q.subject || undefined,
-        }))
-        let passA: Awaited<ReturnType<LearnAI['answerQuestions']>>
-        let passB: Awaited<ReturnType<LearnAI['answerQuestions']>>
-        try {
-          passA = await this.ai.answerQuestions({ spaceId: input.spaceId, sourceName: input.sourceName, context, items, passLabel: '独立解 A' })
-          passB = await this.ai.answerQuestions({ spaceId: input.spaceId, sourceName: input.sourceName, context, items, passLabel: '独立解 B' })
-        } catch (error: any) {
-          lastError = String(error?.message ?? error).slice(0, 240)
-          unresolved += batch.length
-          if (/BUDGET|AI_DISABLED|AI_UNAVAILABLE|AI_TIMEOUT/i.test(lastError)) aborted = true
-          continue
-        }
-        const mapA = new Map(passA.data.map(a => [a.id, a]))
-        const mapB = new Map(passB.data.map(a => [a.id, a]))
-        for (const q of batch) {
-          const first = mapA.get(q.key)
-          const second = mapB.get(q.key)
-          if (!first?.solvable || !second?.solvable || !first.answer || !second.answer) { unresolved += 1; continue }
-          const subjective = SUBJECTIVE_QUESTION_TYPES.includes(q.type as QuestionType)
-          let agree = false
-          let judgeReason = ''
-          if (subjective) {
-            const textA = first.answer.answerText || String((first.answer.answer as any)?.reference ?? '') || first.reasoning || ''
-            const textB = second.answer.answerText || String((second.answer.answer as any)?.reference ?? '') || second.reasoning || ''
-            if (textA.trim() && textB.trim()) {
-              try {
-                const judged = await this.ai.judgeAnswerAgreement({ spaceId: input.spaceId, content: q.content, type: q.type as QuestionType, first: textA, second: textB })
-                agree = judged.data.agree
-                judgeReason = judged.data.reason
-              } catch (error: any) {
-                lastError = String(error?.message ?? error).slice(0, 240)
-                unresolved += 1
-                continue
-              }
-            }
-          } else {
-            agree = this.objectiveAnswersAgree(q.type as QuestionType, first.answer, second.answer)
-          }
-          const confidence = Math.round(Math.max(0, Math.min(first.confidence, second.confidence)) * 100) / 100
-          if (agree) {
-            q.answer = first.answer.answer
-            q.answerText = first.answer.answerText || first.reasoning?.slice(0, 200) || ''
-            q.explanation = q.explanation?.trim() ? q.explanation : (first.answer.explanation || first.reasoning || '')
-            q.status = subjective ? 'needs_review' : 'active'
-            q.answerSource = 'ai_verified'
-            q.answerStatus = 'ready'
-            q.answerConfidence = confidence
-            q.answerVerifiedAt = nowIso()
-            q.answerReasoning = first.reasoning || first.answer.explanation || ''
-            delete q.answerDraft
-            q.warning = subjective
-              ? `答案由 AI 两次独立解答一致后补齐（AI 参考答案，置信度 ${Math.round(confidence * 100)}%）；建议人工复核。`
-              : undefined
-            filled += 1
-          } else {
-            q.status = 'needs_review'
-            q.answerSource = 'ai_conflict'
-            q.answerStatus = 'conflict'
-            q.answerConfidence = confidence
-            q.answerVerifiedAt = nowIso()
-            q.warning = `两次独立 AI 解答不一致，已进入待复核；不用于自动判分。${judgeReason ? ` 复核意见：${judgeReason}` : ''}`
-            q.answerDraft = JSON.stringify({
-              first: { answer: first.answer.answer, answerText: first.answer.answerText, confidence: first.confidence, evidence: first.evidence, reasoning: first.reasoning },
-              second: { answer: second.answer.answer, answerText: second.answer.answerText, confidence: second.confidence, evidence: second.evidence, reasoning: second.reasoning },
-              judgeReason: judgeReason || undefined,
-            }).slice(0, 6000)
-            conflicts += 1
-          }
-        }
-        if (input.checkpoint) await input.checkpoint()
+        const result = await processAnswerBatch(batch, context)
+        if (result === 'stop') break outer
       }
     }
     return { filled, conflicts, unresolved, lastError, stopped }
+  }
+
+  /** Structured stage for one pure-text shard; recursively halves the text on output truncation. */
+  private async analyzeStructuredImportShard(input: {
+    spaceId: string; sourceName: string; sourceKind: 'file' | 'share' | 'text'
+    chunkIndex: number; chunkTotal: number; text: string
+  }): Promise<StructuredImportPart> {
+    try {
+      const res = await this.ai.analyzeImport({
+        spaceId: input.spaceId, sourceName: input.sourceName, sourceKind: input.sourceKind,
+        text: input.text, chunk: { index: input.chunkIndex, total: input.chunkTotal },
+        stage: 'structured',
+      })
+      const data: any = res.data ?? {}
+      return {
+        summary: String(data.summary ?? '').trim(),
+        nodes: Array.isArray(data.nodes) ? data.nodes : [],
+        edges: Array.isArray(data.edges) ? data.edges : [],
+        questions: Array.isArray(data.questions) ? data.questions : [],
+        answerKeys: Array.isArray(data.answerKeys) ? data.answerKeys : [],
+      }
+    } catch (error: any) {
+      if (String(error?.code ?? '') !== 'AI_OUTPUT_TRUNCATED') throw error
+      if (input.text.length <= MIN_STRUCTURED_SPLIT_CHARS) throw error
+      const parts = splitTextForStructuredRetry(input.text)
+      if (!parts) throw error
+      const first = await this.analyzeStructuredImportShard({ ...input, text: parts[0] })
+      const second = await this.analyzeStructuredImportShard({ ...input, text: parts[1] })
+      return mergeStructuredImportParts([first, second])
+    }
+  }
+
+  /** Page pipeline: one page image → AI transcription → pure-text sharding → AI structured extraction. */
+  private async analyzePageImportChunk(input: {
+    spaceId: string; sourceName: string; sourceKind: 'file' | 'share' | 'text'
+    chunkIndex: number; chunkTotal: number
+    pages: Array<{ data: Buffer; mediaType: string; name: string; pageNumber: number }>
+  }): Promise<{
+    summary: string; transcript: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]
+    questions: ImportProposalQuestion[]; answerKeys: ImportAnswerKey[]; warnings: string[]
+  }> {
+    const transcribed = await this.ai.analyzeImport({
+      spaceId: input.spaceId, sourceName: input.sourceName, sourceKind: input.sourceKind, text: '',
+      chunk: { index: input.chunkIndex, total: input.chunkTotal }, pages: input.pages,
+      window: { index: input.chunkIndex, total: input.chunkTotal }, stage: 'transcribe',
+    })
+    const transcript = String(transcribed.data?.transcript ?? '')
+    const warnings: string[] = []
+    if (!transcript.trim()) {
+      warnings.push(`AI 没有返回第 ${input.chunkIndex + 1} 页的页面转写：可能当前模型不支持图片视觉输入，或页面为空、无法读取。请检查页面，或切换支持视觉输入的模型后重试。`)
+    }
+    const parts: StructuredImportPart[] = []
+    if (transcript.trim()) {
+      for (const shard of chunkSourceText(transcript)) {
+        parts.push(await this.analyzeStructuredImportShard({
+          spaceId: input.spaceId, sourceName: input.sourceName, sourceKind: input.sourceKind,
+          chunkIndex: input.chunkIndex, chunkTotal: input.chunkTotal, text: shard.text,
+        }))
+      }
+    }
+    const merged = mergeStructuredImportParts(parts)
+    const summaryBits: string[] = []
+    const transcribedSummary = String(transcribed.data?.summary ?? '').trim()
+    if (transcribedSummary) summaryBits.push(transcribedSummary)
+    if (merged.summary) summaryBits.push(merged.summary)
+    const summary = summaryBits.join(' ') || (transcript.trim() ? '' : 'AI 页面转写为空，未进行结构化提取。')
+    return {
+      summary, transcript, nodes: merged.nodes, edges: merged.edges,
+      questions: merged.questions, answerKeys: merged.answerKeys, warnings,
+    }
   }
 
   private async analyzeImportText(input: { spaceId: string; name: string; kind: 'file' | 'share' | 'text'; text: string }): Promise<{
@@ -527,7 +764,7 @@ export class LearnService {
   }
 
   private mergeImportChunkAnalyses(input: {
-    spaceId: string; sourceName: string; totalChunks: number
+    spaceId: string; sourceName: string; totalChunks: number; sourceKind?: string; pageMode?: boolean
     done: Array<{ index: number; data: any }>; failed: number[]
   }): { summary: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]; questions: ImportProposalQuestion[]; answerKeys: ImportAnswerKey[]; transcript: string; coverage: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }; warnings: string[] } {
     const nodes: ImportProposalNode[] = []
@@ -541,6 +778,7 @@ export class LearnService {
     const qSeen = new Set<string>()
     let qSeq = 0
     const summaries: string[] = []
+    const chunkWarnings: string[] = []
     for (const { index, data } of input.done.slice().sort((a, b) => a.index - b.index)) {
       const keyMap = new Map<string, string>()
       for (const an of (data?.nodes ?? []) as ImportProposalNode[]) {
@@ -572,20 +810,31 @@ export class LearnService {
         const sig = String(aq.content ?? '').replace(/\s+/g, '').toLowerCase()
         if (!sig || qSeen.has(sig)) continue
         qSeen.add(sig)
-        questions.push({ ...aq, key: `q${++qSeq}`, spaceId: input.spaceId, selected: true })
+        const safePage = Number.isFinite(Number(aq.sourcePage)) && Number(aq.sourcePage) > 0 ? Number(aq.sourcePage) : (input.pageMode ? index + 1 : undefined)
+        questions.push({
+          ...aq, key: `q${++qSeq}`, spaceId: input.spaceId, selected: true,
+          ...(safePage !== undefined ? { sourcePage: safePage } : {}),
+          source: { ...(aq.source ?? {}), kind: (input.sourceKind ?? aq.source?.kind ?? 'file') as any, fileName: input.sourceName, chunkIndex: index, ...(safePage !== undefined ? { page: safePage } : {}) },
+        })
       }
       for (const [i, ak] of (Array.isArray(data?.answerKeys) ? data.answerKeys : []).entries()) {
         const keyText = String(ak?.answerText ?? ak?.evidence ?? '').trim()
         if (!keyText && !ak?.answer) continue
+        const keyPage = Number.isFinite(Number(ak?.sourcePage)) && Number(ak?.sourcePage) > 0 ? Number(ak?.sourcePage) : (input.pageMode ? index + 1 : undefined)
         answerKeys.push({
-          ...ak, key: `k${index + 1}_${i + 1}`,
-          sourceChunkIndex: typeof ak?.sourceChunkIndex === 'number' ? ak.sourceChunkIndex : index,
+          ...ak, key: `k${index + 1}_${i + 1}`, sourceChunkIndex: index, ...(keyPage !== undefined ? { sourcePage: keyPage } : {}),
         })
       }
       if (data?.summary) summaries.push(String(data.summary).trim())
       if (data?.transcript) transcriptParts.push(String(data.transcript).trim())
+      if (Array.isArray(data?.warnings)) {
+        for (const warning of data.warnings) {
+          const text = String(warning ?? '').trim()
+          if (text) chunkWarnings.push(text)
+        }
+      }
     }
-    const warnings: string[] = []
+    const warnings: string[] = [...new Set(chunkWarnings)]
     if (input.failed.length > 0) warnings.push(`有 ${input.failed.length}/${input.totalChunks} 块未完成模型分析（第 ${input.failed.map(i => i + 1).join('、')} 块）；未解析部分没有用本地规则替代，可重试失败块。`)
     if (input.done.length === 0) warnings.push('AI 分析未成功：原文已保留，但尚未生成题目或知识点。')
     const summary = input.done.length > 0
@@ -658,23 +907,27 @@ export class LearnService {
       warnings = [...src.warnings]
       sourceHash = this.importSourceHash(sourceText)
     }
+    if (!pageMode) {
+      sourceText = sourceText.replace(/\r\n?/g, '\n')
+      sourceHash = this.importSourceHash(sourceText)
+    }
     const title = String(p.title ?? '').trim() || sourceName || '导入资料'
     let chunks: Array<{ index: number; start: number; end: number; textHash: string; kind?: string; attachments?: string[] }>
     if (pageMode) {
       chunks = []
-      const windowSize = 2
+      const windowSize = 1
       for (let i = 0; i < pageFiles.length; i += windowSize) {
         const attachments = pageFiles.slice(i, i + windowSize)
         const hashes = attachments.map(f => createHash('sha1').update(fs.readFileSync(f)).digest('hex'))
         chunks.push({
           index: chunks.length, start: 0, end: 0, kind: 'pages', attachments,
-          textHash: createHash('sha1').update(`import-pages-v1\n${hashes.join('\n')}`).digest('hex'),
+          textHash: createHash('sha1').update(`import-pages-v2\n${hashes.join('\n')}`).digest('hex'),
         })
       }
       if (chunks.length === 0) throw new LearnError('EMPTY_FILE', '没有可交给 AI 的页面。')
     } else {
       chunks = chunkSourceText(sourceText).map(c => ({
-        ...c, kind: 'text', textHash: createHash('sha1').update('import-text-v1\n' + c.text).digest('hex'),
+        ...c, kind: 'text', textHash: createHash('sha1').update('import-text-v2\n' + c.text).digest('hex'),
       }))
     }
     const docPlan = {
@@ -706,7 +959,7 @@ export class LearnService {
   private getImportJob(spaceId: string, jobId: string): ImportJobState {
     const job = this.store.getImportBatch(spaceId, jobId)
     const state: ImportJobState = { job }
-    if (['preview_ready', 'preview', 'committed', 'undone'].includes(job.status)) {
+    if (['preview_ready', 'preview', 'committed', 'undone', 'failed'].includes(job.status)) {
       const preview = this.getImportPreviewIfReady(spaceId, jobId)
       if (preview) state.preview = preview
     }
@@ -721,7 +974,7 @@ export class LearnService {
       try {
         const current = this.store.getImportBatch(spaceId, jobId)
         this.store.updateImportJob(spaceId, jobId, {
-          status: 'failed', stage: 'failed', paused: false, error: String(error?.message ?? error).slice(0, 600),
+          status: 'failed', stage: 'failed', paused: false, error: importErrorMessage(error),
           progress: { ...(current.progress ?? { totalChunks: 0, analyzedChunks: 0, failedChunks: [] }), message: '导入任务失败' },
         })
       } catch { /* ignore */ }
@@ -750,7 +1003,15 @@ export class LearnService {
     const started = await this.startImportJob(spaceId, p)
     await this.waitForImportJob(spaceId, started.job.id)
     const job = this.store.getImportBatch(spaceId, started.job.id)
-    if (job.status === 'failed' || job.status === 'cancelled') throw new LearnError('IMPORT_FAILED', job.error || '导入解析失败，请重试。', { jobId: job.id })
+    if (job.status === 'failed') {
+      // All chunks failed: keep the legacy synchronous preview shape (pending engine + warnings),
+      // while the background job itself is reported as failed.
+      if ((job.progress?.stage as string | undefined) !== 'failed') throw new LearnError('IMPORT_FAILED', job.error || '导入解析失败，请重试。', { jobId: job.id })
+      const preserved = this.getImportPreviewIfReady(spaceId, job.id)
+      if (preserved) return preserved
+      throw new LearnError('IMPORT_FAILED', job.error || '导入解析失败，请重试。', { jobId: job.id })
+    }
+    if (job.status === 'cancelled') throw new LearnError('IMPORT_FAILED', job.error || '导入解析失败，请重试。', { jobId: job.id })
     return this.store.getImportPreview(spaceId, job.id)
   }
 
@@ -872,7 +1133,7 @@ export class LearnService {
       const { key, index } = candidates[0]!
       if (this.applyMatchedAnswer(q, key.answer, key.answerText, key.explanation, {
         source: 'material_matched', confidence: 0.98, evidence: key.evidence,
-        ref: { matchedFrom: 'file_answer_key', keyId: key.key, keyLabel: key.label, keySection: key.section, sourceChunkIndex: key.sourceChunkIndex, matchedBy: 'deterministic' },
+        ref: { matchedFrom: 'file_answer_key', keyId: key.key, keyLabel: key.label, keySection: key.section, sourceChunkIndex: key.sourceChunkIndex, sourcePage: key.sourcePage, matchedBy: 'deterministic' },
         reasoning: '按题号/章节唯一匹配文件答案区',
       })) { matched += 1; usedKeys.add(index) }
     }
@@ -884,11 +1145,13 @@ export class LearnService {
     const remaining = input.questions.filter(q => q.answerSource === 'missing')
     const availableEntries = entries.filter(({ index }) => !usedKeys.has(index))
     if (remaining.length === 0 || availableEntries.length === 0) return { matched, warnings, stopped: false }
-    const availableKeys = availableEntries.map(({ key }) => key)
     for (let offset = 0; offset < remaining.length; offset += 30) {
       if (input.shouldStop?.()) return { matched, warnings, stopped: true }
       const batch = remaining.slice(offset, offset + 30).filter(q => q.answerSource === 'missing')
       if (batch.length === 0) continue
+      const currentEntries = entries.filter(({ index }) => !usedKeys.has(index))
+      if (currentEntries.length === 0) break
+      const availableKeys = currentEntries.map(({ key }) => key)
       const items = batch.map(q => ({
         id: q.key, content: q.content, type: q.type as QuestionType,
         options: (q.options ?? []).map(o => ({ key: o.key, text: o.text })), subject: q.subject || undefined,
@@ -911,13 +1174,14 @@ export class LearnService {
         if (usedInBatch.has(m.keyIndex)) continue
         const q = batch.find(x => x.key === m.questionId)
         if (!q || q.answerSource !== 'missing') continue
-        const key = availableKeys[m.keyIndex]!
+        const keyEntry = currentEntries[m.keyIndex]!
+        const key = keyEntry.key
         if (!this.answerTypeCompatible(key.typeHint, q.type as QuestionType)) continue
         if (this.applyMatchedAnswer(q, key.answer, key.answerText, key.explanation, {
           source: 'material_matched', confidence: m.confidence, evidence: key.evidence,
-          ref: { matchedFrom: 'file_answer_key', keyId: key.key, keyLabel: key.label, keySection: key.section, sourceChunkIndex: key.sourceChunkIndex, matchedBy: 'model' },
+          ref: { matchedFrom: 'file_answer_key', keyId: key.key, keyLabel: key.label, keySection: key.section, sourceChunkIndex: key.sourceChunkIndex, sourcePage: key.sourcePage, matchedBy: 'model' },
           reasoning: m.reason || '模型复核为同一题的答案区条目',
-        })) { matched += 1; usedInBatch.add(m.keyIndex) }
+        })) { matched += 1; usedInBatch.add(m.keyIndex); usedKeys.add(keyEntry.index) }
       }
       if (input.checkpoint) await input.checkpoint()
     }
@@ -1048,7 +1312,7 @@ export class LearnService {
     if (stopCheck()) return
 
     // 1) Document-level classification (non-fatal; extraction can still proceed if classifier fails).
-    if (!job.docType && typeof (this.ai as any).classifyDocument === 'function') {
+    if (!pageMode && !job.docType && typeof (this.ai as any).classifyDocument === 'function') {
       saveProgress({ stage: 'classify', message: '模型正在识别文档类型/目录/主题…' }, { status: 'analyzing', stage: 'classify' })
       try {
         const cls = await this.ai.classifyDocument({ spaceId, sourceName: row.source_name, sourceKind: row.source_kind, text: sourceText })
@@ -1070,23 +1334,30 @@ export class LearnService {
       if (cached) {
         this.store.updateImportChunk(batchId, chunkRow.index, { status: 'done', analysis: cached, error: null })
       } else {
-        saveProgress({ stage: 'analyzing', message: `AI 正在分析第 ${chunkRow.index + 1}/${chunkRows0.length} 块…` }, { status: 'analyzing', stage: 'analyzing' })
+        const pageChunk = pageMode || fresh.kind === 'pages'
+        saveProgress({
+          stage: 'analyzing',
+          message: pageChunk
+            ? `AI 正在逐页转写并分片结构化提取第 ${chunkRow.index + 1}/${chunkRows0.length} 页…`
+            : `AI 正在分析第 ${chunkRow.index + 1}/${chunkRows0.length} 块…`,
+        }, { status: 'analyzing', stage: 'analyzing' })
         try {
-          if (pageMode || fresh.kind === 'pages') {
+          if (pageChunk) {
             const pages = (fresh.attachments ?? []).map((imagePath, idx) => {
               const m = /page-(\d+)\.png$/.exec(imagePath)
               return {
-                data: fs.readFileSync(imagePath), mediaType: 'image/png', name: path.basename(imagePath),
+                data: fs.readFileSync(imagePath), name: path.basename(imagePath),
+                mediaType: (() => { const ext = path.extname(imagePath).toLowerCase(); return ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/png' })(),
                 pageNumber: m ? Number(m[1]) : chunkRow.index + idx + 1,
               }
             })
             if (pages.length === 0) throw new LearnError('AI_RENDER_FAILED', '该分块缺少页面图片。')
-            const res = await this.ai.analyzeImport({
-              spaceId, sourceName: row.source_name, sourceKind: row.source_kind, text: '',
-              chunk: { index: chunkRow.index, total: chunkRows0.length },
-              pages, window: { index: chunkRow.index, total: chunkRows0.length },
+            const analysis = await this.analyzePageImportChunk({
+              spaceId, sourceName: row.source_name, sourceKind: row.source_kind,
+              chunkIndex: chunkRow.index, chunkTotal: chunkRows0.length, pages,
             })
-            this.store.updateImportChunk(batchId, chunkRow.index, { status: 'done', analysis: JSON.stringify(res.data), error: null })
+            if (!String(analysis.transcript ?? '').trim()) throw new LearnError('AI_VISION_EMPTY', 'AI 没有返回页面转写：可能当前模型不支持图片视觉输入，或页面无法读取。请切换支持图片的模型后重试。')
+            this.store.updateImportChunk(batchId, chunkRow.index, { status: 'done', analysis: JSON.stringify(analysis), error: null })
           } else {
             const res = await this.ai.analyzeImport({
               spaceId, sourceName: row.source_name, sourceKind: row.source_kind, text: chunks[chunkRow.index]!.text,
@@ -1095,7 +1366,7 @@ export class LearnService {
             this.store.updateImportChunk(batchId, chunkRow.index, { status: 'done', analysis: JSON.stringify(res.data), error: null })
           }
         } catch (error: any) {
-          this.store.updateImportChunk(batchId, chunkRow.index, { status: 'failed', analysis: null, error: String(error?.message ?? error).slice(0, 600) })
+          this.store.updateImportChunk(batchId, chunkRow.index, { status: 'failed', analysis: null, error: importErrorMessage(error) })
         }
       }
       const rowsNow = this.store.listImportChunks(batchId)
@@ -1115,7 +1386,7 @@ export class LearnService {
       try { doneChunks.push({ index: c.index, data: JSON.parse(c.analysis) }) } catch { /* ignore corrupt cache row */ }
     }
     const failed = rowsAfter.filter(c => c.status === 'failed').map(c => c.index)
-    const merged = this.mergeImportChunkAnalyses({ spaceId, sourceName: row.source_name, totalChunks: rowsAfter.length, done: doneChunks, failed })
+    const merged = this.mergeImportChunkAnalyses({ spaceId, sourceName: row.source_name, sourceKind: row.source_kind, pageMode, totalChunks: rowsAfter.length, done: doneChunks, failed })
     job = this.store.getImportBatch(spaceId, batchId)
     const priorDraft = this.store.getImportPreview(spaceId, batchId)
     const scopeTags = Array.isArray(plan.tags) ? plan.tags : []
@@ -1123,11 +1394,25 @@ export class LearnService {
       for (const q of merged.questions) q.tags = [...new Set([...(q.tags ?? []), ...scopeTags])]
       for (const n of merged.nodes) n.tags = [...new Set([...(n.tags ?? []), ...scopeTags])]
     }
+    if (pageMode) {
+      merged.summary = `页面导入采用分阶段 AI 分析：先由 AI 逐页视觉转写，再把转写文本做纯文本分片并交由 AI 做结构化提取。${merged.summary}`
+      merged.warnings.unshift('页面模式采用分阶段 AI 分析：先逐页转写页面图片为文本（transcribe），再对转写文本做纯文本分片并结构化提取（structured：题目/答案区/知识点/相似题）；未使用本地规则做任何语义识别。')
+    }
     if (doneChunks.length === 0) {
       merged.warnings.push('AI 当前不可用或全部分块分析失败：资料原文已保留，尚未进行语义解析，也没有使用本地规则代替。可稍后重试。')
     }
     if (pageMode && doneChunks.length > 0 && !String(merged.transcript ?? '').trim()) {
       merged.warnings.push('AI 没有返回页面转写：可能当前模型不支持图片视觉输入，或页面无法读取。请切换支持图片的模型后重试。')
+    }
+    if (pageMode && !job.docType && String(merged.transcript ?? '').trim() && typeof (this.ai as any).classifyDocument === 'function') {
+      try {
+        const cls = await this.ai.classifyDocument({ spaceId, sourceName: row.source_name, sourceKind: row.source_kind, text: merged.transcript })
+        this.store.updateImportJob(spaceId, batchId, { docType: cls.data.docType, outline: cls.data.outline })
+        job = this.store.getImportBatch(spaceId, batchId)
+        if (cls.data.summary) baseWarnings.push(`模型文档识别：${cls.data.docType} · ${cls.data.summary}`)
+      } catch (error: any) {
+        baseWarnings.push(`文档类型自动识别未完成：${String(error?.message ?? error).slice(0, 200)}（继续处理预览）`)
+      }
     }
     const preview: ImportPreview = {
       ...merged, batchId, spaceId, sourceName: job.sourceName, sourceKind: job.sourceKind as any, parsedAt: nowIso(),
@@ -1139,6 +1424,17 @@ export class LearnService {
       documentPlan: { ...plan, docType: job.docType, outline: job.outline, inputMode: pageMode ? 'pages' : 'text', pageCount: pageMode ? rowsAfter.reduce((n, c) => n + (c.attachments?.length ?? 0), 0) : undefined },
     }
     this.preserveAnsweredImportQuestions(priorDraft, preview)
+    if (doneChunks.length === 0 && failed.length > 0 && !handle.cancelRequested && !handle.pauseRequested) {
+      const failedRows = rowsAfter.filter(c => c.status === 'failed')
+      const details = failedRows.map(c => `第 ${c.index + 1} 块：${String(c.error || '分析失败（无错误信息）')}`).join('；')
+      const errorMessage = `AI 未能完成任何分块分析（0/${rowsAfter.length} 块成功，${failed.length} 块失败）。${details}`.slice(0, 600)
+      this.store.updateImportJob(spaceId, batchId, {
+        status: 'failed', stage: 'failed', paused: false, error: errorMessage,
+        proposal: preview, summary: preview.summary,
+        progress: { ...progress, totalChunks: rowsAfter.length, analyzedChunks: 0, failedChunks: failed, stage: 'failed', message: 'AI 分析失败，可重试失败块' },
+      })
+      return
+    }
     const answeringCounts = this.countImportAnswerStates(preview.questions)
     progress = {
       ...progress, totalChunks: rowsAfter.length, analyzedChunks: doneChunks.length, failedChunks: failed,
@@ -1349,28 +1645,128 @@ export class LearnService {
     const activeTag = this.store.getActiveTag()
     const docs = this.store.listKnowledgeDocs(spaceId, activeTag).filter(d => d.kind !== 'handout')
     const nodes = this.store.listNodes(spaceId)
-    const questions = this.store.listQuestions(spaceId, { limit: 8 } as any).items
+    const questionList = this.store.listQuestions(spaceId, { limit: 8 } as any)
+    const questions = questionList.items
+    const totalQuestions = Number(questionList.total ?? questions.length)
+    const PER_DOC_CHARS = 9000
+    const MATERIAL_CORPUS_CHARS = 30_000
+    const DOC_GAP = '\n[…节选…]\n'
+    const clipBody = (text: string, max: number): { text: string; omittedChars: number } => {
+      if (text.length <= max) return { text, omittedChars: 0 }
+      if (max <= 0) return { text: '', omittedChars: text.length }
+      if (max <= DOC_GAP.length + 240) return { text: text.slice(0, max), omittedChars: text.length - max }
+      const available = max - DOC_GAP.length
+      const tail = Math.min(400, Math.floor(available / 3))
+      const head = available - tail
+      return {
+        text: text.slice(0, head) + DOC_GAP + (tail > 0 ? text.slice(-tail) : ''),
+        omittedChars: Math.max(0, text.length - head - tail),
+      }
+    }
+    const warnings: string[] = []
+    const includedDocs: Array<{ id: string; title: string; originalChars: number; includedChars: number; truncated: boolean; omittedChars: number }> = []
+    const omittedSources: Array<{ id: string; title: string; reason: string; chars: number }> = []
     let corpus = ''
     for (const summary of docs) {
       const doc = this.store.getKnowledgeDoc(spaceId, summary.id)
-      const body = doc.text.length > 9000 ? doc.text.slice(0, 8400) + '\n[…节选…]\n' + doc.text.slice(-400) : doc.text
-      corpus += `\n\n### 资料《${doc.title}》（标签：${doc.tags.join('、') || '无'}）\n${body}`
-      if (corpus.length > 30_000) { corpus = corpus.slice(0, 30_000) + '\n[…资料较多，已截断…]'; break }
+      const header = `\n\n### 资料《${doc.title}》（标签：${doc.tags.join('、') || '无'}）\n`
+      const available = MATERIAL_CORPUS_CHARS - corpus.length - header.length
+      if (available < 0) {
+        omittedSources.push({ id: doc.id, title: doc.title, reason: `资料总长度超过 ${MATERIAL_CORPUS_CHARS} 字上限，未纳入本次讲义`, chars: doc.text.length })
+        continue
+      }
+      const maxBody = Math.min(PER_DOC_CHARS, available)
+      const body = clipBody(doc.text ?? '', maxBody)
+      if ((doc.text ?? '').trim().length > 0 && body.text.length === 0) {
+        omittedSources.push({ id: doc.id, title: doc.title, reason: `资料总长度超过 ${MATERIAL_CORPUS_CHARS} 字上限，未纳入本次讲义`, chars: doc.text.length })
+        continue
+      }
+      corpus += header + body.text
+      includedDocs.push({
+        id: doc.id, title: doc.title, originalChars: doc.text.length, includedChars: body.text.length,
+        truncated: body.omittedChars > 0, omittedChars: body.omittedChars,
+      })
     }
+    const truncatedDocs = includedDocs.filter(d => d.truncated)
+    if (truncatedDocs.length > 0) {
+      warnings.push(`${truncatedDocs.length} 份资料因单份 ${PER_DOC_CHARS} 字或总长度上限仅保留节选：${truncatedDocs.slice(0, 3).map(d => `《${d.title}》`).join('、')}${truncatedDocs.length > 3 ? ' 等' : ''}`)
+    }
+    if (omittedSources.length > 0) {
+      warnings.push(`${omittedSources.length} 份资料未纳入讲义（总长度超过 ${MATERIAL_CORPUS_CHARS} 字）：${omittedSources.slice(0, 3).map(d => `《${d.title}》`).join('、')}${omittedSources.length > 3 ? ' 等' : ''}`)
+    }
+    let truncated = truncatedDocs.length > 0 || omittedSources.length > 0
+    // Keep the entire prompt corpus within the same 30k limit, including the knowledge-tree
+    // and example sections. Counts below reflect what was actually included.
+    let includedNodeCount = 0
     if (nodes.length > 0) {
-      corpus += '\n\n### 知识树知识点\n' + nodes.slice(0, 60).map(n => `- ${n.title}（${n.kind}）：${String(n.summary ?? '').slice(0, 220)}`).join('\n')
+      const lines = nodes.slice(0, 60).map(n => `- ${n.title}（${n.kind}）：${String(n.summary ?? '').slice(0, 220)}`)
+      let section = '\n\n### 知识树知识点\n'
+      for (const line of lines) {
+        const piece = (includedNodeCount === 0 ? '' : '\n') + line
+        if (corpus.length + section.length + piece.length > MATERIAL_CORPUS_CHARS) break
+        section += piece
+        includedNodeCount += 1
+      }
+      if (includedNodeCount > 0) corpus += section
     }
+    let includedQuestionCount = 0
     if (questions.length > 0) {
-      corpus += '\n\n### 例题与参考答案\n' + questions.slice(0, 8).map((q, i) => `${i + 1}. [${typeLabel(q.type)}] ${q.content.slice(0, 500)}\n答案：${(q.answerText || '').slice(0, 300) || JSON.stringify(q.answer).slice(0, 300)}`).join('\n')
+      const lines = questions.slice(0, 8).map((q, i) => `${i + 1}. [${typeLabel(q.type)}] ${q.content.slice(0, 500)}\n答案：${(q.answerText || '').slice(0, 300) || JSON.stringify(q.answer).slice(0, 300)}`)
+      let section = '\n\n### 例题与参考答案\n'
+      for (const line of lines) {
+        const piece = (includedQuestionCount === 0 ? '' : '\n') + line
+        if (corpus.length + section.length + piece.length > MATERIAL_CORPUS_CHARS) break
+        section += piece
+        includedQuestionCount += 1
+      }
+      if (includedQuestionCount > 0) corpus += section
+    }
+    if (nodes.length > includedNodeCount) {
+      truncated = true
+      warnings.push(`知识树共 ${nodes.length} 个知识点，仅纳入前 ${includedNodeCount} 个`)
+    }
+    if (totalQuestions > includedQuestionCount) {
+      truncated = true
+      warnings.push(`共 ${totalQuestions} 道例题，仅纳入前 ${includedQuestionCount} 道`)
     }
     if (!corpus.trim()) throw new LearnError('NO_MATERIAL', activeTag ? `标签「${activeTag}」下还没有可用于生成讲义的资料或知识点。` : '还没有可用于生成讲义的资料或知识点。')
     const title = String(p.title ?? '').trim() || `${activeTag || '综合'}整合讲义`
-    const res = await this.ai.generateHandout({ spaceId, title, tag: activeTag, corpus })
+    const coverage = {
+      truncated, totalDocs: docs.length, includedDocs: includedDocs.length,
+      omittedTitles: omittedSources.map(d => d.title), warnings: warnings.slice(0, 6),
+    }
+    const res = await this.ai.generateHandout({ spaceId, title, tag: activeTag, corpus, coverage })
+    const coverageNotice = truncated && warnings.length > 0
+      ? `> **覆盖提示**：${warnings.join('；')}。以上限制会影响讲义完整性，请以原始资料为准。\n\n`
+      : ''
+    const markdown = coverageNotice + res.data.markdown
+    const sourceParts: string[] = []
+    if (docs.length > 0) {
+      sourceParts.push(truncatedDocs.length > 0 || omittedSources.length > 0 ? `参考 ${includedDocs.length}/${docs.length} 份资料` : `汇总 ${docs.length} 份资料`)
+    }
+    if (nodes.length > 0) sourceParts.push(`${includedNodeCount}/${nodes.length} 个知识点`)
+    if (totalQuestions > 0) sourceParts.push(`${includedQuestionCount}/${totalQuestions} 道例题`)
+    const sourceNote = `${sourceParts.join('、') || '未引用知识库素材'}${truncated ? '（覆盖不完整，详见讲义提示）' : ''}`
     const doc = this.store.createKnowledgeDoc({
       spaceId, title: res.data.title || title, kind: 'handout', tags: activeTag ? [activeTag] : [],
-      source: { kind: 'ai', note: `汇总 ${docs.length} 份资料、${nodes.length} 个知识点、${questions.length} 道例题`, at: nowIso() },
-      text: res.data.markdown,
-      meta: { tag: activeTag, generatedAt: nowIso(), jobId: res.jobId, sourceDocs: docs.map(d => ({ id: d.id, title: d.title })), nodeCount: nodes.length, questionCount: questions.length },
+      source: {
+        kind: 'ai', note: sourceNote, at: nowIso(), truncated,
+        includedDocIds: includedDocs.map(d => d.id), omittedSources, warnings,
+      },
+      text: markdown,
+      meta: {
+        tag: activeTag, generatedAt: nowIso(), jobId: res.jobId,
+        sourceDocs: includedDocs.map(d => ({ id: d.id, title: d.title, truncated: d.truncated })),
+        nodeCount: nodes.length, questionCount: totalQuestions,
+        includedNodeCount, includedQuestionCount,
+        truncated, includedDocIds: includedDocs.map(d => d.id), omittedSources, partialSources: truncatedDocs, warnings,
+        coverage: {
+          limits: { perDocChars: PER_DOC_CHARS, materialCorpusChars: MATERIAL_CORPUS_CHARS },
+          docs: { total: docs.length, included: includedDocs.length, partial: truncatedDocs.length, omitted: omittedSources.length },
+          nodes: { total: nodes.length, included: includedNodeCount },
+          questions: { total: totalQuestions, included: includedQuestionCount },
+        },
+      },
     })
     return doc
   }
@@ -1402,11 +1798,7 @@ export class LearnService {
       case 'knowledge.import': throw new LearnError('IMPORT_CENTER_ONLY', '知识库导入已统一到导入中心：请从导入中心导入资料、题目和知识点。')
       case 'knowledge.update': return this.store.updateKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ''), p.patch ?? {})
       case 'knowledge.delete': { this.store.deleteKnowledgeDoc(this.getSpaceId(p), String(p.id ?? '')); return { ok: true } }
-      case 'knowledge.generateQuestions': {
-        const spaceId = this.getSpaceId(p)
-        const doc = this.store.getKnowledgeDoc(spaceId, String(p.id ?? ''))
-        return this.generateKnowledgeQuestions(spaceId, doc)
-      }
+      case 'knowledge.generateQuestions': throw new LearnError('IMPORT_CENTER_ONLY', '知识库题目生成已统一到导入中心：请从导入中心重新导入资料，在预览中确认题目和知识点后再提交。')
       case 'knowledge.generateHandout': return this.generateHandout(this.getSpaceId(p), p)
       case 'knowledge.search': {
         const spaceId = this.getSpaceId(p)
@@ -1473,7 +1865,15 @@ export class LearnService {
         const quizId = String(p.id ?? '')
         let quiz = this.store.submitQuiz(spaceId, quizId, p.submission as QuizSubmission)
         if (quiz.mode === 'smart' && (quiz.report?.pendingCount ?? 0) > 0) {
-          try { quiz = await this.gradePendingQuiz(spaceId, quizId) } catch { /* keep pending for retry */ }
+          try {
+            quiz = await this.gradePendingQuiz(spaceId, quizId)
+          } catch (error: any) {
+            // Unexpected failures must still return any grades persisted through onGrade.
+            quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
+            const warning = `AI 批改中断：${String(error?.message ?? error).slice(0, 180)}`
+            quiz = this.annotateQuizGradingWarning(spaceId, quizId, `${quiz.report?.pendingCount ?? 0} 道题仍待批改；${warning}`)
+            this.noteAiWarning(spaceId, 'quiz.grade', `测验批改警告：${warning}`, { quizId }, 'quiz', quizId)
+          }
         }
         return quiz
       }

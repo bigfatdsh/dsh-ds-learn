@@ -6,7 +6,7 @@ import { Icon, type IconName } from '../icons.tsx'
 import { Badge, Button, Card, EmptyState, Field, InlineNotice, PageHeader, Segmented, Spinner, cx } from '../ui.tsx'
 import settingsCss from './settings.css'
 
-const APP_VERSION = '0.8.0'
+const APP_VERSION = '0.9.0'
 const MAX_TAGS = 8
 
 type BadgeTone = NonNullable<React.ComponentProps<typeof Badge>['tone']>
@@ -829,7 +829,7 @@ export function SettingsPage() {
                   icon="alert"
                   action={<Button size="sm" variant="secondary" icon="refresh" loading={llmLoading} onClick={() => void loadAiStatus()}>重新检测</Button>}
                 >
-                  后台 AI 当前不可用：{aiDetail || '未检测到可用模型。'} 请检查 DSH 的模型登录与默认模型设置；失效期间仍可使用本地解析与手动学习。
+                  后台 AI 当前不可用：{aiDetail || '未检测到可用模型。'} 请检查 DSH 的模型登录与默认模型设置；失效期间仍可使用手动学习与已有题库；AI 导入、组卷、补题、讲义等会明确提示不可用（不回退本地文本识别）。
                 </InlineNotice>
               )}
             </div>

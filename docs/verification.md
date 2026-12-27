@@ -169,3 +169,8 @@
 - 旧 knowledge.import RPC 禁用（IMPORT_CENTER_ONLY）；importKnowledge 方法仍在但无入口；features.test 迁移到 imports.preview/commit；文件 accept 扩图片/Office/文本类型。
 - 测试：ai-page-import.test.mjs 3 项（真实 1 页 PDF 渲染 → fake AI 收到 pages/no text → transcript preview + commit doc；PNG 直接页面；CSV raw text）；手动真实样例：高数 B1 PDF（6 页）→ fake AI 收到 3 个 2 页窗口（text=''）→ preview.transcript 3 段 → commit 创建 knowledge doc（3 chunks）；手动 docx（textutil 生成）→ LO render 1 页 PNG 成功。总测试 61/61；tsc 0；build + 44 门禁通过；DB 真实迁移 v7。
 - 边界：本机 macOS 依赖 PDFKit/osascript、sips、DSH LibreOffice kit 绝对路径；默认模型必须支持图片视觉输入（本机 deepseek-flash 视觉能力未在真实导入调用中验收，仅 fake AI 测试）；未做原生 PDF document block 直传；转录/扫描识别质量需真实账号评测；知识库候选召回仍用本地 token Top-K（最终同题判断/格式校验由 AI），未做 embedding。
+
+## 0.9.0 AI 截断保护、导入两阶段与全面修复（2026-12-27）
+
+- 独立 subagent 审计（core/import/other/regression）后修复：callJson 截断错误码/details/独立 timeout；页面 1 页/窗口 transcribe→structured 分片；全部失败 status failed；UI 重试与空预览阻止；缓存版本/source 重绑/CRLF/页面 MIME/延迟分类/sourcePage；usedKeys 跨批唯一；其他模块分批组卷、逐题批改落库、讲义 coverage、analyzeTurn budget、旧 RPC 禁用、Graph 第二入口移除。
+- 测试：test/truncation-fixes.test.mjs 6 + test/ai-resilience.test.mjs 9 + 原有 = 76/76；tsc 0；门禁 44。真实高数 B1 PDF 之前 3 块 max-tokens 失败，修复后路径需用真实模型重新验收（当前无真实视觉账号演练）；转写+结构化协议用 fake 验证。已知未做项见 CHANGELOG 0.9.0。

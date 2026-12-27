@@ -50,19 +50,24 @@ function fakePageAi() {
       normalizeMatchedAnswer: (input) => realNormalizer.normalizeMatchedAnswer(input),
       answerQuestions: async () => ({ jobId: 'noop', data: [] }),
       analyzeImport: async (input) => {
-        calls.push({ pages: input.pages?.length ?? 0, text: input.text, window: input.window })
+        calls.push({ stage: input.stage, pages: input.pages?.length ?? 0, text: input.text, window: input.window })
+        const transcript = `## 页面窗口 ${input.chunk.index + 1}\n\nAI 读取页面：第 1 题 1+1=?`
+        if (input.stage === 'transcribe') {
+          return { jobId: 'page-transcribe-' + input.chunk.index, data: { summary: `页面窗口 ${input.chunk.index + 1}`, transcript, nodes: [], edges: [], questions: [], answerKeys: [] } }
+        }
+        const questions = input.chunk.index === 0 ? [{
+          key: 'qAI1', spaceId: input.spaceId, content: 'AI 从页面图片读取的题：1+1=?', type: 'numeric', options: [],
+          answer: { type: 'numeric', value: 0 }, answerText: '', explanation: '', difficulty: 1, subject: '数学', tags: [],
+          aiGenerated: true, selected: true, source: { kind: 'file', fileName: input.sourceName, chunkIndex: 0 },
+          status: 'needs_review', answerSource: 'missing', answerStatus: 'needs_review',
+        }] : []
         return {
           jobId: 'page-job-' + input.chunk.index,
           data: {
             summary: `页面窗口 ${input.chunk.index + 1}`,
-            transcript: `## 页面窗口 ${input.chunk.index + 1}\n\nAI 读取页面：第 1 题 1+1=?`,
+            transcript: input.stage === 'structured' ? '' : transcript,
             nodes: [], edges: [], answerKeys: [],
-            questions: input.chunk.index === 0 ? [{
-              key: 'qAI1', spaceId: input.spaceId, content: 'AI 从页面图片读取的题：1+1=?', type: 'numeric', options: [],
-              answer: { type: 'numeric', value: 0 }, answerText: '', explanation: '', difficulty: 1, subject: '数学', tags: [],
-              aiGenerated: true, selected: true, source: { kind: 'file', fileName: input.sourceName, chunkIndex: 0 },
-              status: 'needs_review', answerSource: 'missing', answerStatus: 'needs_review',
-            }] : [],
+            questions,
           },
         }
       },
@@ -93,10 +98,16 @@ test('PDF upload is rendered to page images and sent directly to the AI page pip
     assert.equal(ready.job.status, 'preview_ready', JSON.stringify(ready.job.error))
     assert.equal(ready.job.inputMode, 'pages')
     assert.equal(ready.job.progress.analyzedChunks, 1)
-    assert.equal(fake.calls.length, 1)
-    assert.equal(fake.calls[0].pages, 1)
-    assert.equal(fake.calls[0].text, '', 'page mode must not pass locally extracted PDF text')
-    assert.equal(fake.calls[0].window.index, 0)
+    const transcribe = fake.calls.find(c => c.stage === 'transcribe')
+    const structured = fake.calls.find(c => c.stage === 'structured')
+    assert.ok(transcribe)
+    assert.ok(structured)
+    assert.equal(fake.calls.filter(c => c.stage === 'transcribe').length, 1)
+    assert.equal(transcribe.pages, 1)
+    assert.equal(transcribe.text, '', 'page mode must not pass locally extracted PDF text')
+    assert.equal(transcribe.window.index, 0)
+    assert.equal(structured.pages, 0)
+    assert.match(structured.text, /AI 读取页面/)
     assert.match(ready.preview.transcript, /AI 读取页面/)
     assert.equal(ready.preview.engine, 'ai')
     assert.equal(ready.preview.documentPlan.inputMode, 'pages')

@@ -1889,9 +1889,11 @@ export class LearnStore {
             if (n && !titles.includes(n.title)) titles.push(n.title)
           }
         }
+        const pqSource: any = pq.source ?? {}
+        const page = typeof pqSource.page === 'number' ? pqSource.page : (typeof (pq as any).sourcePage === 'number' ? (pq as any).sourcePage : undefined)
         const input: QuestionInput = {
           ...pq, spaceId, knowledgeNodeIds: nodeIds, knowledgeTitles: titles,
-          source: { kind: 'file', batchId, fileName: preview.sourceName, ...(pq.source ?? {}) },
+          source: { ...pqSource, kind: pqSource.kind ?? 'file', batchId, fileName: preview.sourceName, ...(page !== undefined ? { page } : {}) },
         }
         const q = this.createQuestion(input)
         if (q.duplicate) created.duplicates += 1

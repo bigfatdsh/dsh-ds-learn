@@ -72,10 +72,21 @@
 .dsl-import-batch { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; padding: 13px 14px; background: var(--dsl-surface); border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-md); }
 .dsl-import-batch-icon { flex: none; width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; background: var(--dsl-surface-2); color: var(--dsl-muted); }
 .dsl-import-batch.is-committed .dsl-import-batch-icon { background: var(--dsl-accent-soft); color: var(--dsl-accent); }
+.dsl-import-batch.is-failed { border-color: color-mix(in srgb, var(--dsl-error) 34%, var(--dsl-border)); }
+.dsl-import-batch.is-failed .dsl-import-batch-icon { background: var(--dsl-error-soft); color: var(--dsl-error); }
 .dsl-import-batch-main { flex: 1 1 260px; min-width: 0; }
 .dsl-import-batch-titleline { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; min-width: 0; }
 .dsl-import-batch-name { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 650; line-height: 1.45; color: var(--dsl-ink); }
 .dsl-import-batch-summary { margin-top: 3px; font-size: 12.5px; line-height: 1.6; color: var(--dsl-muted); overflow-wrap: anywhere; }
+.dsl-import-batch-failure { display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; padding: 8px 10px; border-radius: var(--dsl-radius-sm); background: var(--dsl-error-soft); color: var(--dsl-error); font-size: 12.5px; line-height: 1.55; }
+.dsl-import-batch-failure > svg { flex: none; margin-top: 2px; }
+.dsl-import-batch-failure-body { min-width: 0; overflow-wrap: anywhere; }
+.dsl-import-batch-failure-body strong { font-weight: 650; }
+.dsl-import-batch-failure-body p { margin-top: 2px; }
+.dsl-import-batch-failure-summary { color: var(--dsl-ink-2); }
+.dsl-import-batch-warning { display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; padding: 7px 9px; border-radius: var(--dsl-radius-sm); background: var(--dsl-warning-soft); color: var(--dsl-warning); font-size: 12px; line-height: 1.55; }
+.dsl-import-batch-warning > svg { flex: none; margin-top: 2px; }
+.dsl-import-batch-progress-failed { color: var(--dsl-error); font-weight: 650; }
 .dsl-import-batch-meta { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; margin-top: 6px; font-size: 11.5px; color: var(--dsl-muted); }
 .dsl-import-batch-date { display: inline-flex; align-items: center; gap: 4px; font-variant-numeric: tabular-nums; }
 .dsl-import-counts { display: inline-flex; align-items: center; gap: 4px 12px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }

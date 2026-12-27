@@ -3,7 +3,7 @@ import React from 'react'
 // @ts-ignore -- esbuild loads .css with the text loader
 import css from './graph.css'
 import type {
-  EdgeRelation, GraphPayload, ImportCommitResult, ImportPreview, KnowledgeEdge, KnowledgeNode,
+  EdgeRelation, GraphPayload, KnowledgeEdge, KnowledgeNode,
   NodeDetail, NodeKind, Question,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
@@ -706,7 +706,6 @@ export function GraphPage(): React.ReactElement {
   const [deleteError, setDeleteError] = React.useState<string | null>(null)
   const deletingRef = React.useRef(false)
   deletingRef.current = deleting
-  const [shareOpen, setShareOpen] = React.useState(false)
 
   const stageRef = React.useRef<HTMLDivElement>(null)
   const canvasRef = React.useRef<HTMLCanvasElement>(null)
@@ -972,7 +971,6 @@ export function GraphPage(): React.ReactElement {
     setDeleteTarget(null)
     setDeleteError(null)
     setDeleting(false)
-    setShareOpen(false)
     scheduleDraw()
   }, [spaceId, scheduleDraw])
 
@@ -1709,16 +1707,6 @@ export function GraphPage(): React.ReactElement {
     markReload()
   }
 
-  const handleShareCommitted = (result: ImportCommitResult) => {
-    setShareOpen(false)
-    const c = result.created
-    const parts = [`${c.nodes.length} 个知识点`, `${c.questions.length} 道题目`]
-    if (c.edges.length) parts.push(`${c.edges.length} 条关系`)
-    const dup = c.duplicates ? `，跳过 ${c.duplicates} 道重复题` : ''
-    toast(`已导入 ${parts.join('、')}${dup}。`, 'success')
-    markReload()
-  }
-
   const handlePractice = () => {
     const id = selectedIdRef.current
     if (!id) return
@@ -1896,10 +1884,10 @@ export function GraphPage(): React.ReactElement {
           </div>
           <div className="dsl-graph-actions">
             <Button
-              variant="secondary" size="sm" icon="link" className="dsl-graph-action-btn"
-              aria-label="分享链接分析" title="分享链接分析"
-              onClick={() => setShareOpen(true)}
-            ><span className="dsl-graph-action-label">分享链接分析</span></Button>
+              variant="secondary" size="sm" icon="upload" className="dsl-graph-action-btn"
+              aria-label="导入中心" title="打开导入中心"
+              onClick={() => navigate('import')}
+            ><span className="dsl-graph-action-label">导入中心</span></Button>
             <Button
               variant="primary" size="sm" icon="plus" className="dsl-graph-action-btn"
               aria-label="添加知识点" title="添加知识点"
@@ -2118,14 +2106,6 @@ export function GraphPage(): React.ReactElement {
             {deleteError ? <InlineNotice tone="error">{deleteError}</InlineNotice> : null}
           </div>
         </Modal>
-      ) : null}
-      {shareOpen ? (
-        <ShareLinkModal
-          spaceId={spaceId}
-          onClose={() => setShareOpen(false)}
-          onCommitted={handleShareCommitted}
-          onGoImport={() => { setShareOpen(false); navigate('import') }}
-        />
       ) : null}
     </div>
   )
@@ -2748,252 +2728,4 @@ function relationHint(relation: EdgeRelation): string {
     case 'contrast': return '易混：概念相近，放在一起对比更容易记清边界。'
     default: return ''
   }
-}
-
-/* ─────────────────────────────  Share-link preview & commit  ───────────────────────────── */
-
-function ShareLinkModal({
-  spaceId, onClose, onCommitted, onGoImport,
-}: {
-  spaceId: string
-  onClose: () => void
-  onCommitted: (result: ImportCommitResult) => void
-  onGoImport: () => void
-}) {
-  const { toast } = useDsl()
-  const baseId = React.useId()
-  const [step, setStep] = React.useState<'url' | 'preview'>('url')
-  const [url, setUrl] = React.useState('')
-  const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState<string | null>(null)
-  const [preview, setPreview] = React.useState<ImportPreview | null>(null)
-  const [selection, setSelection] = React.useState<{ nodes: Set<string>; questions: Set<string>; edges: Set<string> }>({ nodes: new Set(), questions: new Set(), edges: new Set() })
-  const [committing, setCommitting] = React.useState(false)
-  const [commitError, setCommitError] = React.useState<string | null>(null)
-  const locked = busy || committing
-  const onCloseRef = React.useRef(onClose)
-  onCloseRef.current = onClose
-  const lockedRef = React.useRef(false)
-  lockedRef.current = locked
-  const close = React.useCallback(() => { if (!lockedRef.current) onCloseRef.current() }, [])
-
-  const analyze = async () => {
-    if (locked) return
-    const trimmed = url.trim()
-    if (!trimmed) { setError('请粘贴要分析的分享链接。'); return }
-    if (!/^https?:\/\//i.test(trimmed)) { setError('请输入以 http:// 或 https:// 开头的链接。'); return }
-    setBusy(true); setError(null); setCommitError(null)
-    try {
-      const p = await api.previewImport(spaceId, { url: trimmed })
-      setPreview(p)
-      setSelection({
-        nodes: new Set(p.nodes.filter(n => n.selected !== false).map(n => n.key)),
-        questions: new Set(p.questions.filter(q => q.selected !== false).map(q => q.key)),
-        edges: new Set(p.edges.filter(e => e.selected !== false).map(e => e.key)),
-      })
-      setStep('preview')
-      if (!p.nodes.length && !p.questions.length) toast('没有从分享链接中识别出可导入的内容。', 'info')
-    } catch (err) {
-      setError(errorText(err, '分析分享链接失败，请检查链接后重试。'))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const toggle = (group: 'nodes' | 'questions' | 'edges', key: string) => {
-    setSelection(prev => {
-      const next = new Set(prev[group])
-      if (next.has(key)) next.delete(key); else next.add(key)
-      return { ...prev, [group]: next }
-    })
-  }
-
-  const selectGroup = (group: 'nodes' | 'questions' | 'edges', keys: string[], select: boolean) => {
-    setSelection(prev => ({ ...prev, [group]: select ? new Set(keys) : new Set<string>() }))
-  }
-
-  const selNodes = preview ? preview.nodes.filter(n => selection.nodes.has(n.key)) : []
-  const selQuestions = preview ? preview.questions.filter(q => selection.questions.has(q.key)) : []
-  const selEdges = preview ? preview.edges.filter(e => selection.edges.has(e.key)) : []
-  const totalSelected = selNodes.length + selQuestions.length + selEdges.length
-  const hasItems = !!preview && (preview.nodes.length > 0 || preview.questions.length > 0)
-  const titleByKey = React.useMemo(() => new Map((preview?.nodes ?? []).map(n => [n.key, n.title ?? '未命名知识点'])), [preview])
-
-  const commit = async () => {
-    if (!preview || committing || totalSelected === 0) return
-    setCommitting(true); setCommitError(null)
-    try {
-      const result = await api.commitImport(spaceId, preview.batchId, {
-        questions: selQuestions.map(q => q.key),
-        nodes: selNodes.map(n => n.key),
-        edges: selEdges.map(e => e.key),
-      })
-      onCommitted(result)
-    } catch (err) {
-      setCommitError(errorText(err, '导入失败，请重试。'))
-    } finally {
-      setCommitting(false)
-    }
-  }
-
-  const footer = step === 'url' ? (
-    <>
-      <Button variant="ghost" disabled={busy} onClick={onGoImport}>去导入中心</Button>
-      <span className="dsl-graph-foot-spacer" />
-      <Button variant="secondary" disabled={busy} onClick={close}>取消</Button>
-      <Button variant="primary" icon="sparkles" loading={busy} onClick={() => void analyze()}>开始分析</Button>
-    </>
-  ) : (
-    <>
-      <Button variant="ghost" disabled={committing} onClick={() => { setStep('url'); setError(null); setCommitError(null) }}>换一个链接</Button>
-      {!hasItems ? <Button variant="secondary" disabled={committing} onClick={onGoImport}>去导入中心</Button> : null}
-      <span className="dsl-graph-foot-spacer" />
-      {hasItems ? (
-        <>
-          <Button variant="secondary" disabled={committing} onClick={close}>取消</Button>
-          <Button variant="primary" icon="check" loading={committing} disabled={totalSelected === 0} onClick={() => void commit()}>
-            确认导入{totalSelected ? ` · ${totalSelected} 项` : ''}
-          </Button>
-        </>
-      ) : <Button variant="secondary" disabled={committing} onClick={close}>关闭</Button>}
-    </>
-  )
-
-  return (
-    <Modal
-      open
-      onClose={close}
-      title="分享链接分析"
-      description={step === 'url' ? '粘贴 DeepSeek 对话分享链接，先识别知识点与题目，确认后再写入当前学习区。' : '核对识别结果，按需勾选要导入的知识点、题目与关系。'}
-      icon="link"
-      size="lg"
-      footer={footer}
-    >
-      {step === 'url' ? (
-        <div className="dsl-graph-form">
-          {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
-          <Field label="分享链接" required htmlFor={`${baseId}-url`} hint="支持分享页链接；若平台限制访问，也可以改用导入中心分析原文。">
-            <input
-              id={`${baseId}-url`}
-              className="dsl-input"
-              type="url"
-              inputMode="url"
-              autoFocus
-              value={url}
-              placeholder="https://chat.deepseek.com/share/…"
-              onChange={e => { setUrl(e.target.value); if (error) setError(null) }}
-              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void analyze() } }}
-              aria-invalid={!!error}
-            />
-          </Field>
-          <InlineNotice tone="info" icon="info">
-            分析只生成预览，不会立刻改动知识树。确认前你可以逐项勾选要导入的内容。
-          </InlineNotice>
-          {busy ? <div className="dsl-graph-share-progress" role="status"><span className="dsl-graph-spin" aria-hidden="true" />正在读取分享内容并识别知识点与题目…</div> : null}
-        </div>
-      ) : preview ? (
-        <div className="dsl-graph-share-preview">
-          {commitError ? <InlineNotice tone="error">{commitError}</InlineNotice> : null}
-          <div className="dsl-graph-preview-summary">
-            <div className="dsl-graph-preview-source">
-              <span className="dsl-graph-preview-icon" aria-hidden="true"><Icon name="link" size={16} /></span>
-              <div className="dsl-graph-preview-source-text">
-                <strong>{preview.sourceName || '分享链接'}</strong>
-                <span>{preview.sourceKind === 'share' ? '分享链接' : preview.sourceKind === 'file' ? '文件' : '文本'} · {preview.engine === 'ai' ? 'AI 辅助识别' : preview.engine === 'mixed' ? '本地 + AI 识别' : '本地规则识别'}</span>
-              </div>
-            </div>
-            {preview.summary || preview.textPreview ? <p className="dsl-graph-preview-desc">{plainPreview(preview.summary || preview.textPreview, 220)}</p> : null}
-            <div className="dsl-graph-preview-counts">
-              <span><b>{preview.nodes.length}</b> 个知识点</span>
-              <span><b>{preview.questions.length}</b> 道题目</span>
-              <span><b>{preview.edges.length}</b> 条关系</span>
-            </div>
-          </div>
-
-          {!hasItems ? (
-            <InlineNotice tone="info" icon="info">
-              没有从链接中识别出可导入的知识点或题目。可以换一个链接再试，或到导入中心分析原文。
-            </InlineNotice>
-          ) : null}
-          {preview.nodes.length === 0 && preview.questions.length > 0 ? (
-            <InlineNotice tone="info" icon="info">主要识别到了题目，可在导入中心查看详情；你也可以直接确认，仅导入选中的题目。</InlineNotice>
-          ) : null}
-          {preview.warnings.map((w, i) => <InlineNotice key={`${i}-${w}`} tone="warn">{w}</InlineNotice>)}
-
-          {preview.nodes.length > 0 ? (
-            <div className="dsl-graph-import-group">
-              <div className="dsl-graph-import-group-head">
-                <h3><span className="dsl-graph-kind-dot" data-kind="concept" aria-hidden="true" />知识点 <span>{selNodes.length} / {preview.nodes.length}</span></h3>
-                <div className="dsl-graph-import-group-actions">
-                  <button type="button" className="dsl-graph-text-link" onClick={() => selectGroup('nodes', preview.nodes.map(n => n.key), true)}>全选</button>
-                  <button type="button" className="dsl-graph-text-link" onClick={() => selectGroup('nodes', [], false)}>全不选</button>
-                </div>
-              </div>
-              <div className="dsl-graph-check-list">
-                {preview.nodes.map(n => (
-                  <label className="dsl-check dsl-graph-check-row" key={n.key}>
-                    <input type="checkbox" checked={selection.nodes.has(n.key)} onChange={() => toggle('nodes', n.key)} />
-                    <span className="dsl-graph-check-main">
-                      <span className="dsl-graph-check-title"><span className="dsl-graph-kind-dot" data-kind={n.kind ?? 'concept'} aria-hidden="true" />{n.title || '未命名知识点'}</span>
-                      <span className="dsl-graph-check-sub">{KIND_LABEL[n.kind ?? 'concept']}{n.summary ? ` · ${plainPreview(n.summary, 54)}` : ''}</span>
-                    </span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {preview.questions.length > 0 ? (
-            <div className="dsl-graph-import-group">
-              <div className="dsl-graph-import-group-head">
-                <h3><span className="dsl-graph-kind-dot" data-kind="example" aria-hidden="true" />题目 <span>{selQuestions.length} / {preview.questions.length}</span></h3>
-                <div className="dsl-graph-import-group-actions">
-                  <button type="button" className="dsl-graph-text-link" onClick={() => selectGroup('questions', preview.questions.map(q => q.key), true)}>全选</button>
-                  <button type="button" className="dsl-graph-text-link" onClick={() => selectGroup('questions', [], false)}>全不选</button>
-                </div>
-              </div>
-              <div className="dsl-graph-check-list">
-                {preview.questions.map((q, i) => (
-                  <label className="dsl-check dsl-graph-check-row" key={q.key}>
-                    <input type="checkbox" checked={selection.questions.has(q.key)} onChange={() => toggle('questions', q.key)} />
-                    <span className="dsl-graph-check-main">
-                      <span className="dsl-graph-check-title dsl-graph-check-question"><span className="dsl-graph-check-index">{i + 1}</span>{plainPreview(q.content, 100)}</span>
-                      <span className="dsl-graph-check-sub">{q.warning ? q.warning : q.confidence !== undefined ? `识别置信度 ${Math.round(q.confidence * 100)}%` : '识别出的题目'}</span>
-                    </span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {preview.edges.length > 0 ? (
-            <div className="dsl-graph-import-group">
-              <div className="dsl-graph-import-group-head">
-                <h3><span className="dsl-graph-kind-dot" data-kind="technique" aria-hidden="true" />关系 <span>{selEdges.length} / {preview.edges.length}</span></h3>
-                <div className="dsl-graph-import-group-actions">
-                  <button type="button" className="dsl-graph-text-link" onClick={() => selectGroup('edges', preview.edges.map(e => e.key), true)}>全选</button>
-                  <button type="button" className="dsl-graph-text-link" onClick={() => selectGroup('edges', [], false)}>全不选</button>
-                </div>
-              </div>
-              <div className="dsl-graph-check-list">
-                {preview.edges.map(e => (
-                  <label className="dsl-check dsl-graph-check-row" key={e.key}>
-                    <input type="checkbox" checked={selection.edges.has(e.key)} onChange={() => toggle('edges', e.key)} />
-                    <span className="dsl-graph-check-main">
-                      <span className="dsl-graph-check-title">
-                        <span className={cx('dsl-graph-rel-tag', `rel-${e.relation}`)}>{REL_STYLES[e.relation]?.label ?? e.relation}</span>
-                        {titleByKey.get(e.fromKey) ?? e.fromKey} → {titleByKey.get(e.toKey) ?? e.toKey}
-                      </span>
-                      <span className="dsl-graph-check-sub">关系仅在其两端知识点都被选中时才会创建。</span>
-                    </span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          ) : null}
-          {hasItems && totalSelected === 0 ? <p className="dsl-graph-muted-line">还没有勾选任何内容，至少选择一项后才能导入。</p> : null}
-        </div>
-      ) : null}
-    </Modal>
-  )
 }

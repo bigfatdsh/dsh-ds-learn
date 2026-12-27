@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0 — 2026-12-27
+
+全面修复 AI 截断与失败恢复（导入 + 其他 AI 模块 + 独立审计修复）。
+
+- **中央 AI 调用层**：每次 attempt 独立 timeout；max-tokens/length 等截断识别为 `AI_OUTPUT_TRUNCATED`，不再当普通失败；details 保存 finishKind/maxTokens/partialText，AI job.result 保存 partialText；截断不盲目重试；非截断 finish 文案/错误码兼容。所有 callJson 调用点补显式 maxTokens。resolveCallConfig 超时归 AI_TIMEOUT；HTTP 错误映射保留 AI_OUTPUT_TRUNCATED。
+- **导入两阶段/1页窗口**：`analyzeImport` 新增 stage `full|transcribe|structured`；页面模式每页 1 个窗口，先 transcribe 页面图片（AI 视觉转写），再把 transcript 做纯文本分片交给 structured（AI 提取）；structured 遇到 AI_OUTPUT_TRUNCATED 自动二分递归重试；合并节点/边/题目/answerKeys 并保留完整 transcript；兼容旧 text/full 模式。启动窗口 2→1；页面缓存版本升 v2，text 缓存版本升 v2；修复 CRLF 偏移、JPG/WebP/GIF 页面 MIME、缓存复用后来源文件名/chunkIndex、提交后 source.page 丢失（题目与答案答案引用带 sourcePage）；页面模式文档分类改在 transcript 产出后进行。
+- **导入失败/重试状态**：所有块失败（`doneChunks=0 && failed>0`）时批次状态改为 failed（不再 preview_ready），error 含截断/失败信息，warnings/proposal 保留，retry 只重置失败块（成功后清空错误）；部分成功仍 preview_ready。UI：失败历史显示失败摘要与“重试失败块”，preview_ready 部分失败显示失败块数/重试，0/总块时隐藏确认导入并硬拦截提交；failed 不再显示“预览”误导；控制支持 retry。
+- **答案匹配/补答修复**：文件答案区模型匹配跨批写回 usedKeys（不再把同一答案键配给多题）；answerQuestions 整批截断二分递归重试（1 题下限、保留暂停/checkpoint）；matchAnswerKeys/matchKnowledgeAnswers 校验去重且要求完整 id 覆盖；matchAnswerKeys 投影 answer 字段；补答错误保留并恢复 lastError；sourcePage 写入 answerRef。
+- **其他 AI 模块**：generateQuizVariants 按 ≤12 题自动分批、支持最高 60 题/typePlan 配额、跨批去重续补、错误部分保留（不再因 cap 20/30 必报 AI_VARIANTS_SHORT）；变式专用精简 schema（不再误用导入分析 schema）；批改改为每题完成即落库（onGrade/onItemFailure），fatal/AI_OUTPUT_TRUNCATED/AI_IMAGE_UNAVAILABLE 保留已完成成绩并写“批改提示”/审计，图片答案有图无文不再判“未作答”，声明图片但附件未送达会 AI_IMAGE_UNAVAILABLE；讲义记录 coverage 元数据（includedDocIds/omittedSources/partialSources/truncated/warnings）并在正文/来源提示，输出前 corpus 限制 30000 字、maxTokens 12000/timeout 180s，不再虚报资料数（未实现续写）；analyzeTurn 预算对齐（maxTokens 8000、输入上限 12500、字段长度收紧），失败/截断写 audit/warning；旧 knowledge.generateQuestions 禁用（IMPORT_CENTER_ONLY），knowledge.import 已禁用；Graph 页移除 ShareLinkModal 的第二导入入口与直接 imports.preview/commit，按钮跳转导入中心（无预填）。
+- **测试**：新增 test/truncation-fixes.test.mjs 6 项（真实 callJson finish max-tokens code、文本块截断、页面 1 页/窗口 transcribe+structured、structured 递归拆分、全失败 failed→不预览、retry 恢复、页面转写截断）；新增 test/ai-resilience.test.mjs 9 项（分批组卷、逐题批改落库、讲义 coverage、旧 generateQuestions 禁用、匹配完整性等）；旧 ai-page-import 测试改为 stage fake。总计 76/76 通过；tsc 0；build +44 项门禁通过（待最终运行）。
+- **边界/未尽项**：页面转写仍是 1 页 1 次视觉调用，单页极端密集/超高分辨率仍可能 transcribe 截断（会被标 failed，部分保留并可重试，但未做图片切片续转写）；`imports.start` 仍在创建 job 前同步渲染 PDF/Office（长渲染无 job/进度，独立审计已指出）；页面/图片未设页数或像素上限；handout 未做分节续写，只做显式覆盖提示与警告；自动整理仅 audit/日志，不新增 UI 提醒；Graph 只移除入口未清理 graph.css 死样式；`knowledge.generateQuestions` 已禁用但旧 RPC 类型/客户端死代码仍在。
+
 ## 0.8.0 — 2026-12-27
 
 导入彻底 AI 化：PDF / 图片 / Office 直接给 AI 页面图像，不再用本地文本抽取决定 AI 能看到什么。
