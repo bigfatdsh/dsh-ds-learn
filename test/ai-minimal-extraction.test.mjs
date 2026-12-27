@@ -97,6 +97,7 @@ test('questions uses call-level off and persists the last usage, reasoning count
     assert.equal(h.streamCalls[0].maxTokens, 16000)
     assert.match(h.streamCalls[0].system, /"questions"/)
     assert.equal(res.data.questions.length, 1)
+    assert.equal(res.data.questions[0].aiGenerated, false, 'a question extracted from source material is not an AI-generated variant')
     assert.equal(res.data.questions[0].explanation, '', 'forbidden model field must be ignored')
     assert.deepEqual(res.data.questions[0].tags, [])
     assert.deepEqual(res.data.nodes, [])

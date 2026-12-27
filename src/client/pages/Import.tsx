@@ -15,9 +15,11 @@ import importCss from './import.css'
 import {
   budgetGuidance, budgetSummary, canApplyBatchAsyncResult, canNormalConfirm, canPartialConfirm, canRetry,
   chunkFailureLocation, effectiveBatchStatus, isActiveBatch, isActiveImportStatus, isTrackedImportBatch,
+  clampSimilarPerQuestion, defaultEnrichmentSimilarPerQuestion, enrichmentPresentation,
+  enrichmentScopeSummary, enrichmentTrigger,
   filterTombstonedImports, importCountsHistoricalChanged, importCountsTotal, importDeleteAction,
   importDeleteImpactNotes, importDeleteModePlan, importDeleteResultNotice, importDisplayCounts,
-  type ImportDeleteMode, type ImportDeleteResultNotice, mergeFirstPageBatches,
+  importUndoAction, isEnrichmentActive, type ImportDeleteMode, type ImportDeleteResultNotice, mergeFirstPageBatches,
   MAX_EMPTY_IMPORT_PAGES, mergeImportBatches, mergeImportPage, nextBatchMutationVersion,
   orderedChunkFailures, partialCoverageSummary, previewCoverageInfo, shouldContinueImportPaging,
   statusMeta, upsertImportBatch,
@@ -158,7 +160,7 @@ function answerSourceMeta(source: ImportProposalQuestion['answerSource']): { lab
   if (source === 'ai_conflict') return { label: 'AI 补答 · 冲突', tone: 'error', icon: 'alert', title: '两次独立 AI 解答不一致；没有写入答案，不用于自动判分，请人工复核。' }
   if (source === 'material_matched') return { label: '文件答案区 · 已匹配', tone: 'success', icon: 'link', title: '按题号/章节自动匹配同一份文件答案区的条目，并已通过题型格式校验。' }
   if (source === 'knowledge_matched') return { label: '知识库匹配', tone: 'success', icon: 'book', title: '从已有知识库检索并确认是同一道题的答案，附原文出处。' }
-  if (source === 'missing') return { label: '缺答案', tone: 'warning', icon: 'edit', title: '材料没有提供答案。当前题目优先关键路径不会自动双解补答，可人工补充或后续再处理。' }
+  if (source === 'missing') return { label: '缺答案', tone: 'warning', icon: 'edit', title: '材料没有提供答案。提交后会由 AI 两轮独立解答并校验；也可人工补充。' }
   if (source === 'material') return { label: '材料答案', tone: 'neutral', icon: 'file', title: '答案来自导入材料原文，AI 不会覆盖它。' }
   if (source === 'manual') return { label: '人工答案', tone: 'neutral', icon: 'edit', title: '答案由人工编辑填写。' }
   return null
@@ -576,9 +578,10 @@ function EdgePick({ edge, fromTitle, toTitle, checked, onToggle }: {
   )
 }
 
-function BatchRow({ batch, budget, onUndo, onDelete, onOpenReady, onControl, onOpenSettings, controlAction, busy, previewBusy, previewOpenForBatch }: {
+function BatchRow({ batch, budget, onUndo, onDelete, onEnrich, onOpenReady, onControl, onOpenSettings, controlAction, busy, previewBusy, previewOpenForBatch }: {
   batch: ImportBatch; budget: AiBudgetInfo | null; onUndo: (batch: ImportBatch) => void
   onDelete: (batch: ImportBatch) => void
+  onEnrich: (batch: ImportBatch) => void
   onOpenReady?: (batch: ImportBatch) => void
   onControl?: (batch: ImportBatch, action: BatchControlAction) => void
   onOpenSettings: () => void
@@ -594,6 +597,13 @@ function BatchRow({ batch, budget, onUndo, onDelete, onOpenReady, onControl, onO
   const hasCounts = batch.liveCounts !== undefined || batch.counts !== undefined
   const historicalChanged = importCountsHistoricalChanged(batch)
   const deleteAction = importDeleteAction(batch)
+  const undoAction = importUndoAction(batch)
+  const enrichmentView = batch.enrichment ? enrichmentPresentation(batch.enrichment) : null
+  const enrichmentAction = enrichmentTrigger(batch, budget, {
+    busy,
+    previewBlocked: previewBusy || previewOpenForBatch,
+  })
+  const showEnrichment = effectiveStatus === 'committed' && (enrichmentView !== null || enrichmentAction.visible)
   const controlling = controlAction !== undefined && controlAction !== null
   const deleteBlockReason = deleteAction.disabled
     ? deleteAction.reason
@@ -704,6 +714,41 @@ function BatchRow({ batch, budget, onUndo, onDelete, onOpenReady, onControl, onO
             </span>
           ) : null}
         </div>
+        {showEnrichment ? (
+          <div
+            id={`dsl-import-enrichment-${batch.id}`}
+            tabIndex={-1}
+            className={cx('dsl-import-enrichment', enrichmentView && `is-${enrichmentView.state}`)}
+          >
+            <div className="dsl-import-enrichment-main">
+              {enrichmentView ? (
+                <Badge tone={enrichmentView.tone} icon={enrichmentView.icon}>{enrichmentView.label}</Badge>
+              ) : null}
+              <span className="dsl-import-enrichment-summary">
+                {enrichmentView ? enrichmentView.summary : '可补全缺答案题、分类并生成相似题。'}
+              </span>
+              {enrichmentView?.detail ? <span className="dsl-import-enrichment-detail">{enrichmentView.detail}</span> : null}
+              {enrichmentAction.visible && !enrichmentAction.allowed && enrichmentAction.reason ? (
+                <span className="dsl-import-enrichment-detail dsl-import-enrichment-reason">{enrichmentAction.reason}</span>
+              ) : null}
+            </div>
+            {enrichmentAction.visible ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="sparkles"
+                className="dsl-import-enrichment-btn"
+                disabled={!enrichmentAction.allowed || controlling || previewBusy || previewOpenForBatch}
+                title={!enrichmentAction.allowed
+                  ? enrichmentAction.reason
+                  : previewBusy || previewOpenForBatch ? '请先完成或关闭识别预览，再开始 AI 补全。' : undefined}
+                onClick={() => onEnrich(batch)}
+              >
+                {enrichmentAction.label}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
       <div className="dsl-import-batch-action">
         {onControl && isRunning ? (
@@ -739,7 +784,16 @@ function BatchRow({ batch, budget, onUndo, onDelete, onOpenReady, onControl, onO
           </Button>
         ) : null}
         {effectiveStatus === 'committed' ? (
-          <Button variant="secondary" size="sm" icon="undo" onClick={() => onUndo(batch)}>撤销</Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            icon="undo"
+            disabled={undoAction.disabled || controlling}
+            title={undoAction.disabled ? undoAction.reason : undefined}
+            onClick={() => onUndo(batch)}
+          >
+            撤销
+          </Button>
         ) : null}
         {onControl && (isRunning || isPaused) ? (
           <Button
@@ -771,6 +825,9 @@ function BatchRow({ batch, budget, onUndo, onDelete, onOpenReady, onControl, onO
         ) : null}
         {deleteBlockReason ? (
           <p className="dsl-import-batch-reason dsl-import-batch-delete-hint">{deleteBlockReason}</p>
+        ) : null}
+        {effectiveStatus === 'committed' && undoAction.disabled ? (
+          <p className="dsl-import-batch-reason dsl-import-batch-undo-hint">{undoAction.reason}</p>
         ) : null}
       </div>
     </article>
@@ -830,8 +887,14 @@ export function ImportPage() {
   const [deleteError, setDeleteError] = React.useState<string | null>(null)
   const [deleteNotice, setDeleteNotice] = React.useState<(ImportDeleteResultNotice & { sourceName: string }) | null>(null)
   const [openingPreviewIds, setOpeningPreviewIds] = React.useState<Set<string>>(new Set())
+  const [enrichTarget, setEnrichTarget] = React.useState<ImportBatch | null>(null)
+  const [enrichSimilar, setEnrichSimilar] = React.useState(1)
+  const [enrichSubmitting, setEnrichSubmitting] = React.useState(false)
+  const [enrichError, setEnrichError] = React.useState<string | null>(null)
+  const [enrichFocusId, setEnrichFocusId] = React.useState<string | null>(null)
 
   const [lastResult, setLastResult] = React.useState<ImportCommitResult | null>(null)
+  const uiMutationBusy = busy !== null || Object.keys(batchControlBusy).length > 0
 
   const fileInputRef = React.useRef<HTMLInputElement>(null)
   const dropzoneRef = React.useRef<HTMLDivElement>(null)
@@ -848,6 +911,7 @@ export function ImportPage() {
   const batchMutationVersionRef = React.useRef<Map<string, number>>(new Map())
   const deleteImpactSeqRef = React.useRef(0)
   const deletedBatchIdsRef = React.useRef<Set<string>>(new Set())
+  const enrichSubmitLockRef = React.useRef<string | null>(null)
   const batchesRef = React.useRef<ImportBatch[]>(batches)
   const hasMoreBatchesRef = React.useRef(hasMoreBatches)
   const nextCursorRef = React.useRef<string | undefined>(nextCursor)
@@ -872,6 +936,7 @@ export function ImportPage() {
     batchMutationVersionRef.current.clear()
     deleteImpactSeqRef.current += 1
     deletedBatchIdsRef.current.clear()
+    enrichSubmitLockRef.current = null
     setDragOver(false)
     setEntryError(null)
     setEntryNotice(null)
@@ -901,6 +966,11 @@ export function ImportPage() {
     setDeleteError(null)
     setDeleteNotice(null)
     setOpeningPreviewIds(new Set())
+    setEnrichTarget(null)
+    setEnrichSimilar(1)
+    setEnrichSubmitting(false)
+    setEnrichError(null)
+    setEnrichFocusId(null)
     setLastResult(null)
     setBatches([])
     setBatchesTotal(0)
@@ -1097,7 +1167,9 @@ export function ImportPage() {
   React.useEffect(() => { void loadBudget() }, [loadBudget, refreshKey, activeSpace.id])
 
   const pollingRequired = batches.some(isTrackedImportBatch) || batchesError !== null
-  const hasRunningImports = batches.some(batch => isActiveImportStatus(batch.status) && !batch.paused)
+  const hasRunningImports = batches.some(batch => (
+    (isActiveImportStatus(batch.status) && !batch.paused) || isEnrichmentActive(batch.enrichment)
+  ))
   const pollDelay = batchesError
     ? Math.min(15000, 1500 * 2 ** Math.min(pollFailures, 3))
     : hasRunningImports ? 1500 : 3000
@@ -1118,6 +1190,14 @@ export function ImportPage() {
   React.useEffect(() => {
     if (lastResult) resultRef.current?.focus({ preventScroll: true })
   }, [lastResult])
+
+  React.useEffect(() => {
+    if (!enrichFocusId) return
+    const strip = document.getElementById(`dsl-import-enrichment-${enrichFocusId}`)
+    if (!strip) return
+    strip.focus({ preventScroll: true })
+    setEnrichFocusId(null)
+  }, [enrichFocusId, batches])
 
   const openPreviewFrom = (next: ImportPreview, sourceBatch: ImportBatch | null) => {
     setPreview(next)
@@ -1142,7 +1222,7 @@ export function ImportPage() {
       toast('当前导入任务仍在处理，请等待完成，或先点“后台运行”。', 'info')
       return
     }
-    if (deleteTarget) return
+    if (deleteTarget || enrichTarget) return
     if (deletedBatchIdsRef.current.has(batch.id)) return
     if (previewLoadLocksRef.current.has(batch.id) || controlLocksRef.current.has(batch.id)) return
     const requestSpaceId = spaceIdRef.current
@@ -1598,16 +1678,14 @@ export function ImportPage() {
       if (sourceKind === 'file') setFile(null)
       else if (sourceKind === 'share') setLink('')
       else setText('')
+      const enrichmentStarted = isEnrichmentActive(result.batch.enrichment)
       toast(
-        `已导入：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系、${created.documents?.length ?? 0} 份知识库资料，${duplicateText}。`,
+        enrichmentStarted
+          ? `导入成功：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系、${created.documents?.length ?? 0} 份知识库资料，${duplicateText}；AI 自动补全已开始，正在后台进行，可在列表查看进度。`
+          : `已导入：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系、${created.documents?.length ?? 0} 份知识库资料，${duplicateText}。`,
         'success',
       )
-      setBatches(prev => (
-        prev.some(item => item.id === result.batch.id)
-          ? prev.map(item => (item.id === result.batch.id ? result.batch : item))
-          : [result.batch, ...prev]
-      ))
-      if (!batchesRef.current.some(item => item.id === result.batch.id)) setBatchesTotal(total => total + 1)
+      applyLocalBatchUpdate(result.batch, true)
       invalidate()
       void loadBudget(true)
     } catch (error) {
@@ -1621,6 +1699,11 @@ export function ImportPage() {
 
   // ── undo ──────────────────────────────────────────────────────────────────
   const requestUndo = (batch: ImportBatch) => {
+    const action = importUndoAction(batch)
+    if (action.disabled) {
+      toast(action.reason, 'info')
+      return
+    }
     setUndoTarget(batch)
     setUndoError(null)
   }
@@ -1657,7 +1740,8 @@ export function ImportPage() {
   }
 
   const requestDeleteImport = (batch: ImportBatch) => {
-    if (busy) {
+    if (enrichTarget) return
+    if (uiMutationBusy) {
       toast('当前导入任务仍在处理，请等待完成或先点“后台运行”。', 'info')
       return
     }
@@ -1783,6 +1867,79 @@ export function ImportPage() {
     }
   }
 
+  const requestEnrichImport = (batch: ImportBatch) => {
+    if (deleteTarget || undoTarget) return
+    const previewBlocked = previewOpenRef.current || previewLoadLocksRef.current.size > 0 || openingPreviewIds.size > 0
+    const trigger = enrichmentTrigger(batch, budget, { busy: uiMutationBusy, previewBlocked })
+    if (!trigger.visible) return
+    if (!trigger.allowed) {
+      if (trigger.reason) toast(trigger.reason, 'info')
+      return
+    }
+    setEnrichTarget(batch)
+    setEnrichSimilar(defaultEnrichmentSimilarPerQuestion(batch.enrichment))
+    setEnrichError(null)
+    setEnrichSubmitting(false)
+  }
+
+  const closeEnrichModal = () => {
+    if (enrichSubmitting) return
+    setEnrichTarget(null)
+    setEnrichError(null)
+    setEnrichSubmitting(false)
+    setEnrichSimilar(1)
+  }
+
+  const confirmEnrichImport = async () => {
+    if (!enrichTarget || enrichSubmitting || enrichSubmitLockRef.current) return
+    const current = batchesRef.current.find(item => item.id === enrichTarget.id) ?? enrichTarget
+    const previewBlocked = previewOpenRef.current || previewLoadLocksRef.current.size > 0 || openingPreviewIds.size > 0
+    const trigger = enrichmentTrigger(current, budget, { busy: uiMutationBusy, previewBlocked })
+    if (!trigger.visible || !trigger.allowed) {
+      setEnrichError(trigger.reason || '当前不能开始 AI 补全。')
+      return
+    }
+    const requestSpaceId = spaceIdRef.current
+    const targetId = enrichTarget.id
+    const token = `${requestSpaceId}:${targetId}`
+    const similar = clampSimilarPerQuestion(enrichSimilar, 1)
+    enrichSubmitLockRef.current = token
+    setEnrichSubmitting(true)
+    setEnrichError(null)
+    try {
+      const next = await api.enrichImport(requestSpaceId, targetId, similar)
+      if (spaceIdRef.current !== requestSpaceId) return
+      const existing = batchesRef.current.find(item => item.id === next.id) ?? current
+      const merged: ImportBatch = {
+        ...existing,
+        ...next,
+        liveCounts: next.liveCounts ?? existing.liveCounts,
+        counts: next.counts ?? existing.counts,
+      }
+      applyLocalBatchUpdate(merged, false)
+      setEnrichFocusId(targetId)
+      setEnrichTarget(null)
+      setEnrichError(null)
+      setEnrichSimilar(1)
+      toast(
+        isEnrichmentActive(merged.enrichment)
+          ? 'AI 补全已开始，可在列表查看进度。'
+          : 'AI 补全状态已更新，可在列表查看结果。',
+        'info',
+      )
+      void loadBatches('poll')
+      void loadBudget(true)
+    } catch (error) {
+      if (spaceIdRef.current === requestSpaceId) {
+        setEnrichError(errorText(error, '启动 AI 补全失败，请稍后重试。'))
+      }
+      void loadBudget(true)
+    } finally {
+      if (enrichSubmitLockRef.current === token) enrichSubmitLockRef.current = null
+      if (spaceIdRef.current === requestSpaceId) setEnrichSubmitting(false)
+    }
+  }
+
   const focusDropzone = () => {
     changeTab('file')
     window.setTimeout(() => dropzoneRef.current?.focus(), 0)
@@ -1854,6 +2011,15 @@ export function ImportPage() {
   const deleteNotes = deleteTarget && deleteImpact
     ? importDeleteImpactNotes(deleteTarget, deleteImpact, deleteMode)
     : []
+  const enrichTargetCurrent = enrichTarget
+    ? batches.find(item => item.id === enrichTarget.id) ?? enrichTarget
+    : null
+  const enrichTargetTrigger = enrichTargetCurrent
+    ? enrichmentTrigger(enrichTargetCurrent, budget, {
+      busy: uiMutationBusy,
+      previewBlocked: previewOpen || openingPreviewIds.size > 0,
+    })
+    : null
 
   return (
     <>
@@ -2265,12 +2431,13 @@ export function ImportPage() {
                     budget={budget}
                     onUndo={requestUndo}
                     onDelete={requestDeleteImport}
+                    onEnrich={requestEnrichImport}
                     onOpenReady={batch => void openReadyBatch(batch)}
                     onControl={(b, action) => void controlBatchFromHistory(b, action)}
                     onOpenSettings={() => navigate('settings')}
                     controlAction={batchControlBusy[batch.id] ?? null}
-                    busy={busy !== null}
-                    previewBusy={openingPreviewIds.has(batch.id)}
+                    busy={uiMutationBusy}
+                    previewBusy={openingPreviewIds.size > 0}
                     previewOpenForBatch={previewOpen && preview?.batchId === batch.id}
                   />
                 ))}
@@ -2547,6 +2714,67 @@ export function ImportPage() {
               )}
 
               {deleteError ? <InlineNotice tone="error">{deleteError}</InlineNotice> : null}
+            </div>
+          ) : null}
+        </Modal>
+
+        <Modal
+          open={enrichTarget !== null}
+          onClose={closeEnrichModal}
+          title="AI 补全导入内容？"
+          description={enrichTarget ? `「${enrichTarget.sourceName}」· 现存题目 ${enrichTarget.liveCounts?.questions ?? 0} 道` : undefined}
+          icon="sparkles"
+          size="md"
+          footer={enrichTarget ? (
+            <div className="dsl-import-enrich-foot">
+              <div className="dsl-import-enrich-footrow">
+                <Button variant="secondary" data-autofocus disabled={enrichSubmitting} onClick={closeEnrichModal}>取消</Button>
+                <Button
+                  variant="primary"
+                  icon="sparkles"
+                  loading={enrichSubmitting}
+                  disabled={enrichSubmitting || !enrichTargetTrigger || !enrichTargetTrigger.allowed}
+                  onClick={() => void confirmEnrichImport()}
+                >
+                  {enrichTargetTrigger?.confirmLabel ?? '开始 AI 补全'}
+                </Button>
+              </div>
+            </div>
+          ) : undefined}
+        >
+          {enrichTarget ? (
+            <div className="dsl-import-enrich">
+              <div className="dsl-import-enrich-scope">
+                <p>{enrichmentScopeSummary(enrichSimilar)}</p>
+                <p>补全在后台运行，会消耗每日 AI 额度并计入后台任务；可在导入列表中查看进度。</p>
+              </div>
+              {enrichTargetTrigger && !enrichTargetTrigger.allowed ? (
+                <InlineNotice tone="warn" icon="alert">{enrichTargetTrigger.reason}</InlineNotice>
+              ) : null}
+              <fieldset className="dsl-import-enrich-fieldset">
+                <legend className="dsl-import-enrich-legend">每道原题生成相似题</legend>
+                <div className="dsl-import-enrich-options">
+                  {[0, 1, 2, 3].map(count => (
+                    <label key={count} className={cx('dsl-import-enrich-option', enrichSimilar === count && 'is-selected')}>
+                      <input
+                        type="radio"
+                        name="dsl-import-enrich-similar"
+                        value={count}
+                        checked={enrichSimilar === count}
+                        disabled={enrichSubmitting}
+                        onChange={() => { setEnrichSimilar(count); setEnrichError(null) }}
+                      />
+                      <span>{count === 0 ? '0 道（仅补答/分类）' : `${count} 道`}</span>
+                    </label>
+                  ))}
+                </div>
+                <p className="dsl-import-enrich-hint">
+                  {enrichSimilar === 0
+                    ? '不生成相似题；仅补答缺答案题并进行分类、讲解。'
+                    : `每道现存原题最多生成 ${enrichSimilar} 道相似题；已有相似题不会重复添加。`}
+                </p>
+              </fieldset>
+              {enrichError ? <InlineNotice tone="error">{enrichError}</InlineNotice> : null}
             </div>
           ) : null}
         </Modal>

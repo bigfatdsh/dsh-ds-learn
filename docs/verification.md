@@ -1,6 +1,37 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.11.0）**：当前版本是「导入内容/导入记录可删除性」补完（`package.json` / `APP_VERSION` = 0.11.0），离线 209/209 与副本演练通过；**真实用户库只完成 v9 迁移与只读核对，没有执行任何真实删除**。v0.11.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.11.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。**v0.10.0 已取得真实 provider 6/6 证据**（`imp_9714…`）；**v0.10.1 公式修复只读验证 132 字段/224 片段/KaTeX 0 错误，未重跑真实 provider**。本文件从「以下为历史记录」起是 2026-12-26 起按当时版本写下的旧记录（未修改），不代表当前版本结果。
+> **当前状态指引（2026-12-27，v0.12.0）**：当前版本是「提交后 AI 补全 + 原题来源修复」（`package.json` / `APP_VERSION` = 0.12.0），离线 **264/264** 通过，且**真实补全已实际跑完**（真实批 `imp_c33da686…` 经 2 轮达到 `done`）。**仍有 17 个 `ai_conflict` 无答案、需人工复核，不能写“全部答案已生成”。** v0.12.0 已安装（`application:"applied"`，version 0.12.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。v0.10.0 真实 provider 6/6（`imp_9714…`）与 v0.10.1 公式修复（离线验证）等历史保留；本文件从「以下为历史记录」起为旧记录。
+
+## v0.12.0 — 2026-12-27（提交后 AI 补全与来源修复；`package.json` / `APP_VERSION` = 0.12.0）
+
+**结论先行**：离线 264/264 通过；真实 AI 补全已实际发生并达到 `state=done`；仍保留 17 个 `ai_conflict`（有 `answerDraft`、`needs_review`、无答案、不自动判分），**不是“全部答案已生成”**。v0.12.0 已安装（`application:"applied"`，version 0.12.0），页面刷新后生效。
+
+### 已执行离线证据（2026-12-27 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **264/264** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 14.9s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 264 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，**0 次真实 provider 调用**）。新增 `test/ai-enrichment.test.mjs`（13）、`test/enrichment-store.test.mjs`（5）、`test/service-enrichment.test.mjs`（22）、`test/client-question-origin.test.mjs`（4）及 import-state / deletion / store 回归；覆盖 v10 来源回填、commit 后自动启动与手动补跑、三阶段、CAS、归档不复活、预算/`AI_UNAVAILABLE`、partial 累计重算、重启恢复、UI 状态/按钮/轮询等。
+- v9→v10 真实副本迁移演练无损：71 原题来源修正、AI/manual fixture 保持、ledger 不变。独立 backend / provider / UI / test 审查均 PASS；剩余非阻塞 minor：新补全方法不自动 repair 坏 JSON（需重跑）、`callsUsed` 不统计内部 repair/仅逻辑调用、17 个冲突需人工复核。
+
+### 真实运行（2026-12-27，真实库只读核对，真实 provider 调用已发生）
+
+- 真实库：`user_version=10`、`integrity_check=ok`、`foreign_key_check=0` 行；真实批 `imp_c33da686-3d06-47f6-97dc-fcb700ced537`（71 原题）提交后触发 AI 补全。
+- 第 1 轮自动：classification 61/71 更新（10 题分类因模型返回不可解析 JSON 失败）；answers 40 filled / 17 conflicts / 1 unresolved；similar 70/71；state=`partial`（error 记 `AI_FAILED` 解析）。
+- 第 2 轮手动补跑：classification 10/10、answers 1/1、similar 1/1；state=`done`；无运行中 AI job。
+- 最终真实库：总题 142 = 71 原题 + 71 AI 相似子题；原题全部 `ai_generated=0`、`subject` 71/71、`explanation` 71/71（classification 更新 71）；原题答案来源 `material` 13 / `ai_verified` 41 / `ai_conflict` 17 / `missing` 0；71 道子题均有 `answerText`/`explanation`/`subject`/`parentQuestionId` 且 parent 存在；71/71 原题各有 1 个 AI 相似子题。**17 个 `ai_conflict` 仍无答案（有 `answerDraft`、`status=needs_review`、不自动判分），需人工复核/后续处理。**
+- AI jobs：总 101（补全前 42），最终 done 82 / failed 19 / running 0；`dailyAiLimit=500`、today jobs 101；新补全 jobs 均有 `batch_id`；修复后统计重算为 classification total71 updated71、answers total58 filled41 conflicts17 unresolved0、similar requested71 created71。
+- 以上只读核对基于当前真实库；本次未对真实库执行任何写操作/删除。
+
+### 安装与兼容
+
+- v0.12.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装：`application:"applied"`，version 0.12.0；profile `node_modules/dsh-ds-learn` 指向当前仓库；`list_plugins` 中 `include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`；当前运行实例已加载新 host；页面刷新后生效。
+- v0.11 删除/归档保持兼容：AI 补全运行中撤销/删除被 `IMPORT_BUSY` 阻止，完成后正常；新 enrich jobs 带 `batchId`/`runId`，删除记录时同样隐藏/脱敏；AI jobs 保留每日额度计数。
+- 边界：17 个 `ai_conflict` 需人工复核；classification 坏 JSON 不自动 repair；`callsUsed` 不含内部 repair/仅逻辑调用（真实额度以 `ai_jobs` 为准）；旧 AI 任务、弱引用清理、文件清理失败不回滚/无单独重试入口等 v0.11 边界沿用 v0.11.0 段。
 
 ## v0.11.0 — 2026-12-27（导入内容/导入记录可删除性全面补完；`package.json` / `APP_VERSION` = 0.11.0）
 

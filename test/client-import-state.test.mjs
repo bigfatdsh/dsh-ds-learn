@@ -2,10 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   budgetGuidance, budgetSummary, canApplyBatchAsyncResult, canNormalConfirm, canPartialConfirm, canRetry,
-  chunkFailureLocation,
+  chunkFailureLocation, clampSimilarPerQuestion, defaultEnrichmentSimilarPerQuestion,
+  enrichmentPresentation, enrichmentProgressSummary, enrichmentScopeSummary, enrichmentTrigger,
   effectiveBatchStatus, filterTombstonedImports, hasActiveBatches, importCountsHistoricalChanged,
   importCountsTotal, importDeleteAction, importDeleteImpactNotes, importDeleteModePlan,
-  importDeleteResultNotice, importDisplayCounts, isEffectivePartial, isTrackedImportBatch,
+  importDeleteResultNotice, importDisplayCounts, importUndoAction, isEffectivePartial, isEnrichmentActive,
+  isEnrichmentStateUnknown, isTrackedImportBatch,
   MAX_EMPTY_IMPORT_PAGES, mergeFirstPageBatches, mergeImportBatches, mergeImportPage, orderedChunkFailures,
   partialCoverageSummary, previewCoverageInfo, shouldContinueImportPaging, statusMeta,
   nextBatchMutationVersion, upsertImportBatch,
@@ -518,4 +520,262 @@ test('delete result notice surfaces warnings, missing file removal and cleared a
   const refsOnly = importDeleteResultNotice({ ...base, clearedAnswerRefs: 2 })
   assert.equal(refsOnly.warning, false)
   assert.deepEqual(refsOnly.details, ['已清理 2 条答案出处引用。'])
+})
+
+test('post-commit enrichment keeps polling only while queued/running', () => {
+  for (const state of ['queued', 'running']) {
+    const record = batch({ status: 'committed', enrichment: { state } })
+    assert.equal(isEnrichmentActive(record.enrichment), true)
+    assert.equal(isTrackedImportBatch(record), true)
+  }
+  for (const state of ['done', 'partial', 'failed']) {
+    const record = batch({ status: 'committed', enrichment: { state } })
+    assert.equal(isEnrichmentActive(record.enrichment), false)
+    assert.equal(isTrackedImportBatch(record), false)
+  }
+  assert.equal(isEnrichmentActive(undefined), false)
+  assert.equal(isTrackedImportBatch(batch({ status: 'analyzing' })), true)
+})
+
+test('enrichment similar count clamps safely and restores the previous mode', () => {
+  assert.equal(clampSimilarPerQuestion(undefined), 1)
+  assert.equal(clampSimilarPerQuestion(Number.NaN), 1)
+  assert.equal(clampSimilarPerQuestion(null), 1)
+  assert.equal(clampSimilarPerQuestion(-3), 0)
+  assert.equal(clampSimilarPerQuestion(0), 0)
+  assert.equal(clampSimilarPerQuestion(2), 2)
+  assert.equal(clampSimilarPerQuestion(9), 3)
+  assert.equal(clampSimilarPerQuestion('2'), 2)
+  assert.equal(clampSimilarPerQuestion(1.9), 1)
+  assert.equal(defaultEnrichmentSimilarPerQuestion(undefined), 1)
+  assert.equal(defaultEnrichmentSimilarPerQuestion({ state: 'done', similar: { perQuestion: 2, requested: 4, created: 1, duplicates: 0, failed: 0 } }), 2)
+  assert.equal(defaultEnrichmentSimilarPerQuestion({ state: 'done' }), 1)
+  assert.equal(defaultEnrichmentSimilarPerQuestion({ state: 'done', similar: { perQuestion: 8, requested: 0, created: 0, duplicates: 0, failed: 0 } }), 3)
+})
+
+test('enrichment progress handles stats and missing fields with stage explanations', () => {
+  assert.equal(enrichmentProgressSummary(undefined), '')
+  assert.equal(enrichmentProgressSummary({ state: 'queued' }), '排队等待 AI 补全')
+  assert.equal(enrichmentProgressSummary({ state: 'running', stage: 'answers' }), '正在两轮独立补答缺答案题')
+  assert.equal(enrichmentProgressSummary({ state: 'running', stage: 'classification' }), '正在分类学科、题型并生成讲解')
+  assert.equal(enrichmentProgressSummary({ state: 'running', stage: 'similar' }), '正在生成相似题')
+  assert.equal(enrichmentProgressSummary({ state: 'running' }), '正在补全答案、分类与相似题')
+  assert.equal(
+    enrichmentProgressSummary({
+      state: 'running',
+      stage: 'answers',
+      answers: { total: 4, filled: 2, conflicts: 0, unresolved: 2 },
+      classification: { total: 4, updated: 3, failed: 1, skipped: 0 },
+      similar: { perQuestion: 1, requested: 4, created: 1, duplicates: 0, failed: 0 },
+    }),
+    '答案 2/4 · 分类 3/4 · 相似题 1/4',
+  )
+  assert.equal(enrichmentProgressSummary({ state: 'done' }), '补答 0 题 · 分类 0 题 · 相似题 0 道')
+  assert.equal(
+    enrichmentProgressSummary({
+      state: 'done',
+      answers: { total: 4, filled: 2, conflicts: 1, unresolved: 1 },
+      classification: { total: 4, updated: 4, failed: 0, skipped: 0 },
+      similar: { perQuestion: 2, requested: 8, created: 6, duplicates: 1, failed: 1 },
+    }),
+    '补答 2 题 · 分类 4 题 · 相似题 6 道',
+  )
+})
+
+test('enrichment presentation exposes honest labels, budget restriction and retry detail', () => {
+  const running = enrichmentPresentation({ state: 'running', stage: 'answers', message: '正在补全答案' })
+  assert.equal(running.label, 'AI 补全中')
+  assert.equal(running.active, true)
+  assert.equal(running.summary, '正在两轮独立补答缺答案题')
+  assert.equal(running.detail, '正在补全答案')
+
+  const done = enrichmentPresentation({
+    state: 'done',
+    answers: { total: 4, filled: 2, conflicts: 1, unresolved: 1 },
+    classification: { total: 4, updated: 4, failed: 0, skipped: 0 },
+    similar: { perQuestion: 1, requested: 4, created: 3, duplicates: 0, failed: 1 },
+  })
+  assert.equal(done.label, 'AI 补全完成')
+  assert.match(done.detail, /答案冲突 1 题/)
+  assert.match(done.detail, /未解决 1 题/)
+
+  const partial = enrichmentPresentation({
+    state: 'partial',
+    budgetBlocked: true,
+    message: '额度已用完',
+    answers: { total: 4, filled: 2, conflicts: 0, unresolved: 2, error: '部分题未补全' },
+  })
+  assert.equal(partial.label, 'AI 补全额度受限')
+  assert.match(partial.detail, /额度受限：额度已用完；部分题未补全/)
+  assert.equal(partial.tone, 'warning')
+
+  const failed = enrichmentPresentation({ state: 'failed', error: '模型超时' })
+  assert.equal(failed.label, 'AI 补全失败')
+  assert.match(failed.detail, /模型超时/)
+  assert.equal(failed.tone, 'error')
+})
+
+test('enrichment trigger defaults are state-specific and gate active, budget and retry lack', () => {
+  const committed = batch({
+    status: 'committed',
+    liveCounts: { questions: 3, nodes: 2, edges: 1, documents: 1 },
+  })
+  const available = budget({ remainingToday: 5 })
+  const noEnrichment = enrichmentTrigger(committed, available)
+  assert.equal(noEnrichment.visible, true)
+  assert.equal(noEnrichment.allowed, true)
+  assert.equal(noEnrichment.label, 'AI 补全')
+  assert.equal(noEnrichment.confirmLabel, '开始 AI 补全')
+
+  assert.equal(enrichmentTrigger(batch({ status: 'committed', liveCounts: { questions: 0, nodes: 0, edges: 0 } }), available).visible, false)
+  assert.equal(enrichmentTrigger(batch({ status: 'committed' }), available).visible, false)
+  assert.equal(enrichmentTrigger(batch({ status: 'partial', liveCounts: { questions: 3, nodes: 0, edges: 0 } }), available).visible, false)
+
+  for (const state of ['queued', 'running']) {
+    const active = enrichmentTrigger(batch({ status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 }, enrichment: { state } }), available)
+    assert.equal(active.visible, false)
+    assert.equal(active.label, 'AI 补全中')
+  }
+
+  const done = enrichmentTrigger(batch({ status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 }, enrichment: { state: 'done' } }), available)
+  assert.equal(done.allowed, true)
+  assert.equal(done.label, '重新 AI 补全')
+  assert.equal(done.confirmLabel, '重新 AI 补全')
+
+  const failed = enrichmentTrigger(batch({ status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 }, enrichment: { state: 'failed', message: '模型超时' } }), available)
+  assert.equal(failed.allowed, true)
+  assert.equal(failed.label, '重试 AI 补全')
+  assert.equal(failed.confirmLabel, '重试 AI 补全')
+
+  const notRetryable = enrichmentTrigger(batch({
+    status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 },
+    enrichment: { state: 'partial', retryable: false, message: '已停止重试' },
+  }), available)
+  assert.equal(notRetryable.allowed, false)
+  assert.equal(notRetryable.reason, '已停止重试')
+
+  const exhausted = enrichmentTrigger(committed, budget({ dailyLimit: 10, usedToday: 10, remainingToday: 0 }))
+  assert.equal(exhausted.visible, true)
+  assert.equal(exhausted.allowed, false)
+  assert.match(exhausted.reason, /额度已用完/)
+
+  const blockedWithoutBudgetInfo = enrichmentTrigger(batch({
+    status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 },
+    enrichment: { state: 'failed', budgetBlocked: true, message: '额度受限' },
+  }), null)
+  assert.equal(blockedWithoutBudgetInfo.allowed, false)
+  assert.match(blockedWithoutBudgetInfo.reason, /额度受限/)
+  const resetBudget = enrichmentTrigger(batch({
+    status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 },
+    enrichment: { state: 'failed', budgetBlocked: true },
+  }), available)
+  assert.equal(resetBudget.allowed, true)
+})
+
+test('delete is blocked while enrichment is active and allowed after it settles', () => {
+  const running = importDeleteAction(batch({
+    status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 }, enrichment: { state: 'running' },
+  }))
+  assert.equal(running.disabled, true)
+  assert.match(running.reason, /AI 补全进行中/)
+  const done = importDeleteAction(batch({
+    status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 }, enrichment: { state: 'done' },
+  }))
+  assert.equal(done.disabled, false)
+})
+
+test('classification progress counts skipped candidates and the done summary uses the same denominator', () => {
+  const summary = enrichmentProgressSummary({
+    state: 'running',
+    stage: 'classification',
+    classification: { total: 4, updated: 2, skipped: 1, failed: 1 },
+  })
+  assert.equal(summary, '分类 3/4')
+  const done = enrichmentProgressSummary({
+    state: 'done',
+    answers: { total: 4, filled: 4, conflicts: 0, unresolved: 0 },
+    classification: { total: 4, updated: 2, skipped: 1, failed: 1 },
+    similar: { perQuestion: 1, requested: 4, created: 2, duplicates: 0, failed: 2 },
+  })
+  assert.equal(done, '补答 4 题 · 分类 3 题 · 相似题 2 道')
+  const capped = enrichmentProgressSummary({
+    state: 'running',
+    classification: { total: 2, updated: 2, skipped: 2, failed: 0 },
+  })
+  assert.equal(capped, '分类 2/2')
+})
+
+test('similar count zero copy explicitly skips similar questions', () => {
+  const zero = enrichmentScopeSummary(0)
+  assert.match(zero, /仅|只|两轮独立/)
+  assert.match(zero, /不生成相似题/)
+  assert.doesNotMatch(zero, /生成 [1-3] 道相似题/)
+  const two = enrichmentScopeSummary('2')
+  assert.match(two, /生成 2 道相似题/)
+  assert.match(enrichmentScopeSummary(9), /生成 3 道相似题/)
+  assert.match(enrichmentScopeSummary(undefined), /生成 1 道相似题/)
+})
+
+test('busy and preview loading guard both the visible trigger and submit decision', () => {
+  const committed = batch({
+    status: 'committed',
+    liveCounts: { questions: 3, nodes: 0, edges: 0 },
+    enrichment: { state: 'done' },
+  })
+  const available = budget({ remainingToday: 5 })
+  const busy = enrichmentTrigger(committed, available, { busy: true })
+  assert.equal(busy.visible, true)
+  assert.equal(busy.allowed, false)
+  assert.match(busy.reason, /当前导入任务进行中，完成后再补全/)
+  assert.equal(busy.label, '重新 AI 补全')
+
+  const previewBlocked = enrichmentTrigger(committed, available, { previewBlocked: true })
+  assert.equal(previewBlocked.visible, true)
+  assert.equal(previewBlocked.allowed, false)
+  assert.match(previewBlocked.reason, /识别预览/)
+
+  const failed = enrichmentTrigger(batch({
+    status: 'committed', liveCounts: { questions: 2, nodes: 0, edges: 0 },
+    enrichment: { state: 'failed' },
+  }), available, { busy: true })
+  assert.equal(failed.allowed, false)
+  assert.equal(failed.label, '重试 AI 补全')
+})
+
+test('unknown enrichment state degrades to neutral, stops polling and blocks trigger/delete/undo', () => {
+  const unknownRecord = batch({ status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 }, enrichment: {} })
+  assert.equal(isEnrichmentStateUnknown(unknownRecord.enrichment), true)
+  assert.equal(isEnrichmentActive(unknownRecord.enrichment), false)
+  assert.equal(isTrackedImportBatch(unknownRecord), false)
+
+  const presentation = enrichmentPresentation(unknownRecord.enrichment)
+  assert.equal(presentation.state, 'unknown')
+  assert.equal(presentation.label, '状态未知')
+  assert.equal(presentation.tone, 'neutral')
+  assert.equal(presentation.active, false)
+  assert.match(presentation.summary, /状态未知/)
+
+  const trigger = enrichmentTrigger(unknownRecord, budget({ remainingToday: 5 }))
+  assert.equal(trigger.visible, true)
+  assert.equal(trigger.allowed, false)
+  assert.match(trigger.reason, /状态未知/)
+
+  const del = importDeleteAction(unknownRecord)
+  assert.equal(del.disabled, true)
+  assert.match(del.reason, /状态未知/)
+  const undo = importUndoAction(unknownRecord)
+  assert.equal(undo.disabled, true)
+  assert.match(undo.reason, /状态未知/)
+  assert.equal(enrichmentProgressSummary(unknownRecord.enrichment), '状态未知')
+})
+
+test('undo entry is disabled while enrichment is active and remains available once it settles', () => {
+  for (const state of ['queued', 'running']) {
+    const action = importUndoAction(batch({ status: 'committed', enrichment: { state } }))
+    assert.equal(action.disabled, true)
+    assert.match(action.reason, /AI 补全进行中/)
+  }
+  assert.equal(importUndoAction(batch({ status: 'committed', enrichment: { state: 'done' } })).disabled, false)
+  assert.equal(importUndoAction(batch({ status: 'committed', enrichment: { state: 'partial' } })).disabled, false)
+  assert.equal(importUndoAction(batch({ status: 'committed' })).disabled, false)
 })

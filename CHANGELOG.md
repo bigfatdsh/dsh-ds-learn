@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.12.0 — 2026-12-27
+
+提交后自动 AI 补全 + 原题来源修复：分类字段、缺答案双解验证、相似子题。v0.10.0 从预览关键路径移除的缺答案双解与相似题，在 v0.12.0 以**提交后后台补全阶段**重新提供（预览前仍不自动执行）。**离线 264/264 与真实库补全到 done 已验证；仍有 17 个 `ai_conflict` 待人工复核，不是“全部答案已生成”。**
+
+### 数据与来源（DB v10）
+
+- 迁移 v10：`import_batches` 增加 `enrichment`（TEXT NOT NULL DEFAULT '{}'）；把 `source.kind in ('file','share','text')` 且 `ai_generated=1` 的原题回填为 `ai_generated=0`（AI 变式/手动题不改）；AI 题目提取出的原题改为 `aiGenerated=false`；Bank 原题详情、AI 生成筛选与父题 ID 文案修正。真实库最终 71 原题全部 `ai_generated=0`，另有 71 道 AI 相似子题。
+- v0.11 删除/归档能力保持兼容；AI 补全调用也带 `batchId`/`runId`，计入 import jobs 与每日额度；删除记录时隐藏/脱敏（含新 enrich jobs）；补全运行中撤销/删除被 `IMPORT_BUSY` 阻止，完成后正常。
+
+### 自动补全（commit 后后台启动，不阻塞提交；`imports.enrich` 手动补跑）
+
+- 入口：`imports.commit` 成功后自动启动后台 handle；`imports.enrich` 手动补跑，`similarPerQuestion` 0–3（默认 1）。界面：已提交无 enrichment 的批次显示「AI 补全」按钮 + 确认弹窗（0/1/2/3 相似题）；`queued`/`running` 进度与轮询；`done`/`partial`/`failed` 汇总、警告、重试；busy/preview 时禁用，补全中禁用撤销/删除/重复触发。
+- 三阶段：**classification**（`subject`、题型复核/兼容修正、`difficulty`、`tags`、`explanation`；10 题/批、reasoning off）→ **answers**（仅缺答案；页面模式按 chunk 读取页面图片随 AI 发送，文本模式用 `source_text`；独立两遍 A/B；客观题归一比较、主观题 judge；一致 `ai_verified`；冲突 `ai_conflict` + `answerDraft` 不写入答案、`needs_review`；judge 失败/无解 `unresolved`；已有 `material` 答案不覆盖）→ **similar**（按每道原题生成 0–3 个，4 seeds/批，同题型、答案/解析完整、去重、`parentQuestionId`=原题、`source.kind='ai'`、`ai_generated=true`；不写入 `import_batch_items`，原题删除时子题按既有策略解绑保留）。
+- 并发/边界：写回前 CAS（`fresh.updatedAt` 未变、未归档、`answerSource` 仍 `missing`；相似题要求父题存在/未归档/未改）；归档题不参与、不复活；分类改 type 仅 missing、无 attempts、选项兼容；预算错误只标 `budgetBlocked`，`AI_UNAVAILABLE` 不算预算；普通异常允许部分完成；仍有剩余项 → `partial`；无操作重跑按 DB 重算真实累计统计；重启遗留的 `queued`/`running` 标 `failed`/可重试。
+
+### 真实运行（2026-12-27，真实 provider 调用已发生）
+
+- 真实库已迁至 v10：`user_version=10`、`integrity_check=ok`、`foreign_key_check=0`；真实批 `imp_c33da686-3d06-47f6-97dc-fcb700ced537` 提交后触发 AI 补全。
+- 第 1 轮自动：classification 61/71 更新（10 题分类因模型返回不可解析 JSON 失败）；answers 40 filled / 17 conflicts / 1 unresolved；similar 70/71；state `partial`（error 记 `AI_FAILED` 解析）。
+- 第 2 轮手动补跑：classification 10/10、answers 1/1、similar 1/1；state `done`；无运行中 AI job。
+- 最终真实库：总题 142 = 71 原题 + 71 AI 相似子题；原题 `answer_source`：`material` 13 / `ai_verified` 41 / `ai_conflict` 17 / `missing` 0；原题 `subject` 71/71、`explanation` 71/71（classification 更新 71）；71 道相似子题全部有 `answerText`/`explanation`/`subject`/`parentQuestionId` 且 parent 存在；71/71 原题各有 1 个 AI 相似子题。**17 个 `ai_conflict` 仍无答案（有 `answerDraft`、`needs_review`、不自动判分），需人工复核/后续处理。**
+- AI jobs：总 101（补全前 42），最终 done 82 / failed 19 / running 0；`dailyAiLimit=500`、today jobs 101；新补全 jobs 都有 `batch_id`；修复后统计重算为 classification total71 updated71、answers total58 filled41 conflicts17 unresolved0、similar requested71 created71。
+
+### 验证
+
+- 已执行（2026-12-27，macOS，Node v24.22.3）：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **264/264** 通过（0 fail/skip/cancel/todo，约 14.9s）；`node scripts/build.mjs` 成功；`node scripts/check.mjs` **45/45** 通过。新增 `test/ai-enrichment.test.mjs`（13）、`test/enrichment-store.test.mjs`（5）、`test/service-enrichment.test.mjs`（22）、`test/client-question-origin.test.mjs`（4）及 import-state/deletion/store 回归。
+- v9→v10 真实副本迁移演练无损：71 原题来源修正、AI/manual fixture 保持、ledger 不变。独立 backend/provider/UI/test 审查 PASS；剩余非阻塞 minor：新补全方法不自动 repair 坏 JSON（需重跑）、`callsUsed` 不统计内部 repair/仅逻辑调用、17 个冲突需人工复核。
+- 安装：v0.12.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.12.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+
+### 残余边界
+
+- 17 个 `ai_conflict` 无答案、不自动判分，需人工复核或后续处理。
+- classification 批次坏 JSON 不自动 repair，失败项需手动重跑；`callsUsed` 不含内部 repair/逻辑调用（真实额度以 `ai_jobs` 为准）。
+- v0.11 删除/归档边界仍适用（旧无 `batch_id` AI 任务、弱引用只清可确定字段、文件清理失败不回滚/无单独重试入口等）。
+
 ## 0.11.0 — 2026-12-27
 
 导入内容/导入记录可删除性全面补完：导入记录删除（保留内容或同时删内容）、题目/知识库资料/知识树节点与关系永久删除、归档恢复、DB v9 归属账本与安全清理。**离线与副本演练通过；真实用户库仅迁移与只读核对，未执行真实删除。**

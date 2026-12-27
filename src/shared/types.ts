@@ -576,6 +576,8 @@ export interface ImportBatch {
   counts?: { questions: number; nodes: number; edges: number; documents?: number }
   /** Current existing imported content; `counts` remains the historical commit snapshot. */
   liveCounts?: { questions: number; nodes: number; edges: number; documents?: number }
+  /** Post-commit AI enrichment status (answers, classification, similar questions). */
+  enrichment?: ImportEnrichment
   progress?: ImportJobProgress
   paused?: boolean
   error?: string
@@ -611,6 +613,50 @@ export interface ImportJobProgress {
 export interface ImportJobState {
   job: ImportBatch
   preview?: ImportPreview
+}
+
+export type ImportEnrichmentState = 'queued' | 'running' | 'done' | 'partial' | 'failed'
+export type ImportEnrichmentStage = 'classification' | 'answers' | 'similar' | 'done'
+
+export interface ImportEnrichmentClassificationStats {
+  total: number
+  updated: number
+  failed: number
+  skipped: number
+  error?: string
+}
+
+export interface ImportEnrichmentAnswerStats {
+  total: number
+  filled: number
+  conflicts: number
+  unresolved: number
+  error?: string
+}
+
+export interface ImportEnrichmentSimilarStats {
+  perQuestion: number
+  requested: number
+  created: number
+  duplicates: number
+  failed: number
+  error?: string
+}
+
+export interface ImportEnrichment {
+  state: ImportEnrichmentState
+  stage?: ImportEnrichmentStage
+  startedAt?: ISODate
+  updatedAt?: ISODate
+  finishedAt?: ISODate
+  classification?: ImportEnrichmentClassificationStats
+  answers?: ImportEnrichmentAnswerStats
+  similar?: ImportEnrichmentSimilarStats
+  callsUsed?: number
+  budgetBlocked?: boolean
+  retryable?: boolean
+  message?: string
+  error?: string
 }
 
 export interface ImportCommitResult {

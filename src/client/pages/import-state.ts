@@ -1,6 +1,6 @@
 import type {
   AiBudgetInfo, ImportBatch, ImportBatchStatus, ImportChunkFailure, ImportDeleteImpact, ImportDeleteResult,
-  ImportPreview,
+  ImportEnrichment, ImportEnrichmentState, ImportPreview,
 } from '../../shared/types.ts'
 
 export type StatusTone = 'neutral' | 'info' | 'warning' | 'error' | 'success' | 'ai'
@@ -48,9 +48,21 @@ export function hasActiveBatches(batches: ImportBatch[]): boolean {
   return batches.some(isActiveBatch)
 }
 
-/** Poll only raw running jobs, including ones whose pause request is still taking effect. */
+export function isKnownEnrichmentState(state: unknown): state is ImportEnrichmentState {
+  return state === 'queued' || state === 'running' || state === 'done' || state === 'partial' || state === 'failed'
+}
+
+export function isEnrichmentStateUnknown(enrichment?: ImportEnrichment | null): boolean {
+  return Boolean(enrichment) && !isKnownEnrichmentState(enrichment!.state)
+}
+
+export function isEnrichmentActive(enrichment?: ImportEnrichment | null): boolean {
+  return enrichment?.state === 'queued' || enrichment?.state === 'running'
+}
+
+/** Poll raw running jobs plus committed records whose post-commit AI enrichment is still active. */
 export function isTrackedImportBatch(batch: ImportBatch): boolean {
-  return isActiveImportStatus(batch.status)
+  return isActiveImportStatus(batch.status) || isEnrichmentActive(batch.enrichment)
 }
 
 export function nextBatchMutationVersion(current: number | undefined): number {
@@ -327,12 +339,43 @@ export function importDeleteAction(batch: ImportBatch): ImportDeleteAction {
   if (locked) {
     return { visible: true, disabled: true, terminal: false, reason: '请先取消任务并等待收尾' }
   }
+  if (isEnrichmentActive(batch.enrichment)) {
+    return {
+      visible: true,
+      disabled: true,
+      terminal: TERMINAL_IMPORT_DELETE_STATUSES.has(effective),
+      reason: 'AI 补全进行中，请等待完成后再删除。',
+    }
+  }
+  if (isEnrichmentStateUnknown(batch.enrichment)) {
+    return {
+      visible: true,
+      disabled: true,
+      terminal: TERMINAL_IMPORT_DELETE_STATUSES.has(effective),
+      reason: 'AI 补全状态未知，请刷新导入列表后再删除。',
+    }
+  }
   return {
     visible: true,
     disabled: false,
     terminal: TERMINAL_IMPORT_DELETE_STATUSES.has(effective),
     reason: '',
   }
+}
+
+export interface ImportUndoAction {
+  disabled: boolean
+  reason: string
+}
+
+export function importUndoAction(batch: ImportBatch): ImportUndoAction {
+  if (isEnrichmentActive(batch.enrichment)) {
+    return { disabled: true, reason: 'AI 补全进行中，请等待完成后再撤销。' }
+  }
+  if (isEnrichmentStateUnknown(batch.enrichment)) {
+    return { disabled: true, reason: 'AI 补全状态未知，请刷新导入列表后再撤销。' }
+  }
+  return { disabled: false, reason: '' }
 }
 
 export interface ImportCountValues {
@@ -530,4 +573,210 @@ export function importDeleteResultNotice(
     title: warning ? '导入记录已删除，但有清理警告' : '导入记录已删除',
     details,
   }
+}
+
+export function clampSimilarPerQuestion(value: unknown, fallback = 1): number {
+  const parsed = typeof value === 'number'
+    ? value
+    : (typeof value === 'string' && value.trim() ? Number(value) : Number.NaN)
+  const safe = Number.isFinite(parsed) ? parsed : fallback
+  return Math.min(3, Math.max(0, Math.trunc(safe)))
+}
+
+export function defaultEnrichmentSimilarPerQuestion(enrichment?: ImportEnrichment | null): number {
+  return clampSimilarPerQuestion(enrichment?.similar?.perQuestion, 1)
+}
+
+function safeCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
+}
+
+export function enrichmentStageText(enrichment?: ImportEnrichment | null): string {
+  if (!enrichment) return ''
+  if (!isKnownEnrichmentState(enrichment.state)) return '状态未知'
+  if (enrichment.state === 'queued') return '排队等待 AI 补全'
+  if (enrichment.state === 'running') {
+    if (enrichment.stage === 'classification') return '正在分类学科、题型并生成讲解'
+    if (enrichment.stage === 'answers') return '正在两轮独立补答缺答案题'
+    if (enrichment.stage === 'similar') return '正在生成相似题'
+    return '正在补全答案、分类与相似题'
+  }
+  if (enrichment.state === 'done') return 'AI 补全完成'
+  return 'AI 补全未全部完成'
+}
+
+export function enrichmentProgressSummary(enrichment?: ImportEnrichment | null): string {
+  if (!enrichment) return ''
+  if (!isKnownEnrichmentState(enrichment.state)) return '状态未知'
+  const parts: string[] = []
+  const classified = enrichment.classification && Number.isFinite(enrichment.classification.total)
+    ? Math.min(
+      safeCount(enrichment.classification.total),
+      safeCount(enrichment.classification.updated) + safeCount(enrichment.classification.skipped),
+    )
+    : 0
+  if (enrichment.answers && Number.isFinite(enrichment.answers.total)) {
+    parts.push(`答案 ${safeCount(enrichment.answers.filled)}/${safeCount(enrichment.answers.total)}`)
+  }
+  if (enrichment.classification && Number.isFinite(enrichment.classification.total)) {
+    parts.push(`分类 ${classified}/${safeCount(enrichment.classification.total)}`)
+  }
+  if (enrichment.similar && Number.isFinite(enrichment.similar.requested)) {
+    parts.push(`相似题 ${safeCount(enrichment.similar.created)}/${safeCount(enrichment.similar.requested)}`)
+  }
+  if (enrichment.state === 'done') {
+    return `补答 ${safeCount(enrichment.answers?.filled)} 题 · 分类 ${classified} 题 · 相似题 ${safeCount(enrichment.similar?.created)} 道`
+  }
+  if (parts.length > 0) return parts.join(' · ')
+  return enrichmentStageText(enrichment)
+}
+
+export function enrichmentScopeSummary(similarPerQuestion: unknown): string {
+  const similar = clampSimilarPerQuestion(similarPerQuestion, 1)
+  return similar === 0
+    ? '本次会对缺答案题进行两轮独立 AI 补答（两次一致才写入），并分类学科/题型、生成讲解与知识点；不生成相似题。'
+    : `本次会对缺答案题进行两轮独立 AI 补答（两次一致才写入），并分类学科/题型、生成讲解与知识点；同时按每道原题生成 ${similar} 道相似题。`
+}
+
+export interface EnrichmentPresentation {
+  state: ImportEnrichmentState | 'none' | 'unknown'
+  active: boolean
+  label: string
+  tone: StatusTone
+  icon: StatusIcon
+  summary: string
+  detail: string
+}
+
+export function enrichmentPresentation(enrichment?: ImportEnrichment | null): EnrichmentPresentation {
+  if (!enrichment) {
+    return { state: 'none', active: false, label: 'AI 补全', tone: 'neutral', icon: 'sparkles', summary: '', detail: '' }
+  }
+  if (!isKnownEnrichmentState(enrichment.state)) {
+    return {
+      state: 'unknown',
+      active: false,
+      label: '状态未知',
+      tone: 'neutral',
+      icon: 'info',
+      summary: '状态未知，请刷新导入列表后查看。',
+      detail: '',
+    }
+  }
+  const active = isEnrichmentActive(enrichment)
+  const budgetBlocked = Boolean(enrichment.budgetBlocked)
+  let label = 'AI 补全中'
+  let tone: StatusTone = 'ai'
+  let icon: StatusIcon = 'sparkles'
+  if (enrichment.state === 'done') {
+    label = 'AI 补全完成'
+    tone = 'success'
+    icon = 'check'
+  } else if (enrichment.state === 'partial') {
+    label = budgetBlocked ? 'AI 补全额度受限' : 'AI 补全部分完成'
+    tone = 'warning'
+    icon = 'alert'
+  } else if (enrichment.state === 'failed') {
+    label = budgetBlocked ? 'AI 补全额度受限' : 'AI 补全失败'
+    tone = 'error'
+    icon = 'alert'
+  }
+  const issues: string[] = []
+  for (const raw of [
+    enrichment.message, enrichment.error, enrichment.answers?.error,
+    enrichment.classification?.error, enrichment.similar?.error,
+  ]) {
+    const text = String(raw ?? '').trim()
+    if (text && !issues.includes(text)) issues.push(text)
+  }
+  let detail = ''
+  if (enrichment.state === 'partial' || enrichment.state === 'failed') {
+    if (budgetBlocked) detail = issues.length > 0 ? `额度受限：${issues.join('；')}` : '额度受限，请等待额度重置后再试 AI 补全。'
+    else detail = issues.join('；') || (enrichment.state === 'partial' ? '部分项目未完成，可重试补齐缺项。' : 'AI 补全失败，可稍后重试。')
+  } else if (enrichment.state === 'done') {
+    const extras: string[] = []
+    if (safeCount(enrichment.answers?.conflicts) > 0) extras.push(`答案冲突 ${safeCount(enrichment.answers?.conflicts)} 题`)
+    if (safeCount(enrichment.answers?.unresolved) > 0) extras.push(`未解决 ${safeCount(enrichment.answers?.unresolved)} 题`)
+    extras.push(...issues)
+    detail = extras.join('；')
+  } else if (active) {
+    detail = issues.join('；')
+  }
+  return {
+    state: enrichment.state,
+    active,
+    label,
+    tone,
+    icon,
+    summary: enrichmentProgressSummary(enrichment),
+    detail,
+  }
+}
+
+export interface EnrichmentTrigger {
+  visible: boolean
+  allowed: boolean
+  label: string
+  confirmLabel: string
+  reason: string
+}
+
+export interface EnrichmentTriggerGuards {
+  busy?: boolean
+  previewBlocked?: boolean
+}
+
+export function enrichmentTrigger(
+  batch: ImportBatch,
+  budget?: AiBudgetInfo | null,
+  guards: EnrichmentTriggerGuards = {},
+): EnrichmentTrigger {
+  const committed = effectiveBatchStatus(batch) === 'committed'
+  const liveQuestions = safeCount(batch.liveCounts?.questions)
+  const enrichment = batch.enrichment
+  const state = enrichment?.state
+  const label = state === 'done' ? '重新 AI 补全' : (state === 'partial' || state === 'failed' ? '重试 AI 补全' : 'AI 补全')
+  const confirmLabel = state === 'done'
+    ? '重新 AI 补全'
+    : (state === 'partial' || state === 'failed' ? '重试 AI 补全' : '开始 AI 补全')
+  if (!committed) {
+    return { visible: false, allowed: false, label, confirmLabel, reason: '仅已导入的记录可进行 AI 补全。' }
+  }
+  if (isEnrichmentActive(enrichment)) {
+    return { visible: false, allowed: false, label: 'AI 补全中', confirmLabel: 'AI 补全中', reason: 'AI 补全正在进行中。' }
+  }
+  if (liveQuestions <= 0) {
+    return { visible: false, allowed: false, label, confirmLabel, reason: '当前没有可进行 AI 补全的题目。' }
+  }
+  if (guards.busy) {
+    return { visible: true, allowed: false, label, confirmLabel, reason: '当前导入任务进行中，完成后再补全' }
+  }
+  if (guards.previewBlocked) {
+    return { visible: true, allowed: false, label, confirmLabel, reason: '请先完成或关闭识别预览，再开始 AI 补全' }
+  }
+  if (isEnrichmentStateUnknown(enrichment)) {
+    return { visible: true, allowed: false, label, confirmLabel, reason: 'AI 补全状态未知，请刷新导入列表后再操作。' }
+  }
+  if (budget && (budget.dailyLimit <= 0 || budget.remainingToday <= 0)) {
+    return { visible: true, allowed: false, label, confirmLabel, reason: budgetGuidance(budget) }
+  }
+  if ((state === 'partial' || state === 'failed') && enrichment?.retryable === false) {
+    return {
+      visible: true,
+      allowed: false,
+      label,
+      confirmLabel,
+      reason: enrichment.message || enrichment.error || '当前暂不能重试 AI 补全。',
+    }
+  }
+  if (enrichment?.budgetBlocked && !budget) {
+    return {
+      visible: true,
+      allowed: false,
+      label,
+      confirmLabel,
+      reason: enrichment.message || enrichment.error || '额度受限，请等待额度重置后再试 AI 补全。',
+    }
+  }
+  return { visible: true, allowed: true, label, confirmLabel, reason: '' }
 }

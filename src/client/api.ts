@@ -102,6 +102,9 @@ export const api = {
     selected?: { questions?: string[]; nodes?: string[]; edges?: string[] },
     allowPartial = false,
   ) => rpc('imports.commit', { spaceId, batchId, selected, ...(allowPartial ? { allowPartial: true } : {}) }),
+  enrichImport: (spaceId: string, batchId: string, similarPerQuestion = 1) => (
+    rpc('imports.enrich', { spaceId, batchId, similarPerQuestion })
+  ),
   undoImport: (spaceId: string, batchId: string) => rpc('imports.undo', { spaceId, batchId }),
   getImportDeleteImpact: (spaceId: string, batchId: string) => rpc('imports.deleteImpact', { spaceId, batchId }),
   deleteImport: (spaceId: string, batchId: string, removeContent = false) => (

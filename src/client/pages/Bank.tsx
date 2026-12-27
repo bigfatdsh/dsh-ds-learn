@@ -206,12 +206,12 @@ function sourceInfo(source?: SourceRef): { icon: IconName; text: string } {
   }
 }
 
-/** 题库里的每道题都必须能一眼分辨：AI 生成的（含变式/提取）还是原题（手动/导入/会话录入）。 */
+/** 题库里的每道题都必须能一眼分辨：AI 生成的相似题/变式，还是原题（手动/导入/会话录入）。 */
 function questionOrigin(question: Pick<Question, 'aiGenerated' | 'source'>): { ai: boolean; label: 'AI 生成' | '原题'; tone: 'ai' | 'neutral'; icon: IconName; detail: string } {
   const ai = Boolean(question.aiGenerated) || question.source?.kind === 'ai'
   return ai
-    ? { ai, label: 'AI 生成', tone: 'ai', icon: 'sparkles', detail: 'AI 生成或 AI 提取的题目，不是原始题目' }
-    : { ai, label: '原题', tone: 'neutral', icon: 'book', detail: '原题：手动创建、导入或由会话录入，不是 AI 生成的变式' }
+    ? { ai, label: 'AI 生成', tone: 'ai', icon: 'sparkles', detail: 'AI 生成或 AI 生成的相似题/变式，不是原始题目' }
+    : { ai, label: '原题', tone: 'neutral', icon: 'book', detail: '原题：手动录入、导入资料或会话录入；AI 仅用于识读/整理，不改变原题来源' }
 }
 
 function statusBadge(status: Question['status']): React.ReactNode {
@@ -1183,8 +1183,11 @@ function QuestionDetailDrawer({
             </div>
             {question.parentQuestionId ? (
               <div className="dsl-bank-meta-row dsl-bank-meta-row--wide">
-                <dt>父题 ID</dt>
-                <dd><code className="dsl-bank-parent-id">{question.parentQuestionId}</code></dd>
+                <dt>原题 ID</dt>
+                <dd>
+                  <code className="dsl-bank-parent-id">{question.parentQuestionId}</code>
+                  <span className="dsl-bank-detail-note"> 由 AI 根据原题生成的相似题/变式</span>
+                </dd>
               </div>
             ) : null}
             <div className="dsl-bank-meta-row dsl-bank-meta-row--wide">
@@ -1545,10 +1548,11 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
     setDetailError(null)
     try {
       const updated = await api.updateQuestion(spaceId, question.id, { status: 'active' })
+      const origin = questionOrigin(question)
       setDetail(prev => prev && prev.id === updated.id ? updated : prev)
       rememberSubjects([updated])
       invalidate()
-      toast('已确认采用这道 AI 生成的题目，可用于测验。', 'success')
+      toast(origin.ai ? '已确认采用这道 AI 生成的题目，可用于测验。' : '已确认采用这道题目，可用于测验。', 'success')
     } catch (err) {
       setDetailError(errorMessage(err, '确认题目失败，请重试。'))
     } finally { setDetailBusy(false) }

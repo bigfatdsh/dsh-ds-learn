@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type {
   AIJob, AiBudgetInfo, AiTokenUsage, AnswerSpec, Attempt, AttemptAnswer, AttemptContext, AttemptInput, BootstrapPayload, Confidence,
-  EdgeRelation, GraphPayload, ImportBatch, ImportPreview, KnowledgeDelta, KnowledgeEdge, KnowledgeEdgeInput,
+  EdgeRelation, GraphPayload, ImportBatch, ImportEnrichment, ImportPreview, KnowledgeDelta, KnowledgeEdge, KnowledgeEdgeInput,
   ImportBatchPage, ImportChunkFailure,
   GraphEdgeDeleteImpact, GraphNodeDeleteImpact, ImportDeleteBlocker, ImportDeleteImpact,
   KnowledgeDeleteImpact, KnowledgeDeleteResult, QuestionDeleteImpact, QuestionDeleteResult,
@@ -2082,6 +2082,41 @@ export class LearnStore {
     }
   }
 
+  listImportOwnedQuestions(spaceId: string, batchId: string): Question[] {
+    this.getSpace(spaceId)
+    const rows = this.all<{ id: string }>(
+      `SELECT i.entity_id AS id FROM import_batch_items i
+       JOIN import_batches b ON b.id=i.batch_id AND b.space_id=?
+       JOIN questions q ON q.id=i.entity_id AND q.space_id=b.space_id
+       WHERE i.batch_id=? AND i.entity_kind='question' AND i.relation='created'
+       ORDER BY q.created_at ASC, q.id ASC`,
+      spaceId, batchId,
+    )
+    return rows.map(row => this.getQuestion(spaceId, String(row.id)))
+  }
+
+  countSimilarChildren(spaceId: string, parentIds: string[]): Map<string, number> {
+    const ids = [...new Set(parentIds.filter(Boolean))]
+    const counts = new Map<string, number>()
+    for (const id of ids) counts.set(id, 0)
+    if (ids.length === 0) return counts
+    const placeholders = ids.map(() => '?').join(', ')
+    const rows = this.all<{ parent_id: string; n: number }>(
+      `SELECT q.parent_question_id AS parent_id, COUNT(*) AS n FROM questions q
+       WHERE q.space_id=? AND q.ai_generated=1 AND q.parent_question_id IN (${placeholders})
+         AND json_valid(q.source)=1
+         AND CASE WHEN json_valid(q.source)=1 THEN json_extract(q.source, '$.kind') END = 'ai'
+         AND CASE WHEN json_valid(q.source)=1 THEN json_extract(q.source, '$.note') END LIKE ?
+       GROUP BY q.parent_question_id`,
+      spaceId, ...ids, 'AI 根据原题生成相似题%',
+    )
+    for (const row of rows) {
+      const parentId = String(row.parent_id)
+      if (counts.has(parentId)) counts.set(parentId, Number(row.n))
+    }
+    return counts
+  }
+
   private importLiveCountsMap(batchIds: string[]): Map<string, ImportLiveCounts> {
     const ids = [...new Set(batchIds.filter(Boolean))]
     const counts = new Map<string, ImportLiveCounts>()
@@ -2355,6 +2390,10 @@ export class LearnStore {
     b.inputMode = r.input_mode === 'pages' ? 'pages' : 'text'
     const outline = json<any>(r.outline, undefined)
     if (Array.isArray(outline)) b.outline = outline.map(String)
+    const enrichment = json<unknown>(r.enrichment, undefined)
+    if (isRecord(enrichment) && Object.keys(enrichment).length > 0) {
+      b.enrichment = enrichment as unknown as ImportEnrichment
+    }
     const retry = this.importRetryInfo(r, runtime, progress)
     b.retryable = retry.retryable
     if (retry.retryReason) b.retryReason = retry.retryReason
@@ -2369,6 +2408,13 @@ export class LearnStore {
       this.importBatchRuntimes([r]).get(String(r.id)) ?? emptyImportRuntime(),
       this.importLiveCountsMap([String(r.id)]).get(String(r.id)),
     )
+  }
+
+  setImportEnrichment(spaceId: string, batchId: string, enrichment: ImportEnrichment): ImportBatch {
+    this.getImportBatch(spaceId, batchId)
+    const encoded = JSON.stringify(enrichment ?? {}) ?? '{}'
+    this.run('UPDATE import_batches SET enrichment=? WHERE id=? AND space_id=?', encoded, batchId, spaceId)
+    return this.getImportBatch(spaceId, batchId)
   }
 
   /** Create a resumable import job: full source + document plan + chunk rows (all pending). */

@@ -195,7 +195,7 @@ export function KnowledgePage(): React.ReactElement {
         <div>
           <div className="dsl-kn-eyebrow">Knowledge Base</div>
           <h1 className="dsl-kn-title">知识库</h1>
-          <p className="dsl-kn-lead">这里管理已经导入的资料，并作为导师回答和 AI 出题的参考语料。所有资料的原始导入统一在<strong>导入中心</strong>完成。v0.10.0 采用题目优先关键路径：AI 逐页/逐块提取题目与材料已有答案 → 预览确认 → 一次提交或撤销；全文转写、知识点/关系、答案区匹配与双解补答暂不在关键路径自动执行。</p>
+          <p className="dsl-kn-lead">这里管理已经导入的资料，并作为导师回答和 AI 出题的参考语料。所有资料的原始导入统一在<strong>导入中心</strong>完成。v0.10.0 起采用题目优先关键路径：AI 逐页/逐块提取题目与材料已有答案 → 预览确认 → 提交；v0.12.0 起提交后会自动分类、双解补答并按原题生成相似题（可在导入中心查看进度）。全文转写、知识点/关系、答案区匹配仍未自动执行。</p>
         </div>
         <div className="dsl-kn-head-actions">
           <span className="dsl-kn-scope"><Icon name="book" size={14} /> 当前范围：{scopeLabel}</span>
@@ -211,7 +211,7 @@ export function KnowledgePage(): React.ReactElement {
         <div className="dsl-kn-card-head">
           <div>
             <h2>统一导入说明</h2>
-            <p>导入中心一次提交会保存<strong>知识库资料</strong>与<strong>题库题目</strong>（含材料已有答案）；文本导入保留原文与分块，页面导入的正文是明确标注的题目索引/无题说明，不是完整原文。全文转写、知识点/关系抽取、答案区/知识库匹配与双解补答已从关键路径后置，当前不自动执行；旧批次中已有的答案校验或知识点数据仍可查看。一次导入对应一个批次，可在导入中心整批撤销。</p>
+            <p>导入中心一次提交会保存<strong>知识库资料</strong>与<strong>题库题目</strong>（含材料已有答案）；文本导入保留原文与分块，页面导入的正文是明确标注的题目索引/无题说明，不是完整原文。v0.12.0 起提交后会自动进行学科/题型分类、双解补答与相似题生成；全文转写、知识点/关系抽取、答案区/知识库匹配仍在关键路径之外。旧批次中已有的答案校验或知识点数据仍可查看。一次导入对应一个批次，可在导入中心整批撤销。</p>
           </div>
           <Button variant="secondary" icon="upload" onClick={goImport}>去导入中心</Button>
         </div>

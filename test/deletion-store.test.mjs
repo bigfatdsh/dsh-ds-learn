@@ -49,7 +49,7 @@ test('v9 migration backfills ownership from documents, entity sources and commit
       engine: 'local', warnings: [], questions: [], nodes: [], edges: [],
     })
     const batchId = preview.batchId
-    store.db.exec('DROP TABLE import_batch_items; ALTER TABLE ai_jobs DROP COLUMN hidden_at; PRAGMA user_version=8;')
+    store.db.exec('DROP TABLE import_batch_items; ALTER TABLE ai_jobs DROP COLUMN hidden_at; ALTER TABLE import_batches DROP COLUMN enrichment; PRAGMA user_version=8;')
     const legacySource = '旧批次唯一资料.pdf'
     store.db.prepare('UPDATE import_batches SET source_name=?, created_at=?, updated_at=? WHERE id=?')
       .run(legacySource, '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', batchId)
@@ -100,7 +100,7 @@ test('v9 migration backfills ownership from documents, entity sources and commit
     store.close()
 
     store = new LearnStore(h.file)
-    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 9)
+    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 10)
     assert.ok(store.db.prepare('PRAGMA table_info(ai_jobs)').all().some(row => row.name === 'hidden_at'))
     assert.ok(store.db.prepare("PRAGMA index_list('import_batch_items')").all()
       .some(row => row.name === 'idx_import_batch_items_entity'))

@@ -420,6 +420,14 @@ const MIGRATIONS: string[] = [
     AND TRIM(CAST(CASE WHEN json_valid(a.diff) = 1 THEN json_extract(a.diff, '$.batchId') ELSE NULL END AS TEXT)) <> ''
     AND j.type = 'text' AND TRIM(CAST(j.value AS TEXT)) <> '';
   `,
+  `
+  -- v10: post-commit AI enrichment metadata and truthful original-question provenance
+  ALTER TABLE import_batches ADD COLUMN enrichment TEXT NOT NULL DEFAULT '{}';
+  UPDATE questions SET ai_generated=0
+  WHERE ai_generated=1
+    AND json_valid(source)=1
+    AND CASE WHEN json_valid(source)=1 THEN json_extract(source, '$.kind') ELSE NULL END IN ('file', 'share', 'text');
+  `,
 ]
 
 const V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL = `
