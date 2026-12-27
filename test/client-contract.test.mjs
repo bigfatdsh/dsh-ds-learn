@@ -108,3 +108,11 @@ test('knowledge base is browse-only and delegates every import to Import Center'
   assert.match(importer, /preview\.documentPlan/)
   assert.match(importer, /提交时同时保存到知识库/)
 })
+
+test('Import Center uses resumable background jobs instead of a blocking preview-only request', () => {
+  const importer = page('Import.tsx')
+  assert.match(importer, /api\.startImport/)
+  assert.match(importer, /api\.getImportJob/)
+  assert.match(importer, /api\.controlImportJob/)
+  assert.match(importer, /后台运行/)
+})

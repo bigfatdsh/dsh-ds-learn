@@ -85,6 +85,9 @@ export const api = {
   updateSettings: (patch: Partial<Settings>) => rpc('settings.update', { patch }),
   listImports: (spaceId: string) => rpc('imports.list', { spaceId }),
   previewImport: (spaceId: string, input: { text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('imports.preview', { spaceId, ...input }),
+  startImport: (spaceId: string, input: { title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('imports.start', { spaceId, ...input }),
+  getImportJob: (spaceId: string, jobId: string) => rpc('imports.job', { spaceId, jobId }),
+  controlImportJob: (spaceId: string, jobId: string, action: 'pause' | 'resume' | 'retry' | 'cancel') => rpc('imports.control', { spaceId, jobId, action }),
   commitImport: (spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }) => rpc('imports.commit', { spaceId, batchId, selected }),
   undoImport: (spaceId: string, batchId: string) => rpc('imports.undo', { spaceId, batchId }),
   uploadFile: async (spaceId: string, file: File, kind = 'attachment') => {

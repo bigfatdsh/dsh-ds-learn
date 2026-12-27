@@ -3,11 +3,14 @@ import type {
   ImportCommitResult, ImportPreview, KnowledgeEdge, KnowledgeEdgeInput, KnowledgeNode, KnowledgeNodeInput,
   LlmStatus, NodeDetail, Question, QuestionInput, QuestionListResult, Quiz, QuizConfig, QuizSubmission,
   ReportPayload, Settings, Space, TodayPayload, SessionMeta, KnowledgeDoc, KnowledgeDocSummary,
-  KnowledgeImportResult, KnowledgeSearchHit,
+  KnowledgeImportResult, KnowledgeSearchHit, ImportJobState,
 } from './types.ts'
 
 export interface LearnRpc {
   'app.bootstrap': { params: Record<string, never>; result: BootstrapPayload }
+  'imports.start': { params: { spaceId: string; title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }; result: ImportJobState }
+  'imports.job': { params: { spaceId: string; jobId: string }; result: ImportJobState }
+  'imports.control': { params: { spaceId: string; jobId: string; action: 'pause' | 'resume' | 'retry' | 'cancel' }; result: ImportJobState }
   'tags.select': { params: { tag: string }; result: { activeTag: string } }
   'sessions.meta': { params: { spaceId: string }; result: SessionMeta[] }
   'sessions.tag': { params: { spaceId: string; sessionId: string; tags: string[]; title?: string }; result: SessionMeta }

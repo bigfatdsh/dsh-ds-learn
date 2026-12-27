@@ -141,3 +141,13 @@
 - `Knowledge.tsx` 重写为 browse-only：移除导入表单、regenerate 按钮、upload/fileReader 等；仅查看/生成讲义/下载/删除；所有导入按钮跳转 `dsl.navigate('import')`，说明「导入中心是唯一导入入口」。旧的 knowledge.import / generateQuestions RPC 保留兼容但无 UI 调用。
 - 测试：新增契约（知识库页不含 import RPC/file input、跳转到 import；Import 预览含 documentPlan）；service mock 导入测试断言 preview 后知识库为空 → commit 后 1 份文档（importBatchId、tags、完整原文、chunks）→ undo 后文档与题目均删除；tsc 0；48/48 通过；build 与 44 项门禁通过。
 - 未完成：后台任务队列（暂停/续跑/块缓存）、文档级模型分类 pass、答案区跨块匹配、import_jobs/import_chunks/import_items 归一化表、重复文件 hash 复用。旧 knowledge.import 仍在服务器保留兼容。
+
+## 0.6.0 统一导入中心阶段 2–3（后台任务、缓存、分类、暂停/续跑/重试）（2026-12-27）
+
+- 迁移 v5：import_batches + source_hash/document_plan/stage/progress/error/paused/updated_at/doc_type/outline；import_chunks(batch_id, chunk_index, offsets, text_hash, status, analysis, error, updated_at) + hash 索引。
+- Store：createImportJob/updateImportJob/getImportBatch/listImportChunks/updateImportChunk/findCachedChunkAnalysis/resetFailedImportChunks；commitImport 允许 status preview_ready；listImportBatches 映射 progress/paused/error/sourceHash/docType/outline。
+- Service：imports.start 创建 job + 全量 source_text + 分块 rows，立即返回；ensureImportJobRunning 后台 worker（分类 → 逐块 analyzeImport，带缓存 → 合并 proposal → 答案双解 fillMissingAnswers 带 shouldStop/checkpoint → preview_ready）。imports.job 轮询状态；imports.control pause/resume/retry/cancel；imports.preview 同步兼容包装。bootstrap 自动恢复 queued/analyzing/answering 未暂停任务。失败块记录 failedChunks，retry 只重置 failed 块；已 done 块/同 text_hash 块直接复用缓存；source_hash 命中提示相同内容批次。文档级分类 classifyDocument 写入 docType/outline，失败 warning 不阻塞提取。补答 checkpoint 保存 proposal，暂停后 resume 只补仍未答的题并保留 ai_verified/ai_conflict（按题型+题干匹配）。
+- 修复：后台 worker 合并时补上活跃标签到题目/节点；all chunks failed 时 warnings 包含 AI 不可用/无本地回退；替换 previewImport 时保留并恢复 uploadFile/backup 方法；遗留同步测试兼容。
+- UI：Import 页 startImport + getImportJob 轮询（700ms）并显示进度/补答/冲突/文档类型，暂停/继续/后台运行；历史自动轮询进行中任务并显示进度、暂停/继续/查看预览；状态文案加入 queued/analyzing/answering/preview_ready/paused/cancelled；资料计划显示 docType/outline 可选。
+- 测试：新增 import-jobs.test.mjs 4 项（后台分类+分块完成预览；暂停暂停后 analyzed<total/resume 不重跑 done；同内容第二次全部缓存命中；单块失败→retry 只重跑失败块），总计 53/53 通过；tsc 0；build + 44 项门禁通过。
+- 明确未实现：import_items 归一化表（保留 import_batches.proposal JSON + import_chunks 持久化）；跨块答案区自动关联（仍由模型提取 + 双解补答）；扫描 PDF/图片 OCR。旧 knowledge.import/generateQuestions RPC 保留兼容但 UI 无入口。

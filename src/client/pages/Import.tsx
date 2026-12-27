@@ -1,6 +1,6 @@
 import React from 'react'
 import type {
-  ImportBatch, ImportCommitResult, ImportPreview, ImportProposalEdge, ImportProposalNode, ImportProposalQuestion,
+  ImportBatch, ImportCommitResult, ImportJobState, ImportPreview, ImportProposalEdge, ImportProposalNode, ImportProposalQuestion,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
@@ -64,6 +64,12 @@ const SOURCE_KIND_META: Record<string, { label: string; icon: IconName }> = {
 }
 
 const BATCH_STATUS_META: Record<string, { label: string; tone: BadgeTone; icon: IconName }> = {
+  queued: { label: '排队中', tone: 'info', icon: 'clock' },
+  analyzing: { label: 'AI 分析中', tone: 'ai', icon: 'sparkles' },
+  answering: { label: 'AI 补答校验中', tone: 'ai', icon: 'sparkles' },
+  preview_ready: { label: '预览 · 未确认', tone: 'warning', icon: 'clock' },
+  paused: { label: '已暂停', tone: 'warning', icon: 'clock' },
+  cancelled: { label: '已取消', tone: 'neutral', icon: 'close' },
   preview: { label: '预览 · 未确认', tone: 'warning', icon: 'clock' },
   committed: { label: '已导入', tone: 'success', icon: 'check' },
   undone: { label: '已撤销', tone: 'neutral', icon: 'undo' },
@@ -488,7 +494,11 @@ function EdgePick({ edge, fromTitle, toTitle, checked, onToggle }: {
   )
 }
 
-function BatchRow({ batch, onUndo }: { batch: ImportBatch; onUndo: (batch: ImportBatch) => void }) {
+function BatchRow({ batch, onUndo, onOpenReady, onControl }: {
+  batch: ImportBatch; onUndo: (batch: ImportBatch) => void
+  onOpenReady?: (batch: ImportBatch) => void
+  onControl?: (batch: ImportBatch, action: 'pause' | 'resume') => void
+}) {
   const kind = sourceKindMeta(batch.sourceKind)
   const status = BATCH_STATUS_META[batch.status] ?? { label: batch.status || '未知状态', tone: 'neutral' as BadgeTone, icon: 'info' as IconName }
   const counts = batch.counts
@@ -502,6 +512,14 @@ function BatchRow({ batch, onUndo }: { batch: ImportBatch; onUndo: (batch: Impor
           <Badge tone={status.tone} icon={status.icon}>{status.label}</Badge>
         </div>
         <p className="dsl-import-batch-summary">{batch.summary || '（没有摘要）'}</p>
+        {batch.progress && !counts ? (
+          <div className="dsl-import-batch-progress">
+            <span>{batch.progress.message || '处理中…'}</span>
+            <span>已分析 {batch.progress.analyzedChunks}/{batch.progress.totalChunks} 块</span>
+            {batch.progress.failedChunks?.length ? <span>失败 {batch.progress.failedChunks.length} 块</span> : null}
+            {batch.progress.answered ? <span>AI 补答 {batch.progress.answered} 题</span> : null}
+          </div>
+        ) : null}
         <div className="dsl-import-batch-meta">
           <span className="dsl-import-batch-date"><Icon name="clock" size={13} /> {formatDateTime(batch.createdAt) || '时间未知'}</span>
           {counts ? (
@@ -517,6 +535,15 @@ function BatchRow({ batch, onUndo }: { batch: ImportBatch; onUndo: (batch: Impor
         </div>
       </div>
       <div className="dsl-import-batch-action">
+        {onControl && ['queued', 'analyzing', 'answering'].includes(batch.status) ? (
+          <Button variant="ghost" size="sm" icon="pause" onClick={() => onControl(batch, 'pause')}>暂停</Button>
+        ) : null}
+        {onControl && batch.status === 'paused' ? (
+          <Button variant="ghost" size="sm" icon="play" onClick={() => onControl(batch, 'resume')}>继续</Button>
+        ) : null}
+        {onOpenReady && (batch.status === 'preview_ready' || batch.status === 'preview') ? (
+          <Button variant="secondary" size="sm" icon="eye" onClick={() => onOpenReady(batch)}>查看预览</Button>
+        ) : null}
         {batch.status === 'committed' ? (
           <Button variant="secondary" size="sm" icon="undo" onClick={() => onUndo(batch)}>撤销</Button>
         ) : null}
@@ -538,6 +565,8 @@ export function ImportPage() {
   const [entryNotice, setEntryNotice] = React.useState<string | null>(null)
   const [busy, setBusy] = React.useState<ImportTab | null>(null)
   const [busyLabel, setBusyLabel] = React.useState('')
+  const [jobState, setJobState] = React.useState<ImportJobState | null>(null)
+  const [jobActionBusy, setJobActionBusy] = React.useState(false)
 
   const [preview, setPreview] = React.useState<ImportPreview | null>(null)
   const [previewOpen, setPreviewOpen] = React.useState(false)
@@ -617,6 +646,31 @@ export function ImportPage() {
     setCommitError(null)
     setPreviewOpen(true)
   }
+
+  const openReadyBatch = async (batch: ImportBatch) => {
+    try {
+      const state = await api.getImportJob(activeSpace.id, batch.id)
+      if (state.preview) openPreviewFrom(state.preview)
+      else toast('这份预览还没有就绪，请稍后刷新。', 'info')
+    } catch (error) {
+      toast(errorText(error, '读取导入预览失败。'), 'error')
+    }
+  }
+
+  const controlBatchFromHistory = async (batch: ImportBatch, action: 'pause' | 'resume') => {
+    try {
+      await api.controlImportJob(activeSpace.id, batch.id, action)
+      await loadBatches()
+    } catch (error) {
+      toast(errorText(error, '操作导入任务失败。'), 'error')
+    }
+  }
+
+  React.useEffect(() => {
+    if (!batches.some(b => ['queued', 'analyzing', 'answering'].includes(b.status))) return
+    const timer = window.setTimeout(() => { void loadBatches() }, 1500)
+    return () => window.clearTimeout(timer)
+  }, [batches, loadBatches])
 
   const changeTab = (next: ImportTab) => {
     if (busy && next !== tab) return
@@ -699,6 +753,50 @@ export function ImportPage() {
     acceptPickedFile(files[0]!, files.length)
   }
 
+  const applyJobState = (state: ImportJobState) => {
+    setJobState(state)
+    const p = state.job.progress
+    const fallback = state.job.status === 'paused' ? '导入已暂停，可继续'
+      : state.job.status === 'analyzing' ? 'AI 正在分析资料块…'
+      : state.job.status === 'answering' ? 'AI 正在双解补答并校验…'
+      : state.job.status === 'queued' ? '正在排队…' : '正在处理导入任务…'
+    setBusyLabel(p?.message || fallback)
+  }
+
+  const waitForImportJob = async (requestSpaceId: string, started: ImportJobState, seq: number): Promise<ImportJobState | null> => {
+    let current = started
+    applyJobState(current)
+    let failures = 0
+    while (true) {
+      if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return null
+      const status = current.job.status
+      if (status === 'preview_ready' || status === 'preview') return current
+      if (status === 'failed' || status === 'cancelled') throw new Error(current.job.error || (status === 'cancelled' ? '导入已取消。' : '导入任务失败，请重试。'))
+      await new Promise(resolve => window.setTimeout(resolve, 700))
+      try {
+        const next = await api.getImportJob(requestSpaceId, current.job.id)
+        if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return null
+        current = next
+        applyJobState(current)
+        failures = 0
+      } catch (error) {
+        failures += 1
+        if (failures >= 3) throw error
+      }
+    }
+  }
+
+  const controlImportJob = async (action: 'pause' | 'resume' | 'retry') => {
+    if (!jobState || jobActionBusy) return
+    setJobActionBusy(true)
+    try {
+      const next = await api.controlImportJob(spaceIdRef.current, jobState.job.id, action)
+      applyJobState(next)
+    } catch (error) {
+      setEntryError(errorText(error, '操作导入任务失败。'))
+    } finally { setJobActionBusy(false) }
+  }
+
   const startFilePreview = async () => {
     if (busy) return
     if (!file) {
@@ -732,9 +830,12 @@ export function ImportPage() {
     if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
     setBusyLabel('正在解析文档…')
     try {
-      const next = await api.previewImport(requestSpaceId, { fileName: current.name, mime: current.type || '', base64 })
+      const started = await api.startImport(requestSpaceId, { fileName: current.name, mime: current.type || '', base64 })
       if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
-      openPreviewFrom(next)
+      const finished = await waitForImportJob(requestSpaceId, started, seq)
+      if (!finished) return
+      if (!finished.preview) throw new Error('导入任务没有返回预览结果。')
+      openPreviewFrom(finished.preview)
     } catch (error) {
       if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
         setEntryError(errorText(error, '文档解析失败，请重试。'))
@@ -743,6 +844,7 @@ export function ImportPage() {
       if (seq === previewSeqRef.current) {
         setBusy(null)
         setBusyLabel('')
+        setJobState(null)
       }
     }
   }
@@ -751,7 +853,7 @@ export function ImportPage() {
   const requestPreview = async (
     kind: 'text' | 'link',
     label: string,
-    load: (spaceId: string) => Promise<ImportPreview>,
+    start: (spaceId: string) => Promise<ImportJobState>,
   ): Promise<void> => {
     const seq = ++previewSeqRef.current
     const requestSpaceId = spaceIdRef.current
@@ -759,10 +861,14 @@ export function ImportPage() {
     setEntryNotice(null)
     setBusy(kind)
     setBusyLabel(label)
+    setJobState(null)
     try {
-      const next = await load(requestSpaceId)
+      const started = await start(requestSpaceId)
       if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
-      openPreviewFrom(next)
+      const finished = await waitForImportJob(requestSpaceId, started, seq)
+      if (!finished) return
+      if (!finished.preview) throw new Error('导入任务没有返回预览结果。')
+      openPreviewFrom(finished.preview)
     } catch (error) {
       if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
         setEntryError(errorText(error, kind === 'link' ? '分享链接分析失败，请重试或改用粘贴正文。' : '解析失败，请重试。'))
@@ -771,6 +877,7 @@ export function ImportPage() {
       if (seq === previewSeqRef.current) {
         setBusy(null)
         setBusyLabel('')
+        setJobState(null)
       }
     }
   }
@@ -782,7 +889,7 @@ export function ImportPage() {
       setEntryError('请先粘贴要解析的题目或笔记。')
       return
     }
-    await requestPreview('text', '正在解析文本…', spaceId => api.previewImport(spaceId, { text: value, fileName: '粘贴的文本' }))
+    await requestPreview('text', '正在创建导入任务…', spaceId => api.startImport(spaceId, { text: value, fileName: '粘贴的文本' }))
   }
 
   const startLinkPreview = async () => {
@@ -798,7 +905,7 @@ export function ImportPage() {
       setEntryError('请输入以 https:// 开头的完整分享链接，例如 https://chat.deepseek.com/share/…。')
       return
     }
-    await requestPreview('link', '正在分析分享链接…（可能需要几秒）', spaceId => api.previewImport(spaceId, { url: value }))
+    await requestPreview('link', '正在创建导入任务并抓取分享…', spaceId => api.startImport(spaceId, { url: value }))
   }
 
   // ── preview modal actions ─────────────────────────────────────────────────
@@ -1128,6 +1235,30 @@ export function ImportPage() {
               {busy ? (
                 <div className="dsl-import-progress">
                   <Spinner label={busyLabel || '正在处理…'} />
+                  {jobState ? (
+                    <div className="dsl-import-jobpanel">
+                      <div className="dsl-import-jobmets">
+                        <span>已分析 {jobState.job.progress?.analyzedChunks ?? 0}/{jobState.job.progress?.totalChunks ?? 0} 块</span>
+                        {jobState.job.progress?.failedChunks?.length ? <span>失败 {jobState.job.progress.failedChunks.length} 块</span> : null}
+                        {jobState.job.progress?.answered ? <span>AI 补答 {jobState.job.progress.answered} 题</span> : null}
+                        {jobState.job.progress?.conflicts ? <span>冲突 {jobState.job.progress.conflicts} 题</span> : null}
+                        {jobState.job.docType ? <span>文档类型 {jobState.job.docType}</span> : null}
+                      </div>
+                      <div className="dsl-import-jobactions">
+                        {jobState.job.paused || jobState.job.status === 'paused' ? (
+                          <Button size="sm" icon="play" loading={jobActionBusy} onClick={() => void controlImportJob('resume')}>继续</Button>
+                        ) : (
+                          <Button size="sm" icon="pause" loading={jobActionBusy} onClick={() => void controlImportJob('pause')}>暂停</Button>
+                        )}
+                        <Button size="sm" variant="ghost" onClick={() => {
+                          previewSeqRef.current += 1
+                          setBusy(null); setJobState(null); setBusyLabel('')
+                          setEntryNotice('导入任务已放到后台继续运行；可在下方导入历史查看进度，完成后点「查看预览」。')
+                          void loadBatches()
+                        }}>后台运行</Button>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -1183,7 +1314,7 @@ export function ImportPage() {
             ) : null}
             {batches.length > 0 ? (
               <div className={cx('dsl-import-batches', batchesLoading && 'is-refreshing')} aria-busy={batchesLoading}>
-                {batches.map(batch => <BatchRow key={batch.id} batch={batch} onUndo={requestUndo} />)}
+                {batches.map(batch => <BatchRow key={batch.id} batch={batch} onUndo={requestUndo} onOpenReady={batch => void openReadyBatch(batch)} onControl={(b, action) => void controlBatchFromHistory(b, action)} />)}
               </div>
             ) : null}
           </section>

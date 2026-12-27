@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0 — 2026-12-27
+
+统一导入中心阶段 2–3：后台任务、分块持久化/缓存、文档级分类、进度/暂停/续跑/重试。
+
+- **后台导入任务**：新增 `imports.start` / `imports.job` / `imports.control` RPC；`imports.preview` 保留为同步兼容包装（启动同一 job 并等待）。导入在后台逐块执行，页面可关闭/「后台运行」；导入历史自动轮询进行中的任务并显示进度，完成后点「查看预览」。支持暂停/继续（在块/补答批之间生效）、失败块重试、取消。
+- **DB 迁移 v5**：`import_batches` 增加 source_hash、document_plan、stage、progress、error、paused、updated_at、doc_type、outline；新增 `import_chunks` 表（batch_id/chunk_index/offset/text_hash/status/analysis/error），索引 text_hash。分块分析结果逐块持久化；DSH 重启/刷新后 bootstrap 会自动恢复 queued/analyzing/answering 且未暂停的任务。`createImportJob`/`updateImportChunk`/`findCachedChunkAnalysis`/`updateImportJob`/`resetFailedImportChunks` 新增。
+- **分块缓存/复用**：相同 text_hash 的已完成块会直接复用，必要时以 source_hash 提示「相同内容已由批次 xxx 导入」；重新导入同文件不重复消耗 AI 分析调用。失败块可单独重试，已完成块不重跑。
+- **文档级模型分类**：新增 `LearnAI.classifyDocument()`（`import.classify` 作业）：模型先判断 docType（textbook/handout/exam/answer_sheet/notes/mixed）、subjectTags、outline、摘要；失败不阻塞逐块提取。结果写入 job.docType/outline 和预览 `documentPlan.docType/outline`；导入中心的资料计划显示。
+- **进度的双解补答断点**：fillMissingAnswers 支持 shouldStop/checkpoint：每批补答后把 proposal 中间结果写入 import_batches；暂停在批次边界生效，恢复时只处理仍缺失答案的题，保留已校验/冲突结果（按题型+题干匹配）。最终 summary/warnings 记录补答数、冲突数、未解数。
+- **UI**：导入页改用 start + 轮询 job：显示阶段/已分析块数/失败块/补答数/冲突数/文档类型；提供暂停/继续/后台运行；历史记录显示 `AI 分析中 / 补答校验中 / 已暂停 / 预览未确认` 与进度，进行中任务每 1.5s 自动刷新；支持从历史打开 `preview_ready` 预览。状态文案与预览 docType。
+- **测试**：新增 `test/import-jobs.test.mjs`（start 后轮询到 preview_ready + 分类结果 + 覆盖；暂停后 analyzed<total、resume 补齐且不重跑已完成块；相同内容第二次导入全部命中分块缓存；单块失败保留 coverage、retry 只重跑失败块）。总计 tsc 0；53/53 通过；build + 44 项门禁通过。
+- **明确边界**：本次未实现真正的 `import_items` 归一化表（仍以 import_batches.proposal JSON + import_chunks 为主）、跨块答案区/题号自动关联（仍走提取 + 双解补答）、扫描 PDF/图片视觉 OCR。旧 knowledge.import / generateQuestions RPC 保持兼容但无界面入口；导入页面「重新分析」需通过重新导入/重试失败块完成。
+
 ## 0.5.0 — 2026-12-27
 
 统一导入中心（阶段 1）：知识库、题库、知识树共用一次导入生命周期。

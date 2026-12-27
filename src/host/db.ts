@@ -268,6 +268,32 @@ const MIGRATIONS: string[] = [
   ALTER TABLE knowledge_docs ADD COLUMN import_batch_id TEXT;
   CREATE INDEX IF NOT EXISTS idx_knowledge_docs_batch ON knowledge_docs(import_batch_id);
   `,
+  `
+  -- v5: resumable background import jobs with per-chunk persistence/cache
+  ALTER TABLE import_batches ADD COLUMN source_hash TEXT;
+  ALTER TABLE import_batches ADD COLUMN document_plan TEXT;
+  ALTER TABLE import_batches ADD COLUMN stage TEXT;
+  ALTER TABLE import_batches ADD COLUMN progress TEXT;
+  ALTER TABLE import_batches ADD COLUMN error TEXT;
+  ALTER TABLE import_batches ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE import_batches ADD COLUMN updated_at TEXT;
+  ALTER TABLE import_batches ADD COLUMN doc_type TEXT;
+  ALTER TABLE import_batches ADD COLUMN outline TEXT;
+  CREATE TABLE IF NOT EXISTS import_chunks (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    start_offset INTEGER NOT NULL DEFAULT 0,
+    end_offset INTEGER NOT NULL DEFAULT 0,
+    text_hash TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    analysis TEXT,
+    error TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(batch_id, chunk_index)
+  );
+  CREATE INDEX IF NOT EXISTS idx_import_chunks_hash ON import_chunks(text_hash, status);
+  `,
 ]
 
 export function openDatabase(file: string): Db {

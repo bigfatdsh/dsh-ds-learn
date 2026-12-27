@@ -1721,20 +1721,119 @@ export class LearnStore {
 
   listImportBatches(spaceId: string, limit = 30): ImportBatch[] {
     this.getSpace(spaceId)
-    return this.all<Row>('SELECT * FROM import_batches WHERE space_id=? ORDER BY created_at DESC LIMIT ?', spaceId, limit).map(r => {
-      const b: ImportBatch = {
-        id: r.id, spaceId: r.space_id, sourceName: r.source_name, sourceKind: r.source_kind,
-        status: r.status, summary: r.summary, createdAt: r.created_at, counts: json(r.counts, undefined),
+    return this.all<Row>('SELECT * FROM import_batches WHERE space_id=? ORDER BY created_at DESC LIMIT ?', spaceId, limit).map(r => this.importBatchFromRow(r))
+  }
+
+  private importBatchFromRow(r: Row): ImportBatch {
+    const b: ImportBatch = {
+      id: r.id, spaceId: r.space_id, sourceName: r.source_name, sourceKind: r.source_kind,
+      status: r.status, summary: r.summary, createdAt: r.created_at, counts: json(r.counts, undefined),
+    }
+    if (r.committed_at) b.committedAt = r.committed_at
+    const progress = json<any>(r.progress, undefined)
+    if (progress && typeof progress === 'object') b.progress = progress
+    if (bool(r.paused)) b.paused = true
+    if (r.error) b.error = r.error
+    if (r.source_hash) b.sourceHash = r.source_hash
+    if (r.doc_type) b.docType = r.doc_type
+    const outline = json<any>(r.outline, undefined)
+    if (Array.isArray(outline)) b.outline = outline.map(String)
+    return b
+  }
+
+  getImportBatch(spaceId: string, id: string): ImportBatch {
+    const r = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', id, spaceId)
+    if (!r) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
+    return this.importBatchFromRow(r)
+  }
+
+  /** Create a resumable import job: full source + document plan + chunk rows (all pending). */
+  createImportJob(input: {
+    batchId: string; spaceId: string; sourceName: string; sourceKind: string; textPreview: string; sourceText: string
+    sourceHash: string; documentPlan: unknown; chunks: Array<{ index: number; start: number; end: number; textHash: string }>
+    initialProposal: ImportPreview; summary?: string
+  }): ImportBatch {
+    this.getSpace(input.spaceId)
+    const now = nowIso()
+    const progress = {
+      totalChunks: input.chunks.length, analyzedChunks: 0, failedChunks: [] as number[],
+      answered: 0, conflicts: 0, unanswered: 0, stage: 'classify' as const, message: '等待开始',
+    }
+    this.tx(() => {
+      this.run(
+        `INSERT INTO import_batches(id, space_id, source_name, source_kind, status, summary, text_preview, proposal, counts,
+           source_text, source_hash, document_plan, stage, progress, error, paused, doc_type, outline, created_at, updated_at)
+         VALUES(?, ?, ?, ?, 'queued', ?, ?, ?, '{}', ?, ?, ?, 'queued', ?, NULL, 0, NULL, '[]', ?, ?)`,
+        input.batchId, input.spaceId, input.sourceName, input.sourceKind, input.summary ?? '等待 AI 解析…',
+        input.textPreview.slice(0, 3000), JSON.stringify(input.initialProposal), input.sourceText, input.sourceHash,
+        JSON.stringify(input.documentPlan), JSON.stringify(progress), now, now,
+      )
+      for (const c of input.chunks) {
+        this.run(
+          `INSERT INTO import_chunks(id, batch_id, chunk_index, start_offset, end_offset, text_hash, status, analysis, error, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?)`,
+          `ic_${randomUUID()}`, input.batchId, c.index, c.start, c.end, c.textHash, now,
+        )
       }
-      if (r.committed_at) b.committedAt = r.committed_at
-      return b
     })
+    return this.getImportBatch(input.spaceId, input.batchId)
+  }
+
+  listImportChunks(batchId: string): Array<{ index: number; start: number; end: number; textHash: string; status: string; analysis: string | null; error: string | null }> {
+    return this.all<Row>('SELECT * FROM import_chunks WHERE batch_id=? ORDER BY chunk_index ASC', batchId).map(r => ({
+      index: Number(r.chunk_index), start: Number(r.start_offset), end: Number(r.end_offset), textHash: r.text_hash,
+      status: r.status, analysis: r.analysis ?? null, error: r.error ?? null,
+    }))
+  }
+
+  updateImportChunk(batchId: string, index: number, patch: { status?: string; analysis?: string | null; error?: string | null }): void {
+    const sets: string[] = []; const args: any[] = []
+    if (patch.status !== undefined) { sets.push('status=?'); args.push(patch.status) }
+    if (patch.analysis !== undefined) { sets.push('analysis=?'); args.push(patch.analysis) }
+    if (patch.error !== undefined) { sets.push('error=?'); args.push(patch.error) }
+    if (sets.length === 0) return
+    sets.push('updated_at=?'); args.push(nowIso(), batchId, index)
+    this.run(`UPDATE import_chunks SET ${sets.join(', ')} WHERE batch_id=? AND chunk_index=?`, ...args)
+  }
+
+  /** Reuse a previously analyzed chunk from any import job (same text hash). */
+  findCachedChunkAnalysis(textHash: string, excludeBatchId: string): string | null {
+    if (!textHash) return null
+    const r = this.one<Row>("SELECT analysis FROM import_chunks WHERE text_hash=? AND status='done' AND analysis IS NOT NULL AND batch_id<>? ORDER BY updated_at DESC LIMIT 1", textHash, excludeBatchId)
+    return r?.analysis ? String(r.analysis) : null
+  }
+
+  updateImportJob(spaceId: string, batchId: string, patch: {
+    status?: string; summary?: string; proposal?: ImportPreview; counts?: unknown; committedAt?: string
+    stage?: string; progress?: unknown; error?: string | null; paused?: boolean; docType?: string | null; outline?: string[]
+  }): void {
+    const sets: string[] = []; const args: any[] = []
+    const assign = (col: string, value: any) => { sets.push(`${col}=?`); args.push(value) }
+    if (patch.status !== undefined) assign('status', patch.status)
+    if (patch.summary !== undefined) assign('summary', patch.summary)
+    if (patch.proposal !== undefined) assign('proposal', JSON.stringify(patch.proposal))
+    if (patch.counts !== undefined) assign('counts', JSON.stringify(patch.counts))
+    if (patch.committedAt !== undefined) assign('committed_at', patch.committedAt)
+    if (patch.stage !== undefined) assign('stage', patch.stage)
+    if (patch.progress !== undefined) assign('progress', JSON.stringify(patch.progress))
+    if (patch.error !== undefined) assign('error', patch.error)
+    if (patch.paused !== undefined) assign('paused', patch.paused ? 1 : 0)
+    if (patch.docType !== undefined) assign('doc_type', patch.docType)
+    if (patch.outline !== undefined) assign('outline', JSON.stringify(patch.outline))
+    if (sets.length === 0) return
+    assign('updated_at', nowIso())
+    args.push(batchId, spaceId)
+    this.run(`UPDATE import_batches SET ${sets.join(', ')} WHERE id=? AND space_id=?`, ...args)
+  }
+
+  resetFailedImportChunks(batchId: string): void {
+    this.run("UPDATE import_chunks SET status='pending', error=NULL, updated_at=? WHERE batch_id=? AND status='failed'", nowIso(), batchId)
   }
 
   commitImport(spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }): { batch: ImportBatch; created: { questions: string[]; nodes: string[]; edges: string[]; documents?: string[]; duplicates: number } } {
     const row = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
     if (!row) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
-    if (row.status !== 'preview') throw new LearnError('IMPORT_NOT_PREVIEW', '该导入批次已经处理过。')
+    if (row.status !== 'preview' && row.status !== 'preview_ready') throw new LearnError('IMPORT_NOT_PREVIEW', '该导入批次已经处理过。')
     const preview = json<ImportPreview>(row.proposal, null as any)
     if (!preview) throw new LearnError('IMPORT_INVALID', '导入预览数据损坏。')
     const qSel = selected?.questions ? new Set(selected.questions) : new Set(preview.questions.filter(q => q.selected !== false).map(q => q.key))

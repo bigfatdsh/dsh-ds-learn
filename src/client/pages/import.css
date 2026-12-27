@@ -166,3 +166,14 @@
   .dsl-import-dropzone-desc { font-size: 12px; }
   .dsl-import-dropzone-cta { width: 100%; max-width: 240px; }
 }
+
+/* Background import job panel (v0.6) */
+.dsl-import-progress { display: flex; flex-direction: column; gap: 8px; padding: 0 0 4px; }
+.dsl-import-progress .dsl-loading { padding: 11px 14px 2px; }
+.dsl-import-jobpanel { display: flex; flex-direction: column; gap: 8px; padding: 0 14px 12px; }
+.dsl-import-jobmets { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--dsl-muted); }
+.dsl-import-jobactions { display: flex; flex-wrap: wrap; gap: 6px; }
+.dsl-import-batch-progress { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 5px; font-size: 11.5px; color: var(--dsl-muted); }
+@media (max-width: 640px) {
+  .dsl-import-jobactions .dsl-btn { flex: 1 1 auto; }
+}

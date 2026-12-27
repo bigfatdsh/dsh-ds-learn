@@ -1,11 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type {
   AttemptAnswer, BootstrapPayload, FileInfo, ImportPreview, ImportCommitResult, KnowledgeEdgeInput,
   KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizSubmission, Space, TodayPayload,
   QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
   ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
+  ImportBatch, ImportJobState, ImportJobProgress,
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod } from '../shared/rpc.ts'
 import { clamp, normalizeTags, nowIso, pickSubjectColor } from '../shared/util.ts'
@@ -19,7 +20,7 @@ export interface WorkspaceBridge {
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.5.0'
+export const APP_VERSION = '0.6.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -36,6 +37,7 @@ export class LearnService {
   private ctx: any
   private gradingTasks = new Map<string, Promise<Quiz>>()
   private analyzingTasks = new Map<string, Promise<Quiz>>()
+  private importJobHandles = new Map<string, { promise: Promise<void>; pauseRequested: boolean; cancelRequested: boolean }>()
 
   constructor(ctx: any, store: LearnStore, dataDir: string, bridge?: WorkspaceBridge) {
     this.ctx = ctx
@@ -75,6 +77,7 @@ export class LearnService {
     let today: TodayPayload | null = null
     try { today = this.store.getToday(space.id) } catch { today = null }
     const ai = await this.ai.status()
+    try { this.resumeOrphanImportJobs(space.id) } catch { /* background import recovery is best-effort */ }
     return {
       version: APP_VERSION, spaces, settings: this.store.getSettings(), aiAvailable: ai.available,
       today, serverTime: nowIso(), activeTag: this.store.getActiveTag(), tags: this.store.listAllTags(space.id),
@@ -286,14 +289,16 @@ export class LearnService {
    */
   private async fillMissingAnswers(input: {
     spaceId: string; sourceName: string; questions: ImportProposalQuestion[]; chunks: TextChunk[]; fullText: string
-  }): Promise<{ filled: number; conflicts: number; unresolved: number; lastError: string }> {
+    shouldStop?: () => boolean
+    checkpoint?: () => void | Promise<void>
+  }): Promise<{ filled: number; conflicts: number; unresolved: number; lastError: string; stopped: boolean }> {
     const candidates = input.questions.filter(q =>
       (q.answerSource === 'missing' || (!q.answerSource && q.status === 'needs_review')) && Boolean(q.type))
     let filled = 0
     let conflicts = 0
     let unresolved = 0
     let lastError = ''
-    if (candidates.length === 0) return { filled, conflicts, unresolved, lastError }
+    if (candidates.length === 0) return { filled, conflicts, unresolved, lastError, stopped: false }
     const groups = new Map<number, ImportProposalQuestion[]>()
     for (const q of candidates) {
       const rawIndex = q.source?.chunkIndex
@@ -302,10 +307,12 @@ export class LearnService {
       if (arr) arr.push(q); else groups.set(index, [q])
     }
     let aborted = false
-    for (const [chunkIndex, group] of [...groups.entries()].sort((a, b) => a[0] - b[0])) {
+    let stopped = false
+    outer: for (const [chunkIndex, group] of [...groups.entries()].sort((a, b) => a[0] - b[0])) {
       const context = chunkIndex >= 0 ? input.chunks[chunkIndex]!.text : input.fullText.slice(0, 8000)
       for (let offset = 0; offset < group.length; offset += ANSWER_BATCH_SIZE) {
         if (aborted) { unresolved += Math.min(ANSWER_BATCH_SIZE, group.length - offset); continue }
+        if (input.shouldStop?.()) { stopped = true; break outer }
         const batch = group.slice(offset, offset + ANSWER_BATCH_SIZE)
         const items = batch.map(q => ({
           id: q.key, content: q.content, type: q.type as QuestionType,
@@ -379,9 +386,10 @@ export class LearnService {
             conflicts += 1
           }
         }
+        if (input.checkpoint) await input.checkpoint()
       }
     }
-    return { filled, conflicts, unresolved, lastError }
+    return { filled, conflicts, unresolved, lastError, stopped }
   }
 
   private async analyzeImportText(input: { spaceId: string; name: string; kind: 'file' | 'share' | 'text'; text: string }): Promise<{
@@ -477,29 +485,368 @@ export class LearnService {
     return { summary, nodes, edges, questions, coverage, warnings }
   }
 
-  private async previewImport(spaceId: string, p: any): Promise<ImportPreview> {
-    const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: p.mime, base64: p.base64 })
-    // AI-only semantics: local code only decodes the file/URL into full text and chunks it.
-    // No local regex parse and no local fallback when the model is unavailable.
-    const analysis = await this.analyzeImportText({ spaceId, name: src.name, kind: src.kind, text: src.text })
-    const activeTag = this.store.getActiveTag()
-    const questions: ImportProposalQuestion[] = analysis.questions.map(q =>
-      activeTag && !(q.tags ?? []).includes(activeTag) ? { ...q, tags: [...(q.tags ?? []), activeTag] } : q)
-    const nodes: ImportProposalNode[] = analysis.nodes.map(n =>
-      activeTag && !((n as any).tags ?? []).includes(activeTag) ? { ...n, tags: [...((n as any).tags ?? []), activeTag] } : n)
-    const preview: ImportPreview = {
-      batchId: `imp_${randomUUID()}`, spaceId,
-      sourceName: src.name, sourceKind: src.kind, summary: analysis.summary,
-      textPreview: src.text.replace(/\r/g, '').slice(0, 1800),
-      questions, nodes, edges: analysis.edges,
-      warnings: [...new Set([...src.warnings, ...analysis.warnings])],
-      parsedAt: nowIso(), engine: analysis.coverage.analyzedChunks > 0 ? 'ai' : 'pending', coverage: analysis.coverage,
-      documentPlan: {
-        title: src.name || '导入资料', kind: src.kind,
-        tags: activeTag ? [activeTag] : [], chunkCount: analysis.coverage.totalChunks, charCount: src.text.length,
-      },
+  private importSourceHash(text: string): string {
+    return createHash('sha256').update(text).digest('hex')
+  }
+
+  private countImportAnswerStates(questions: ImportProposalQuestion[]): { answered: number; conflicts: number; unanswered: number } {
+    return {
+      answered: questions.filter(q => q.answerSource === 'ai_verified').length,
+      conflicts: questions.filter(q => q.answerSource === 'ai_conflict').length,
+      unanswered: questions.filter(q => q.answerSource === 'missing').length,
     }
-    return this.store.createImportPreview(spaceId, preview, src.text)
+  }
+
+  private preserveAnsweredImportQuestions(prior: ImportPreview, next: ImportPreview): void {
+    const sig = (q: ImportProposalQuestion) => `${q.type ?? ''}|${String(q.content ?? '').replace(/\s+/g, '').toLowerCase()}`
+    const old = new Map<string, ImportProposalQuestion>()
+    for (const q of prior.questions ?? []) {
+      if (q.answerSource === 'ai_verified' || q.answerSource === 'ai_conflict') old.set(sig(q), q)
+    }
+    for (const q of next.questions) {
+      const prev = old.get(sig(q))
+      if (!prev) continue
+      q.answer = prev.answer
+      q.answerText = prev.answerText
+      q.explanation = prev.explanation
+      q.status = prev.status
+      q.answerSource = prev.answerSource
+      q.answerStatus = prev.answerStatus
+      q.answerConfidence = prev.answerConfidence
+      q.answerVerifiedAt = prev.answerVerifiedAt
+      q.answerReasoning = prev.answerReasoning
+      q.answerDraft = prev.answerDraft
+      q.warning = prev.warning
+    }
+  }
+
+  private mergeImportChunkAnalyses(input: {
+    spaceId: string; sourceName: string; totalChunks: number
+    done: Array<{ index: number; data: any }>; failed: number[]
+  }): { summary: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]; questions: ImportProposalQuestion[]; coverage: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }; warnings: string[] } {
+    const nodes: ImportProposalNode[] = []
+    const nodesByTitle = new Map<string, ImportProposalNode>()
+    const edges: ImportProposalEdge[] = []
+    const edgeSeen = new Set<string>()
+    let edgeSeq = 0
+    const questions: ImportProposalQuestion[] = []
+    const qSeen = new Set<string>()
+    let qSeq = 0
+    const summaries: string[] = []
+    for (const { index, data } of input.done.slice().sort((a, b) => a.index - b.index)) {
+      const keyMap = new Map<string, string>()
+      for (const an of (data?.nodes ?? []) as ImportProposalNode[]) {
+        const norm = String(an.title ?? '').trim().toLowerCase()
+        if (!norm) continue
+        let target = nodesByTitle.get(norm)
+        if (!target) {
+          target = { ...an, key: `n${index + 1}_${nodes.length + 1}`, spaceId: input.spaceId, selected: true }
+          nodes.push(target); nodesByTitle.set(norm, target)
+        }
+        keyMap.set(String(an.key), target.key)
+      }
+      for (const an of (data?.nodes ?? []) as ImportProposalNode[]) {
+        if (!an.parentId) continue
+        const self = nodes.find(n => n.key === keyMap.get(String(an.key)))
+        const parentKey = keyMap.get(String(an.parentId))
+        if (self && parentKey && self.key !== parentKey) self.parentId = parentKey
+      }
+      for (const ae of (data?.edges ?? []) as ImportProposalEdge[]) {
+        const fromKey = keyMap.get(String(ae.fromKey))
+        const toKey = keyMap.get(String(ae.toKey))
+        if (!fromKey || !toKey || fromKey === toKey) continue
+        const sig = `${fromKey}|${toKey}|${ae.relation}`
+        if (edgeSeen.has(sig)) continue
+        edgeSeen.add(sig)
+        edges.push({ key: `e${++edgeSeq}`, fromKey, toKey, relation: ae.relation, selected: true })
+      }
+      for (const aq of (data?.questions ?? []) as ImportProposalQuestion[]) {
+        const sig = String(aq.content ?? '').replace(/\s+/g, '').toLowerCase()
+        if (!sig || qSeen.has(sig)) continue
+        qSeen.add(sig)
+        questions.push({ ...aq, key: `q${++qSeq}`, spaceId: input.spaceId, selected: true })
+      }
+      if (data?.summary) summaries.push(String(data.summary).trim())
+    }
+    const warnings: string[] = []
+    if (input.failed.length > 0) warnings.push(`有 ${input.failed.length}/${input.totalChunks} 块未完成模型分析（第 ${input.failed.map(i => i + 1).join('、')} 块）；未解析部分没有用本地规则替代，可重试失败块。`)
+    if (input.done.length === 0) warnings.push('AI 分析未成功：原文已保留，但尚未生成题目或知识点。')
+    const summary = input.done.length > 0
+      ? `AI 已分析 ${input.done.length}/${input.totalChunks} 块。${summaries.join(' ').slice(0, 700)}`
+      : 'AI 尚未完成解析。'
+    return { summary, nodes, edges, questions, coverage: { totalChunks: input.totalChunks, analyzedChunks: input.done.length, failedChunks: input.failed }, warnings }
+  }
+
+  /** Start a background import job: decode → save full source/chunks → classify → analyze → fill answers → preview. */
+  private async startImportJob(spaceId: string, p: any): Promise<ImportJobState> {
+    const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: p.mime, base64: p.base64 })
+    const batchId = `imp_${randomUUID()}`
+    const chunks = chunkSourceText(src.text).map(c => ({ ...c, textHash: createHash('sha1').update(c.text).digest('hex') }))
+    const activeTag = this.store.getActiveTag()
+    const tags = [...new Set([...normalizeTags(Array.isArray(p.tags) ? p.tags : []), ...(activeTag ? [activeTag] : [])])]
+    const title = String(p.title ?? '').trim() || src.name || '导入资料'
+    const docPlan = { title, kind: src.kind, tags, chunkCount: chunks.length, charCount: src.text.length }
+    const sourceHash = this.importSourceHash(src.text)
+    const warnings = [...src.warnings]
+    const prior = this.store.listImportBatches(spaceId, 100).find(b => b.sourceHash === sourceHash && !['undone', 'cancelled', 'failed'].includes(b.status))
+    if (prior) warnings.push(`检测到相同内容已由批次 ${prior.id.slice(-8)} 导入；本次会复用已完成的 AI 分块缓存，并保留新的来源/标签。`)
+    const initialProposal: ImportPreview = {
+      batchId, spaceId, sourceName: src.name, sourceKind: src.kind, summary: '等待 AI 解析…',
+      textPreview: src.text.replace(/\r/g, '').slice(0, 1800), questions: [], nodes: [], edges: [], warnings,
+      parsedAt: nowIso(), engine: 'pending', coverage: { totalChunks: chunks.length, analyzedChunks: 0, failedChunks: [] }, documentPlan: docPlan,
+    }
+    this.store.createImportJob({
+      batchId, spaceId, sourceName: src.name, sourceKind: src.kind, textPreview: initialProposal.textPreview,
+      sourceText: src.text, sourceHash, documentPlan: docPlan, chunks,
+      initialProposal, summary: initialProposal.summary,
+    })
+    this.ensureImportJobRunning(spaceId, batchId)
+    return { job: this.store.getImportBatch(spaceId, batchId) }
+  }
+
+  private getImportPreviewIfReady(spaceId: string, batchId: string): ImportPreview | undefined {
+    try { return this.store.getImportPreview(spaceId, batchId) } catch { return undefined }
+  }
+
+  private getImportJob(spaceId: string, jobId: string): ImportJobState {
+    const job = this.store.getImportBatch(spaceId, jobId)
+    const state: ImportJobState = { job }
+    if (['preview_ready', 'preview', 'committed', 'undone'].includes(job.status)) {
+      const preview = this.getImportPreviewIfReady(spaceId, jobId)
+      if (preview) state.preview = preview
+    }
+    return state
+  }
+
+  private ensureImportJobRunning(spaceId: string, jobId: string): void {
+    if (this.importJobHandles.has(jobId)) return
+    const handle = { pauseRequested: false, cancelRequested: false, promise: Promise.resolve() }
+    this.importJobHandles.set(jobId, handle)
+    handle.promise = this.runImportJob(spaceId, jobId, handle).catch(async (error: any) => {
+      try {
+        const current = this.store.getImportBatch(spaceId, jobId)
+        this.store.updateImportJob(spaceId, jobId, {
+          status: 'failed', stage: 'failed', paused: false, error: String(error?.message ?? error).slice(0, 600),
+          progress: { ...(current.progress ?? { totalChunks: 0, analyzedChunks: 0, failedChunks: [] }), message: '导入任务失败' },
+        })
+      } catch { /* ignore */ }
+    }).finally(() => { this.importJobHandles.delete(jobId) })
+  }
+
+  private resumeOrphanImportJobs(spaceId: string): void {
+    for (const job of this.store.listImportBatches(spaceId, 60)) {
+      if (['queued', 'analyzing', 'answering'].includes(job.status) && !job.paused) this.ensureImportJobRunning(spaceId, job.id)
+    }
+  }
+
+  private async waitForImportJob(spaceId: string, jobId: string): Promise<void> {
+    const handle = this.importJobHandles.get(jobId)
+    if (handle) await handle.promise
+    for (let i = 0; i < 1200; i++) {
+      const job = this.store.getImportBatch(spaceId, jobId)
+      if (!['queued', 'analyzing', 'answering'].includes(job.status)) return
+      if (!this.importJobHandles.has(jobId) && i > 5) return
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
+
+  private async previewImport(spaceId: string, p: any): Promise<ImportPreview> {
+    // Synchronous compatibility wrapper: start the same resumable job, wait until preview is ready.
+    const started = await this.startImportJob(spaceId, p)
+    await this.waitForImportJob(spaceId, started.job.id)
+    const job = this.store.getImportBatch(spaceId, started.job.id)
+    if (job.status === 'failed' || job.status === 'cancelled') throw new LearnError('IMPORT_FAILED', job.error || '导入解析失败，请重试。', { jobId: job.id })
+    return this.store.getImportPreview(spaceId, job.id)
+  }
+
+  private async controlImportJob(spaceId: string, jobId: string, action: string): Promise<ImportJobState> {
+    const job = this.store.getImportBatch(spaceId, jobId)
+    const terminal = ['committed', 'undone']
+    if (action === 'pause') {
+      if (['preview_ready', 'preview', 'failed', 'cancelled', ...terminal].includes(job.status)) return this.getImportJob(spaceId, jobId)
+      const handle = this.importJobHandles.get(jobId)
+      if (handle) handle.pauseRequested = true
+      this.store.updateImportJob(spaceId, jobId, { paused: true })
+    } else if (action === 'resume') {
+      if (terminal.includes(job.status) || job.status === 'preview' || job.status === 'preview_ready') return this.getImportJob(spaceId, jobId)
+      const handle = this.importJobHandles.get(jobId)
+      if (handle) handle.pauseRequested = false
+      const stage = job.progress?.stage
+      this.store.updateImportJob(spaceId, jobId, {
+        paused: false, error: null,
+        status: stage === 'analyzing' ? 'analyzing' : stage === 'answering' ? 'answering' : 'queued',
+      })
+      this.ensureImportJobRunning(spaceId, jobId)
+    } else if (action === 'retry') {
+      if (terminal.includes(job.status)) throw new LearnError('IMPORT_DONE', '该批次已完成或已撤销，不能重试。')
+      if (this.importJobHandles.has(jobId)) return this.getImportJob(spaceId, jobId)
+      this.store.resetFailedImportChunks(jobId)
+      this.store.updateImportJob(spaceId, jobId, { status: 'analyzing', stage: 'analyzing', paused: false, error: null })
+      this.ensureImportJobRunning(spaceId, jobId)
+    } else if (action === 'cancel') {
+      if (terminal.includes(job.status)) return this.getImportJob(spaceId, jobId)
+      const handle = this.importJobHandles.get(jobId)
+      if (handle) handle.cancelRequested = true
+      else this.store.updateImportJob(spaceId, jobId, { status: 'cancelled', stage: 'cancelled', paused: false, error: '导入已取消' })
+    } else {
+      throw new LearnError('BAD_REQUEST', '未知的导入控制操作。')
+    }
+    return this.getImportJob(spaceId, jobId)
+  }
+
+  private async runImportJob(spaceId: string, batchId: string, handle: { pauseRequested: boolean; cancelRequested: boolean }): Promise<void> {
+    let job = this.store.getImportBatch(spaceId, batchId)
+    if (['preview_ready', 'preview', 'committed', 'undone', 'failed', 'cancelled'].includes(job.status)) return
+    if (job.paused) return
+    const row = this.store.db.prepare('SELECT source_text, source_name, source_kind, document_plan FROM import_batches WHERE id=? AND space_id=?').get(batchId, spaceId) as any
+    if (!row?.source_text) throw new Error('导入原文缺失，无法继续分析。')
+    const sourceText = String(row.source_text)
+    const initialPreview = this.store.getImportPreview(spaceId, batchId)
+    const plan = initialPreview.documentPlan ?? { title: job.sourceName, kind: job.sourceKind as any, tags: [], chunkCount: 0 }
+    let progress: ImportJobProgress = {
+      totalChunks: 0, analyzedChunks: 0, failedChunks: [], answered: 0, conflicts: 0, unanswered: 0,
+      stage: 'classify', message: '准备模型识别整份文档…', ...(job.progress ?? {}),
+    }
+    const chunkRows0 = this.store.listImportChunks(batchId)
+    progress.totalChunks = chunkRows0.length
+    const chunks: TextChunk[] = chunkRows0.map(c => ({ index: c.index, start: c.start, end: c.end, text: sourceText.slice(c.start, c.end) }))
+    const baseWarnings = [...(initialPreview.warnings ?? [])]
+    const saveProgress = (patch: Partial<ImportJobProgress>, update: any = {}) => {
+      Object.assign(progress, patch)
+      this.store.updateImportJob(spaceId, batchId, { progress, ...update })
+    }
+    const stopCheck = (): boolean => {
+      if (handle.cancelRequested) {
+        this.store.updateImportJob(spaceId, batchId, { status: 'cancelled', stage: 'cancelled', paused: false, error: '导入已取消', progress: { ...progress, message: '已取消' } })
+        return true
+      }
+      if (handle.pauseRequested) {
+        this.store.updateImportJob(spaceId, batchId, { status: 'paused', stage: 'paused', paused: true, progress: { ...progress, message: '已暂停，可继续' } })
+        return true
+      }
+      return false
+    }
+    if (stopCheck()) return
+
+    // 1) Document-level classification (non-fatal; extraction can still proceed if classifier fails).
+    if (!job.docType && typeof (this.ai as any).classifyDocument === 'function') {
+      saveProgress({ stage: 'classify', message: '模型正在识别文档类型/目录/主题…' }, { status: 'analyzing', stage: 'classify' })
+      try {
+        const cls = await this.ai.classifyDocument({ spaceId, sourceName: row.source_name, sourceKind: row.source_kind, text: sourceText })
+        job = this.store.getImportBatch(spaceId, batchId)
+        this.store.updateImportJob(spaceId, batchId, { docType: cls.data.docType, outline: cls.data.outline })
+        if (cls.data.summary) baseWarnings.push(`模型文档识别：${cls.data.docType} · ${cls.data.summary}`)
+      } catch (error: any) {
+        baseWarnings.push(`文档类型自动识别未完成：${String(error?.message ?? error).slice(0, 200)}（继续逐块分析）`)
+      }
+    }
+    if (stopCheck()) return
+
+    // 2) Chunk-by-chunk AI extraction with persistent chunk rows + cross-job hash cache.
+    for (const chunkRow of chunkRows0) {
+      if (stopCheck()) return
+      const fresh = this.store.listImportChunks(batchId).find(c => c.index === chunkRow.index)
+      if (!fresh || fresh.status === 'done') continue
+      const cached = this.store.findCachedChunkAnalysis(fresh.textHash, batchId)
+      if (cached) {
+        this.store.updateImportChunk(batchId, chunkRow.index, { status: 'done', analysis: cached, error: null })
+      } else {
+        saveProgress({ stage: 'analyzing', message: `AI 正在分析第 ${chunkRow.index + 1}/${chunkRows0.length} 块…` }, { status: 'analyzing', stage: 'analyzing' })
+        try {
+          const res = await this.ai.analyzeImport({
+            spaceId, sourceName: row.source_name, sourceKind: row.source_kind, text: chunks[chunkRow.index]!.text,
+            chunk: { index: chunkRow.index, total: chunkRows0.length },
+          })
+          this.store.updateImportChunk(batchId, chunkRow.index, { status: 'done', analysis: JSON.stringify(res.data), error: null })
+        } catch (error: any) {
+          this.store.updateImportChunk(batchId, chunkRow.index, { status: 'failed', analysis: null, error: String(error?.message ?? error).slice(0, 600) })
+        }
+      }
+      const rowsNow = this.store.listImportChunks(batchId)
+      saveProgress({
+        totalChunks: rowsNow.length,
+        analyzedChunks: rowsNow.filter(c => c.status === 'done').length,
+        failedChunks: rowsNow.filter(c => c.status === 'failed').map(c => c.index),
+      })
+    }
+    if (stopCheck()) return
+
+    // 3) Merge all chunk proposals and persist a resumable draft before answer completion.
+    const rowsAfter = this.store.listImportChunks(batchId)
+    const doneChunks: Array<{ index: number; data: any }> = []
+    for (const c of rowsAfter) {
+      if (c.status !== 'done' || !c.analysis) continue
+      try { doneChunks.push({ index: c.index, data: JSON.parse(c.analysis) }) } catch { /* ignore corrupt cache row */ }
+    }
+    const failed = rowsAfter.filter(c => c.status === 'failed').map(c => c.index)
+    const merged = this.mergeImportChunkAnalyses({ spaceId, sourceName: row.source_name, totalChunks: rowsAfter.length, done: doneChunks, failed })
+    job = this.store.getImportBatch(spaceId, batchId)
+    const priorDraft = this.store.getImportPreview(spaceId, batchId)
+    const scopeTags = Array.isArray(plan.tags) ? plan.tags : []
+    if (scopeTags.length > 0) {
+      for (const q of merged.questions) q.tags = [...new Set([...(q.tags ?? []), ...scopeTags])]
+      for (const n of merged.nodes) n.tags = [...new Set([...(n.tags ?? []), ...scopeTags])]
+    }
+    if (doneChunks.length === 0) {
+      merged.warnings.push('AI 当前不可用或全部分块分析失败：资料原文已保留，尚未进行语义解析，也没有使用本地规则代替。可稍后重试。')
+    }
+    const preview: ImportPreview = {
+      ...merged, batchId, spaceId, sourceName: job.sourceName, sourceKind: job.sourceKind as any, parsedAt: nowIso(),
+      textPreview: initialPreview.textPreview,
+      warnings: [...new Set([...baseWarnings, ...merged.warnings])],
+      engine: doneChunks.length > 0 ? 'ai' : 'pending',
+      coverage: { totalChunks: rowsAfter.length, analyzedChunks: doneChunks.length, failedChunks: failed },
+      documentPlan: { ...plan, docType: job.docType, outline: job.outline },
+    }
+    this.preserveAnsweredImportQuestions(priorDraft, preview)
+    const answeringCounts = this.countImportAnswerStates(preview.questions)
+    progress = {
+      ...progress, totalChunks: rowsAfter.length, analyzedChunks: doneChunks.length, failedChunks: failed,
+      ...answeringCounts, stage: 'answering', message: preview.questions.some(q => q.answerSource === 'missing') ? '正在对缺答案题目进行两次独立 AI 补答…' : '正在核对答案状态…',
+    }
+    this.store.updateImportJob(spaceId, batchId, { status: 'answering', stage: 'answering', paused: false, proposal: preview, summary: preview.summary, progress })
+    if (stopCheck()) return
+
+    // 4) Resumable two-pass answer completion (checkpoint saves the draft; pause stops after the current batch).
+    let fill = { filled: 0, conflicts: 0, unresolved: 0, lastError: '', stopped: false }
+    if (preview.questions.some(q => q.answerSource === 'missing')) {
+      fill = await this.fillMissingAnswers({
+        spaceId, sourceName: row.source_name, questions: preview.questions, chunks, fullText: sourceText,
+        shouldStop: () => Boolean(handle.pauseRequested || handle.cancelRequested),
+        checkpoint: async () => {
+          const counts = this.countImportAnswerStates(preview.questions)
+          this.store.updateImportJob(spaceId, batchId, {
+            proposal: preview,
+            progress: { ...progress, ...counts, stage: 'answering', message: `AI 双解补答中：已校验 ${counts.answered}/${preview.questions.length} 题` },
+          })
+        },
+      })
+    }
+    const finalCounts = this.countImportAnswerStates(preview.questions)
+    let summary = preview.summary
+    const finalWarnings = [...preview.warnings]
+    if (fill.filled > 0) summary += ` AI 已补答 ${fill.filled} 道缺答案题（两次独立解答一致）。`
+    if (fill.conflicts > 0) finalWarnings.push(`${fill.conflicts} 道缺答案题两次独立 AI 解答不一致，已标记待复核，未写入答案。`)
+    if (fill.unresolved > 0) finalWarnings.push(`${fill.unresolved} 道缺答案题 AI 未能可靠补答，保持待确认，可人工补充。${fill.lastError ? ` 最后错误：${fill.lastError}` : ''}`)
+    preview.summary = summary
+    preview.warnings = [...new Set(finalWarnings)]
+    progress = {
+      ...progress, ...finalCounts, stage: 'ready', message: '预览已就绪',
+    }
+    if (handle.cancelRequested) {
+      this.store.updateImportJob(spaceId, batchId, { status: 'cancelled', stage: 'cancelled', paused: false, error: '导入已取消', proposal: preview, summary, progress: { ...progress, message: '已取消' } })
+      return
+    }
+    if (fill.stopped || handle.pauseRequested) {
+      this.store.updateImportJob(spaceId, batchId, {
+        status: 'paused', stage: 'answering', paused: true, proposal: preview, summary,
+        progress: { ...progress, stage: 'answering', message: '已暂停，可继续补答' },
+      })
+      return
+    }
+    this.store.updateImportJob(spaceId, batchId, {
+      status: 'preview_ready', stage: 'ready', paused: false, error: null, proposal: preview, summary, progress,
+    })
   }
 
   private async uploadFile(spaceId: string, params: any): Promise<FileInfo> {
@@ -774,6 +1121,9 @@ export class LearnService {
       case 'settings.update': return this.store.updateSettings(p.patch ?? {})
 
       case 'imports.list': return this.store.listImportBatches(this.getSpaceId(p))
+      case 'imports.start': return this.startImportJob(this.getSpaceId(p), p)
+      case 'imports.job': return this.getImportJob(this.getSpaceId(p), String(p.jobId ?? ''))
+      case 'imports.control': return this.controlImportJob(this.getSpaceId(p), String(p.jobId ?? ''), String(p.action ?? ''))
       case 'imports.preview': {
         const spaceId = this.getSpaceId(p)
         return this.previewImport(spaceId, p)

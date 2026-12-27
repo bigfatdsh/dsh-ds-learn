@@ -517,7 +517,7 @@ export interface ImportPreview {
   /** Chunk-level model coverage for the AI-only import pipeline. */
   coverage?: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }
   /** Full source will be saved to the knowledge base when this preview is committed. */
-  documentPlan?: { title: string; kind: 'file' | 'share' | 'text'; tags: string[]; chunkCount: number; charCount?: number }
+  documentPlan?: { title: string; kind: 'file' | 'share' | 'text'; tags: string[]; chunkCount: number; charCount?: number; docType?: string; outline?: string[] }
 }
 
 export interface ImportBatch {
@@ -525,11 +525,33 @@ export interface ImportBatch {
   spaceId: string
   sourceName: string
   sourceKind: string
-  status: 'preview' | 'committed' | 'undone' | 'failed'
+  status: 'queued' | 'analyzing' | 'answering' | 'preview_ready' | 'paused' | 'cancelled' | 'preview' | 'committed' | 'undone' | 'failed'
   summary: string
   createdAt: ISODate
   committedAt?: ISODate
   counts?: { questions: number; nodes: number; edges: number; documents?: number }
+  progress?: ImportJobProgress
+  paused?: boolean
+  error?: string
+  sourceHash?: string
+  docType?: string
+  outline?: string[]
+}
+
+export interface ImportJobProgress {
+  totalChunks: number
+  analyzedChunks: number
+  failedChunks: number[]
+  answered?: number
+  conflicts?: number
+  unanswered?: number
+  stage?: 'classify' | 'analyzing' | 'answering' | 'merging' | 'ready'
+  message?: string
+}
+
+export interface ImportJobState {
+  job: ImportBatch
+  preview?: ImportPreview
 }
 
 export interface ImportCommitResult {
