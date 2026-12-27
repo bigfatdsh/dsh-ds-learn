@@ -40,8 +40,15 @@ test('chat opens the native conversation and DslProvider never sets chat as a Le
   assert.doesNotMatch(src, /dsl-overlay--chat|const chrome =/)
 })
 
-test('subject model is one level: a learning area is a subject', () => {
-  assert.match(src, /新建学习区（科目）/)
+test('conversation-first model: session tags aggregate scope; no new-subject workspace UI', () => {
+  assert.doesNotMatch(src, /新建学习区（科目）/)
+  assert.match(src, /按会话标签筛选学习范围/)
+  assert.match(src, /会话标签/)
+  assert.match(src, /api\.tagSession\(/)
+  assert.match(appSrc, /api\.selectTag\(/)
+  assert.match(appSrc, /activeTag: string/)
+  assert.match(appSrc, /selectTag:/)
+  assert.match(src, /KnowledgePage/)
   assert.doesNotMatch(src, /管理科目|科目标签|dsl-subject-add/)
   for (const name of ['Today.tsx', 'Bank.tsx', 'Quiz.tsx', 'Graph.tsx', 'Reports.tsx']) {
     assert.doesNotMatch(page(name), /(?:space|activeSpace)\.subjectTags/, `${name} must not read legacy subjectTags`)

@@ -42,6 +42,18 @@ function uploadParts(file: File): Promise<{ name: string; mime: string; base64: 
 
 export const api = {
   bootstrap: () => rpc('app.bootstrap', {}),
+  selectTag: (tag: string) => rpc('tags.select', { tag }),
+  listSessionMeta: (spaceId: string) => rpc('sessions.meta', { spaceId }),
+  tagSession: (spaceId: string, sessionId: string, tags: string[], title?: string) => rpc('sessions.tag', { spaceId, sessionId, tags, title }),
+  listKnowledge: (spaceId: string) => rpc('knowledge.list', { spaceId }),
+  getKnowledge: (spaceId: string, id: string) => rpc('knowledge.get', { spaceId, id }),
+  importKnowledge: (spaceId: string, input: { title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('knowledge.import', { spaceId, ...input }),
+  updateKnowledge: (spaceId: string, id: string, patch: { title?: string; tags?: string[] }) => rpc('knowledge.update', { spaceId, id, patch }),
+  deleteKnowledge: (spaceId: string, id: string) => rpc('knowledge.delete', { spaceId, id }),
+  generateKnowledgeQuestions: (spaceId: string, id: string) => rpc('knowledge.generateQuestions', { spaceId, id }),
+  generateHandout: (spaceId: string, input: { tag?: string; title?: string } = {}) => rpc('knowledge.generateHandout', { spaceId, ...input }),
+  searchKnowledge: (spaceId: string, query: string, tag?: string, limit?: number) => rpc('knowledge.search', { spaceId, query, tag, limit }),
+  readUploadParts: (file: File) => uploadParts(file),
   createSpace: (name: string, subjectTags: string[] = [], description = '') => rpc('spaces.create', { name, subjectTags, description }),
   updateSpace: (id: string, patch: LearnRpc['spaces.update']['params']['patch']) => rpc('spaces.update', { id, patch }),
   deleteSpace: (id: string) => rpc('spaces.delete', { id }),

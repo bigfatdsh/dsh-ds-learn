@@ -3,7 +3,7 @@ import type { BootstrapPayload, QuizConfig, Settings, Space } from '../shared/ty
 import type { LlmStatus } from '../shared/types.ts'
 import { api } from './api.ts'
 
-export type ViewName = 'today' | 'chat' | 'graph' | 'bank' | 'wrong' | 'quiz' | 'import' | 'reports' | 'settings'
+export type ViewName = 'today' | 'chat' | 'graph' | 'bank' | 'wrong' | 'quiz' | 'import' | 'knowledge' | 'reports' | 'settings'
 export type ToastKind = 'info' | 'success' | 'error'
 
 export interface NavIntent {
@@ -13,6 +13,8 @@ export interface NavIntent {
   questionId?: string
   sessionId?: string
   newSession?: boolean
+  /** Tags assigned to a newly created tutor session. */
+  tags?: string[]
 }
 
 export interface ToastItem { id: number; message: string; kind: ToastKind }
@@ -26,12 +28,15 @@ export interface DslAppApi {
   view: ViewName
   intent: NavIntent
   refreshKey: number
+  activeTag: string
+  tags: string[]
   theme: 'light' | 'dark'
   reducedMotion: boolean
   navigate: (view: ViewName, intent?: NavIntent) => void
   switchSpace: (id: string) => Promise<void>
   createSpace: (name: string, subjectTags?: string[]) => Promise<Space>
   refreshSpaces: () => Promise<void>
+  selectTag: (tag: string) => Promise<void>
   updateSettings: (patch: Partial<Settings>) => Promise<void>
   invalidate: () => void
   toast: (message: string, kind?: ToastKind) => void
@@ -49,7 +54,7 @@ export function useDsl(): DslAppApi {
 }
 
 function isView(value: unknown): value is ViewName {
-  return ['today', 'chat', 'graph', 'bank', 'wrong', 'quiz', 'import', 'reports', 'settings'].includes(String(value))
+  return ['today', 'chat', 'graph', 'bank', 'wrong', 'quiz', 'import', 'knowledge', 'reports', 'settings'].includes(String(value))
 }
 
 export function DslProvider({ children, initialBootstrap, initialView, onViewChange, onOpenChat, onExit }: {
@@ -65,6 +70,8 @@ export function DslProvider({ children, initialBootstrap, initialView, onViewCha
   const [settings, setSettings] = React.useState<Settings | null>(initialBootstrap?.settings ?? null)
   const [aiAvailable, setAiAvailable] = React.useState(Boolean(initialBootstrap?.aiAvailable))
   const [activeSpaceId, setActiveSpaceId] = React.useState<string>(initialBootstrap?.settings?.activeSpaceId ?? initialBootstrap?.spaces?.[0]?.id ?? '')
+  const [activeTag, setActiveTag] = React.useState<string>(initialBootstrap?.activeTag ?? '')
+  const [tags, setTags] = React.useState<string[]>(initialBootstrap?.tags ?? [])
   const [view, setView] = React.useState<ViewName>(initialView && initialView !== 'chat' ? initialView : 'today')
   const [intent, setIntent] = React.useState<NavIntent>({})
   const [refreshKey, setRefreshKey] = React.useState(0)
@@ -105,6 +112,8 @@ export function DslProvider({ children, initialBootstrap, initialView, onViewCha
       setSettings(data.settings)
       setAiAvailable(data.aiAvailable)
       setActiveSpaceId(data.settings.activeSpaceId || data.spaces[0]?.id || '')
+      setActiveTag(data.activeTag ?? '')
+      setTags(data.tags ?? [])
     } catch (error: any) {
       if (aliveRef.current) setBootError(error?.message ?? 'DS Learn 后台没有响应。')
     } finally {
@@ -136,6 +145,8 @@ export function DslProvider({ children, initialBootstrap, initialView, onViewCha
       setSettings(data.settings)
       setAiAvailable(data.aiAvailable)
       setActiveSpaceId(prev => data.spaces.some(s => s.id === prev) ? prev : (data.settings.activeSpaceId || data.spaces[0]?.id || ''))
+      setActiveTag(data.activeTag ?? '')
+      setTags(data.tags ?? [])
       setRefreshKey(k => k + 1)
     } catch (error: any) {
       toast(error?.message ?? '刷新学习区失败。', 'error')
@@ -150,6 +161,16 @@ export function DslProvider({ children, initialBootstrap, initialView, onViewCha
       setRefreshKey(k => k + 1)
     } catch (error: any) {
       toast(error?.message ?? '切换学习区失败。', 'error')
+    }
+  }, [toast])
+
+  const selectTag = React.useCallback(async (tag: string) => {
+    try {
+      const res = await api.selectTag(tag)
+      setActiveTag(res.activeTag)
+      setRefreshKey(k => k + 1)
+    } catch (error: any) {
+      toast(error?.message ?? '切换标签范围失败。', 'error')
     }
   }, [toast])
 
@@ -190,12 +211,12 @@ export function DslProvider({ children, initialBootstrap, initialView, onViewCha
   const apiValue = React.useMemo<DslAppApi | null>(() => {
     if (!boot || !activeSpace || !settings) return null
     return {
-      ready: true, spaces, activeSpace, settings, aiAvailable, view, intent, refreshKey,
+      ready: true, spaces, activeSpace, settings, aiAvailable, view, intent, refreshKey, activeTag, tags,
       theme: effectiveTheme, reducedMotion,
-      navigate, switchSpace, createSpace, refreshSpaces, updateSettings, invalidate, toast, exitLearn: () => onExit?.(),
+      navigate, switchSpace, createSpace, refreshSpaces, selectTag, updateSettings, invalidate, toast, exitLearn: () => onExit?.(),
       toasts, dismissToast,
     }
-  }, [boot, spaces, activeSpace, settings, aiAvailable, view, intent, refreshKey, effectiveTheme, reducedMotion, navigate, switchSpace, createSpace, refreshSpaces, updateSettings, invalidate, toast, toasts, dismissToast, onExit])
+  }, [boot, spaces, activeSpace, settings, aiAvailable, view, intent, refreshKey, activeTag, tags, effectiveTheme, reducedMotion, navigate, switchSpace, createSpace, refreshSpaces, selectTag, updateSettings, invalidate, toast, toasts, dismissToast, onExit])
 
   if (bootError) {
     return (

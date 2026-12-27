@@ -4,9 +4,10 @@ import { randomUUID } from 'node:crypto'
 import type {
   AttemptAnswer, BootstrapPayload, FileInfo, ImportPreview, ImportCommitResult, KnowledgeEdgeInput,
   KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizSubmission, Space, TodayPayload,
+  QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod } from '../shared/rpc.ts'
-import { clamp, nowIso, pickSubjectColor } from '../shared/util.ts'
+import { clamp, normalizeTags, nowIso, pickSubjectColor } from '../shared/util.ts'
 import { LearnError, LearnStore } from './store.ts'
 import { LearnAI } from './ai.ts'
 import { buildLocalPreview, resolveInputText } from './importer.ts'
@@ -16,7 +17,12 @@ export interface WorkspaceBridge {
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.1.0'
+export const APP_VERSION = '0.2.0'
+const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
+const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
+function typeLabel(t: QuestionType): string {
+  return ({ single: '单选', multiple: '多选', true_false: '判断', fill: '填空', numeric: '数值', short: '简答', calculation: '计算', essay: '论述' } as Record<QuestionType, string>)[t]
+}
 
 export class LearnService {
   readonly store: LearnStore
@@ -53,7 +59,7 @@ export class LearnService {
   }
 
   async bootstrap(): Promise<BootstrapPayload> {
-    let defaultSpace = this.store.ensureDefaultSpace()
+    let defaultSpace = this.store.consolidateSingleLibrary()
     defaultSpace = await this.ensureSpaceWorkspace(defaultSpace)
     const settings = this.store.getSettings()
     if (settings.activeSpaceId && !this.store.listSpaces().some(s => s.id === settings.activeSpaceId)) {
@@ -67,7 +73,7 @@ export class LearnService {
     const ai = await this.ai.status()
     return {
       version: APP_VERSION, spaces, settings: this.store.getSettings(), aiAvailable: ai.available,
-      today, serverTime: nowIso(),
+      today, serverTime: nowIso(), activeTag: this.store.getActiveTag(), tags: this.store.listAllTags(space.id),
     }
   }
 
@@ -79,15 +85,51 @@ export class LearnService {
   }
 
   private async createQuiz(spaceId: string, config: QuizConfig): Promise<Quiz> {
-    const count = clamp(Math.trunc(Number(config.count) || 5), 1, 60)
+    let count = clamp(Math.trunc(Number(config.count) || 5), 1, 60)
     const timeLimitSec = clamp(Math.trunc(Number(config.timeLimitSec) || 0), 0, 7200)
-    const full: QuizConfig = { ...config, count, timeLimitSec }
+    const activeTag = this.store.getActiveTag()
+    let typeCounts: Partial<Record<QuestionType, number>> | undefined
+    if (config.typeCounts && typeof config.typeCounts === 'object') {
+      const cleaned: Partial<Record<QuestionType, number>> = {}
+      for (const type of QUIZ_TYPES) {
+        const n = clamp(Math.trunc(Number((config.typeCounts as any)[type]) || 0), 0, 20)
+        if (n > 0) cleaned[type] = n
+      }
+      const total = Object.values(cleaned).reduce((s, n) => s + (n ?? 0), 0)
+      if (total < 1) throw new LearnError('EMPTY_QUIZ', '请至少为一个题型选择数量。')
+      if (total > 60) throw new LearnError('QUIZ_TOO_LARGE', '总题量不能超过 60 道。')
+      typeCounts = cleaned
+      count = total
+    }
+    const full: QuizConfig = { ...config, count, timeLimitSec, typeCounts, tag: activeTag || config.tag }
     const mode = full.mode === 'smart' ? 'smart' : 'basic'
     full.mode = mode
+    if (mode === 'basic' && typeCounts) {
+      const subjective = QUIZ_TYPES.filter(t => !OBJECTIVE_QUIZ_TYPES.includes(t) && (typeCounts[t] ?? 0) > 0)
+      if (subjective.length > 0) {
+        throw new LearnError('SUBJECTIVE_NEEDS_SMART', '基础做题只支持单选、多选、判断、填空、数值。请把简答/计算/论述设为 0，或切换到智能做题。')
+      }
+    }
     const picked = this.store.selectQuizQuestions(spaceId, full)
+    const haveByType: Partial<Record<QuestionType, number>> = {}
+    for (const q of picked) haveByType[q.type] = (haveByType[q.type] ?? 0) + 1
+    const shortage = (): Partial<Record<QuestionType, number>> => {
+      if (!typeCounts) return {}
+      const out: Partial<Record<QuestionType, number>> = {}
+      for (const type of QUIZ_TYPES) {
+        const need = (typeCounts[type] ?? 0) - (haveByType[type] ?? 0)
+        if (need > 0) out[type] = need
+      }
+      return out
+    }
+    const shortageLabel = () => {
+      const out = shortage()
+      return QUIZ_TYPES.filter(t => (out[t] ?? 0) > 0).map(t => `${typeLabel(t)} ${out[t]} 道`).join('、')
+    }
     if (mode === 'basic') {
       if (picked.length < count) {
-        throw new LearnError('NOT_ENOUGH_QUESTIONS', `这个范围里只有 ${picked.length} 道可自动判分的题，不够 ${count} 道。可以减少题量、补充题库，或改用智能做题。`, { requested: count, available: picked.length })
+        const missing = typeCounts ? `缺少：${shortageLabel()}。` : ''
+        throw new LearnError('NOT_ENOUGH_QUESTIONS', `这个范围里只有 ${picked.length} 道可自动判分的题，不够 ${count} 道。${missing}可以减少题量、补充题库，或改用智能做题。`, { requested: count, available: picked.length, shortage: shortage() })
       }
       return this.store.createQuiz(spaceId, full, { questionIds: picked.map(q => q.id) })
     }
@@ -96,21 +138,28 @@ export class LearnService {
     let variants: QuestionInput[] = []
     let aiJobId = ''
     let seedParent: string | undefined
+    let seeds: Question[] = []
     if (ids.length < count && full.includeAiVariants !== false && this.store.getSettings().autoVariants) {
       try {
         const settings = this.store.getSettings()
         if (settings.dailyAiLimit <= 0) throw new LearnError('AI_DISABLED', '后台 AI 已关闭')
         const nodes = this.store.listNodes(spaceId)
         const titleOf = (id: string) => nodes.find(n => n.id === id)?.title
-        let seeds = picked.slice(0, 6)
+        seeds = picked.slice(0, 6)
         if (seeds.length === 0) seeds = this.store.listQuestions(spaceId, { view: 'wrong', limit: 6, subject: full.subject }).items
         seedParent = seeds[0]?.id
         const seedsPayload = seeds.map(q => ({ content: q.content, subject: q.subject, tags: q.tags, knowledgeTitles: q.knowledgeNodeIds.map(titleOf).filter(Boolean) as string[] }))
-        const gen = await this.ai.generateQuizVariants({ spaceId, config: full, need: count - ids.length, seeds: seedsPayload })
-        if (gen.data.length < count - ids.length) {
-          throw new LearnError('AI_VARIANTS_SHORT', `AI 只生成了 ${gen.data.length} 道可用变式，还需要 ${count - ids.length} 道`)
+        const plan = shortage()
+        const planList = QUIZ_TYPES.filter(t => (plan[t] ?? 0) > 0).map(t => ({ type: t, count: plan[t]! }))
+        const need = typeCounts ? planList.reduce((s, p) => s + p.count, 0) : count - ids.length
+        const gen = await this.ai.generateQuizVariants({
+          spaceId, config: full, need, seeds: seedsPayload,
+          typePlan: typeCounts ? planList : undefined,
+        })
+        if (gen.data.length < need) {
+          throw new LearnError('AI_VARIANTS_SHORT', `AI 只生成了 ${gen.data.length} 道可用变式，还需要 ${need} 道`)
         }
-        variants = gen.data.slice(0, count - ids.length)
+        variants = gen.data.slice(0, need)
         aiJobId = gen.jobId
       } catch (error: any) {
         aiWarning = error?.message ?? 'AI 补题失败'
@@ -122,23 +171,34 @@ export class LearnService {
       return this.store.withTransaction(() => {
         for (const qi of variants) {
           if (ids.length >= count) break
+          const qt = qi.type as QuestionType | undefined
+          if (!qt) continue
+          if (typeCounts && (haveByType[qt] ?? 0) >= (typeCounts[qt] ?? 0)) continue
           try {
+            const variantSessionId = qi.sessionId ?? seeds[0]?.sessionId
             const created = this.store.createQuestion({
               ...qi, spaceId, aiGenerated: true, source: { kind: 'ai', note: `AI 变式 · ${aiJobId}` },
+              sessionId: variantSessionId,
+              tags: [...new Set([...(qi.tags ?? []), ...(activeTag ? [activeTag] : [])])],
               parentQuestionId: qi.parentQuestionId ?? seedParent, status: 'active',
             })
-            if (!created.duplicate) ids.push(created.id)
+            if (!created.duplicate && !ids.includes(created.id)) {
+              ids.push(created.id)
+              haveByType[created.type] = (haveByType[created.type] ?? 0) + 1
+            }
           } catch { /* skip malformed variant */ }
         }
         if (ids.length < count) {
-          throw new LearnError('NOT_ENOUGH_QUESTIONS', `AI 变式没有全部通过校验，可用题目仍不足 ${count} 道。请重试或减少题量。`, { requested: count, available: ids.length })
+          const missing = typeCounts ? `缺少：${shortageLabel()}。` : ''
+          throw new LearnError('NOT_ENOUGH_QUESTIONS', `AI 变式没有补齐所需题型（可用 ${ids.length}/${count} 道${typeCounts ? `，${missing}` : ''}）。请重试或调整题型数量。`, { requested: count, available: ids.length, shortage: shortage() })
         }
         return this.store.createQuiz(spaceId, full, { questionIds: ids })
       })
     }
     if (ids.length < count) {
       const suffix = aiWarning ? `；AI 补题未成功：${aiWarning}` : ''
-      throw new LearnError('NOT_ENOUGH_QUESTIONS', `题库里符合范围的题只有 ${picked.length} 道，不够 ${count} 道${suffix}。可以补充题库，或进行基础做题/减少题量。`, { requested: count, available: ids.length, ai: aiWarning })
+      const missing = typeCounts ? `缺少：${shortageLabel()}。` : ''
+      throw new LearnError('NOT_ENOUGH_QUESTIONS', `题库里符合范围的题只有 ${picked.length} 道，不够 ${count} 道。${missing}${suffix}。可以补充题库，或进行基础做题/减少题量。`, { requested: count, available: ids.length, ai: aiWarning, shortage: shortage() })
     }
     return this.store.createQuiz(spaceId, full, { questionIds: ids })
   }
@@ -232,7 +292,7 @@ export class LearnService {
         const qSeen = new Set(questions.map(q => q.content.replace(/\s+/g, '').toLowerCase()))
         let nextQ = questions.length
         for (const aq of ai.questions) {
-          if (questions.length >= local.questions.length + 8) break
+          if (questions.length >= local.questions.length + 12) break
           const sig = aq.content.replace(/\s+/g, '').toLowerCase()
           if (!sig || qSeen.has(sig)) continue
           qSeen.add(sig)
@@ -246,6 +306,14 @@ export class LearnService {
       } catch (error: any) {
         local = { ...local, warnings: [...local.warnings, `AI 整理未完成：${error?.message ?? '模型不可用'}。已保留本地解析结果。`] }
         preview = local
+      }
+    }
+    const activeTag = this.store.getActiveTag()
+    if (activeTag) {
+      preview = {
+        ...preview,
+        questions: preview.questions.map(q => q.tags?.includes(activeTag) ? q : { ...q, tags: [...(q.tags ?? []), activeTag] }),
+        nodes: preview.nodes.map(n => (n as any).tags?.includes(activeTag) ? n : { ...n, tags: [...((n as any).tags ?? []), activeTag] }),
       }
     }
     return this.store.createImportPreview(spaceId, preview)
@@ -279,11 +347,13 @@ export class LearnService {
 
   private backup(spaceId: string): unknown {
     const space = this.store.getSpace(spaceId)
-    const tables = ['nodes', 'edges', 'questions', 'question_nodes', 'attempts', 'quizzes', 'quiz_items', 'quiz_reports', 'import_batches', 'files']
+    const tables = ['session_meta', 'knowledge_docs', 'knowledge_chunks', 'nodes', 'edges', 'questions', 'question_nodes', 'attempts', 'quizzes', 'quiz_items', 'quiz_reports', 'import_batches', 'files']
     const data: Record<string, unknown[]> = {}
     for (const t of tables) {
       if (t === 'question_nodes') {
         data[t] = this.store.db.prepare('SELECT qn.* FROM question_nodes qn JOIN questions q ON q.id=qn.question_id WHERE q.space_id=?').all(spaceId)
+      } else if (t === 'knowledge_chunks') {
+        data[t] = this.store.db.prepare('SELECT kc.* FROM knowledge_chunks kc JOIN knowledge_docs d ON d.id=kc.doc_id WHERE d.space_id=?').all(spaceId)
       } else if (t === 'quiz_items') {
         data[t] = this.store.db.prepare('SELECT qi.* FROM quiz_items qi JOIN quizzes q ON q.id=qi.quiz_id WHERE q.space_id=?').all(spaceId)
       } else if (t === 'quiz_reports') {
@@ -298,6 +368,115 @@ export class LearnService {
     return { format: 'ds-learn-backup', version: 1, exportedAt: nowIso(), space, tables: data }
   }
 
+  // ── knowledge base (model reference corpus) ──────────────────────────────
+
+  private async generateKnowledgeQuestions(spaceId: string, doc: KnowledgeDoc): Promise<{ questions: number; nodes: number; warnings: string[] }> {
+    const warnings: string[] = []
+    if (doc.text.trim().length < 60) return { questions: 0, nodes: 0, warnings: ['资料内容过短，未自动生成题目或知识点。'] }
+    const status = await this.ai.status()
+    if (!status.available) return { questions: 0, nodes: 0, warnings: ['当前模型暂不可用，已只保存为参考资料；稍后可点“重新自动出题”。'] }
+    try {
+      const res = await this.ai.analyzeImport({
+        spaceId, sourceName: doc.title, text: doc.text,
+        sourceKind: doc.kind === 'share' ? 'share' : doc.kind === 'file' ? 'file' : 'text',
+      })
+      const ai = res.data
+      const keyToId = new Map<string, string>()
+      let nodesCreated = 0
+      for (const an of ai.nodes) {
+        try {
+          const existing = this.store.findNodeByTitle(spaceId, an.title, (an.kind || 'concept') as any)
+          if (existing) { keyToId.set(an.key, existing.id); continue }
+          const created = this.store.createNode({
+            spaceId, title: an.title, kind: (an.kind || 'concept') as any, summary: an.summary, contentMarkdown: an.contentMarkdown,
+            tags: [...new Set([...(an.tags ?? []), ...doc.tags])],
+            source: { kind: 'ai', fileName: doc.title, note: 'AI 从知识库资料提取' }, aiGenerated: true, status: 'pending',
+          })
+          keyToId.set(an.key, created.id)
+          nodesCreated += 1
+        } catch { /* skip malformed node */ }
+      }
+      for (const an of ai.nodes) {
+        if (!an.parentId) continue
+        const id = keyToId.get(an.key)
+        const pid = keyToId.get(String(an.parentId))
+        if (id && pid && id !== pid) {
+          try { this.store.updateNode(spaceId, id, { parentId: pid, status: 'pending' } as any) } catch { /* ignore */ }
+        }
+      }
+      for (const ae of ai.edges) {
+        const from = keyToId.get(ae.fromKey)
+        const to = keyToId.get(ae.toKey)
+        if (!from || !to || from === to) continue
+        try {
+          this.store.createEdge({ spaceId, from, to, relation: ae.relation as any, aiGenerated: true, status: 'pending' })
+        } catch { /* duplicate or malformed edge */ }
+      }
+      let questionsCreated = 0
+      for (const aq of ai.questions) {
+        try {
+          const created = this.store.createQuestion({
+            ...aq, spaceId, status: 'needs_review', aiGenerated: true, parentQuestionId: undefined,
+            tags: [...new Set([...(aq.tags ?? []), ...doc.tags])],
+            source: { ...(aq.source ?? {}), kind: aq.source?.kind ?? 'ai', fileName: doc.title },
+          }, { allowDuplicate: false })
+          if (!created.duplicate) questionsCreated += 1
+        } catch { warnings.push('部分自动分类题目格式不完整，已跳过。') }
+      }
+      return { questions: questionsCreated, nodes: nodesCreated, warnings: [...new Set(warnings)] }
+    } catch (error: any) {
+      return { questions: 0, nodes: 0, warnings: [`AI 自动分类/相似题生成未完成：${error?.message ?? '模型不可用'}。资料已保存，可稍后重试。`] }
+    }
+  }
+
+  private async importKnowledge(spaceId: string, p: any): Promise<KnowledgeImportResult> {
+    const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: p.mime, base64: p.base64 })
+    const activeTag = this.store.getActiveTag()
+    const tags = [...new Set([...normalizeTags(Array.isArray(p.tags) ? p.tags : []), ...(activeTag ? [activeTag] : [])])]
+    const title = String(p.title ?? '').trim() || src.name || '导入资料'
+    const doc = this.store.createKnowledgeDoc({
+      spaceId, title, kind: src.kind, tags, text: src.text,
+      source: { kind: src.kind, url: p.url ?? undefined, fileName: src.name },
+      meta: { warnings: src.warnings },
+    })
+    const gen = await this.generateKnowledgeQuestions(spaceId, doc)
+    return {
+      document: this.store.getKnowledgeDoc(spaceId, doc.id),
+      generatedQuestions: gen.questions, generatedNodes: gen.nodes,
+      warnings: [...src.warnings, ...gen.warnings],
+    }
+  }
+
+  private async generateHandout(spaceId: string, p: any): Promise<KnowledgeDoc> {
+    const activeTag = this.store.getActiveTag()
+    const docs = this.store.listKnowledgeDocs(spaceId, activeTag).filter(d => d.kind !== 'handout')
+    const nodes = this.store.listNodes(spaceId)
+    const questions = this.store.listQuestions(spaceId, { limit: 8 } as any).items
+    let corpus = ''
+    for (const summary of docs) {
+      const doc = this.store.getKnowledgeDoc(spaceId, summary.id)
+      const body = doc.text.length > 9000 ? doc.text.slice(0, 8400) + '\n[…节选…]\n' + doc.text.slice(-400) : doc.text
+      corpus += `\n\n### 资料《${doc.title}》（标签：${doc.tags.join('、') || '无'}）\n${body}`
+      if (corpus.length > 30_000) { corpus = corpus.slice(0, 30_000) + '\n[…资料较多，已截断…]'; break }
+    }
+    if (nodes.length > 0) {
+      corpus += '\n\n### 知识树知识点\n' + nodes.slice(0, 60).map(n => `- ${n.title}（${n.kind}）：${String(n.summary ?? '').slice(0, 220)}`).join('\n')
+    }
+    if (questions.length > 0) {
+      corpus += '\n\n### 例题与参考答案\n' + questions.slice(0, 8).map((q, i) => `${i + 1}. [${typeLabel(q.type)}] ${q.content.slice(0, 500)}\n答案：${(q.answerText || '').slice(0, 300) || JSON.stringify(q.answer).slice(0, 300)}`).join('\n')
+    }
+    if (!corpus.trim()) throw new LearnError('NO_MATERIAL', activeTag ? `标签「${activeTag}」下还没有可用于生成讲义的资料或知识点。` : '还没有可用于生成讲义的资料或知识点。')
+    const title = String(p.title ?? '').trim() || `${activeTag || '综合'}整合讲义`
+    const res = await this.ai.generateHandout({ spaceId, title, tag: activeTag, corpus })
+    const doc = this.store.createKnowledgeDoc({
+      spaceId, title: res.data.title || title, kind: 'handout', tags: activeTag ? [activeTag] : [],
+      source: { kind: 'ai', note: `汇总 ${docs.length} 份资料、${nodes.length} 个知识点、${questions.length} 道例题`, at: nowIso() },
+      text: res.data.markdown,
+      meta: { tag: activeTag, generatedAt: nowIso(), jobId: res.jobId, sourceDocs: docs.map(d => ({ id: d.id, title: d.title })), nodeCount: nodes.length, questionCount: questions.length },
+    })
+    return doc
+  }
+
   async dispatch(method: string, rawParams: unknown): Promise<any> {
     const p: any = rawParams && typeof rawParams === 'object' ? rawParams : {}
     const requireObject = (key: string): void => {
@@ -310,9 +489,32 @@ export class LearnService {
     else if (method === 'questions.create' || method === 'graph.createNode') requireObject('input')
     else if (method === 'questions.update' || method === 'graph.updateNode' || method === 'settings.update' || method === 'spaces.update') requireObject('patch')
     else if (method === 'graph.createEdge') requireObject('input')
+    else if (method === 'knowledge.update') requireObject('patch')
     else if (method === 'graph.updateEdge') requireObject('patch')
     switch (method) {
       case 'app.bootstrap': return this.bootstrap()
+      case 'tags.select': return { activeTag: this.store.setActiveTag(String(p.tag ?? '')) }
+      case 'sessions.meta': return this.store.listSessionMeta(this.getSpaceId(p))
+      case 'sessions.tag': return this.store.tagSession(this.getSpaceId(p), String(p.sessionId ?? ''), p.tags ?? [], p.title)
+      case 'knowledge.list': {
+        const spaceId = this.getSpaceId(p)
+        return this.store.listKnowledgeDocs(spaceId)
+      }
+      case 'knowledge.get': return this.store.getKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ''))
+      case 'knowledge.import': return this.importKnowledge(this.getSpaceId(p), p)
+      case 'knowledge.update': return this.store.updateKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ''), p.patch ?? {})
+      case 'knowledge.delete': { this.store.deleteKnowledgeDoc(this.getSpaceId(p), String(p.id ?? '')); return { ok: true } }
+      case 'knowledge.generateQuestions': {
+        const spaceId = this.getSpaceId(p)
+        const doc = this.store.getKnowledgeDoc(spaceId, String(p.id ?? ''))
+        return this.generateKnowledgeQuestions(spaceId, doc)
+      }
+      case 'knowledge.generateHandout': return this.generateHandout(this.getSpaceId(p), p)
+      case 'knowledge.search': {
+        const spaceId = this.getSpaceId(p)
+        const tag = String(p.tag ?? '').trim() || this.store.getActiveTag()
+        return this.store.searchKnowledge(spaceId, String(p.query ?? ''), tag ? [tag] : undefined, Number(p.limit) || 5)
+      }
 
       case 'spaces.create': {
         const space = this.store.createSpace({ name: p.name, subjectTags: p.subjectTags, description: p.description, color: p.color })
@@ -345,7 +547,10 @@ export class LearnService {
       }
       case 'questions.create': {
         const spaceId = this.getSpaceId(p)
-        return this.store.createQuestion({ ...(p.input ?? {}), spaceId })
+        const activeTag = this.store.getActiveTag()
+        const input: QuestionInput = { ...(p.input ?? {}), spaceId }
+        if (activeTag && !input.sessionId) input.tags = [...new Set([...normalizeTags(input.tags ?? []), activeTag])]
+        return this.store.createQuestion(input)
       }
       case 'questions.update': {
         const spaceId = this.getSpaceId(p)
@@ -378,7 +583,13 @@ export class LearnService {
 
       case 'graph.get': return this.store.getGraphPayload(this.getSpaceId(p), { sessionId: p.sessionId ? String(p.sessionId) : undefined, includePending: Boolean(p.includePending) })
       case 'graph.node': return this.store.getNodeDetail(this.getSpaceId(p), String(p.nodeId ?? ''))
-      case 'graph.createNode': return this.store.createNode({ ...(p.input ?? {}), spaceId: this.getSpaceId(p) })
+      case 'graph.createNode': {
+        const spaceId = this.getSpaceId(p)
+        const activeTag = this.store.getActiveTag()
+        const input: any = { ...(p.input ?? {}), spaceId }
+        if (activeTag) input.tags = [...new Set([...normalizeTags(input.tags ?? []), activeTag])]
+        return this.store.createNode(input)
+      }
       case 'graph.updateNode': return this.store.updateNode(this.getSpaceId(p), String(p.nodeId ?? ''), p.patch ?? {})
       case 'graph.deleteNode': { this.store.deleteNode(this.getSpaceId(p), String(p.nodeId ?? '')); return { ok: true } }
       case 'graph.createEdge': return this.store.createEdge({ ...(p.input ?? {}), spaceId: this.getSpaceId(p) })

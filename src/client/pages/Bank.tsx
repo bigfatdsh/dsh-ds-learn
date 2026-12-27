@@ -929,10 +929,11 @@ interface DetailProps {
   onClose: () => void
   onEdit: (question: Question) => void
   onToggleArchive: (question: Question) => void
+  onConfirm: (question: Question) => void
 }
 
 function QuestionDetailDrawer({
-  question, nodeTitles, wrongMode, busy, error, onClose, onEdit, onToggleArchive,
+  question, nodeTitles, wrongMode, busy, error, onClose, onEdit, onToggleArchive, onConfirm,
 }: DetailProps) {
   const isChoice = question.type === 'single' || question.type === 'multiple'
   const isSubjective = question.type === 'short' || question.type === 'calculation' || question.type === 'essay'
@@ -971,6 +972,9 @@ function QuestionDetailDrawer({
       subtitle={<span className="dsl-bank-detail-subtitle">{TYPE_LABEL[question.type]} · {origin.label} · {source.text}</span>}
       footer={(
         <>
+          {question.status === 'needs_review' ? (
+            <Button variant="secondary" icon="check" loading={busy} disabled={busy} onClick={() => onConfirm(question)}>确认采用</Button>
+          ) : null}
           <Button
             variant="ghost"
             icon={archived ? 'undo' : 'flag'}
@@ -1403,6 +1407,21 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
     }
   }, [detailBusy, invalidate, rememberSubjects, spaceId, toast])
 
+  const confirmFromDetail = React.useCallback(async (question: Question) => {
+    if (detailBusy) return
+    setDetailBusy(true)
+    setDetailError(null)
+    try {
+      const updated = await api.updateQuestion(spaceId, question.id, { status: 'active' })
+      setDetail(prev => prev && prev.id === updated.id ? updated : prev)
+      rememberSubjects([updated])
+      invalidate()
+      toast('已确认采用这道 AI 生成的题目，可用于测验。', 'success')
+    } catch (err) {
+      setDetailError(errorMessage(err, '确认题目失败，请重试。'))
+    } finally { setDetailBusy(false) }
+  }, [detailBusy, invalidate, rememberSubjects, spaceId, toast])
+
   const subjects = React.useMemo(() => {
     const out: string[] = []
     const seen = new Set<string>()
@@ -1751,6 +1770,7 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
           onClose={closeDetail}
           onEdit={openEdit}
           onToggleArchive={toggleArchiveFromDetail}
+          onConfirm={confirmFromDetail}
         />
       ) : null}
 

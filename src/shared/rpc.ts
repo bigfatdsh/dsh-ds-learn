@@ -2,11 +2,23 @@ import type {
   AIJob, Attempt, AttemptAnswer, AttemptInput, BootstrapPayload, FileInfo, GraphPayload, ImportBatch,
   ImportCommitResult, ImportPreview, KnowledgeEdge, KnowledgeEdgeInput, KnowledgeNode, KnowledgeNodeInput,
   LlmStatus, NodeDetail, Question, QuestionInput, QuestionListResult, Quiz, QuizConfig, QuizSubmission,
-  ReportPayload, Settings, Space, TodayPayload,
+  ReportPayload, Settings, Space, TodayPayload, SessionMeta, KnowledgeDoc, KnowledgeDocSummary,
+  KnowledgeImportResult, KnowledgeSearchHit,
 } from './types.ts'
 
 export interface LearnRpc {
   'app.bootstrap': { params: Record<string, never>; result: BootstrapPayload }
+  'tags.select': { params: { tag: string }; result: { activeTag: string } }
+  'sessions.meta': { params: { spaceId: string }; result: SessionMeta[] }
+  'sessions.tag': { params: { spaceId: string; sessionId: string; tags: string[]; title?: string }; result: SessionMeta }
+  'knowledge.list': { params: { spaceId: string }; result: KnowledgeDocSummary[] }
+  'knowledge.get': { params: { spaceId: string; id: string }; result: KnowledgeDoc }
+  'knowledge.import': { params: { spaceId: string; title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }; result: KnowledgeImportResult }
+  'knowledge.update': { params: { spaceId: string; id: string; patch: { title?: string; tags?: string[] } }; result: KnowledgeDoc }
+  'knowledge.delete': { params: { spaceId: string; id: string }; result: { ok: true } }
+  'knowledge.generateQuestions': { params: { spaceId: string; id: string }; result: { questions: number; nodes: number; warnings: string[] } }
+  'knowledge.generateHandout': { params: { spaceId: string; tag?: string; title?: string }; result: KnowledgeDoc }
+  'knowledge.search': { params: { spaceId: string; query: string; tag?: string; limit?: number }; result: KnowledgeSearchHit[] }
   'spaces.create': { params: { name: string; subjectTags?: string[]; description?: string; color?: string }; result: Space }
   'spaces.update': { params: { id: string; patch: Partial<Pick<Space, 'name' | 'subjectTags' | 'color' | 'description' | 'icon'>> }; result: Space }
   'spaces.delete': { params: { id: string }; result: { ok: true } }

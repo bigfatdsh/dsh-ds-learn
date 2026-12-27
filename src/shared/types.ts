@@ -54,6 +54,8 @@ export interface AnswerSpec {
 
 export interface QuestionInput {
   spaceId: string
+  /** The DS Learn tutor session this question belongs to (undefined for standalone/library questions). */
+  sessionId?: string
   content: string
   type?: QuestionType
   options?: QuestionOption[]
@@ -93,6 +95,7 @@ export interface QuestionStats {
 export interface Question {
   id: string
   spaceId: string
+  sessionId?: string
   content: string
   type: QuestionType
   options: QuestionOption[]
@@ -170,6 +173,10 @@ export interface QuizConfig {
   knowledgeNodeIds?: string[]
   includeAiVariants?: boolean
   difficulty?: 'mixed' | 'easy' | 'medium' | 'hard'
+  /** Per-question-type quotas. When present, `count` must equal their sum. */
+  typeCounts?: Partial<Record<QuestionType, number>>
+  /** Tag scope the quiz was created in (informational; server-side active tag also applies). */
+  tag?: string
 }
 
 export interface QuizQuestionView {
@@ -532,6 +539,53 @@ export interface BootstrapPayload {
   aiAvailable: boolean
   today?: TodayPayload | null
   serverTime: ISODate
+  activeTag: string
+  tags: string[]
+}
+export interface SessionMeta {
+  sessionId: string
+  spaceId: string
+  title: string
+  tags: string[]
+  createdAt: ISODate
+  updatedAt: ISODate
+}
+export interface KnowledgeDocSummary {
+  id: string
+  spaceId: string
+  title: string
+  kind: 'file' | 'share' | 'text' | 'handout'
+  tags: string[]
+  source: Record<string, unknown>
+  chunkCount: number
+  createdAt: ISODate
+  updatedAt: ISODate
+}
+export interface KnowledgeDoc extends KnowledgeDocSummary {
+  text: string
+  meta?: Record<string, unknown>
+}
+export interface KnowledgeChunk {
+  id: string
+  docId: string
+  ordinal: number
+  heading?: string
+  text: string
+}
+export interface KnowledgeImportResult {
+  document: KnowledgeDoc
+  generatedQuestions: number
+  generatedNodes: number
+  warnings: string[]
+}
+export interface KnowledgeSearchHit {
+  docId: string
+  title: string
+  tags: string[]
+  ordinal: number
+  heading?: string
+  text: string
+  score: number
 }
 
 export interface ApiErrorShape {

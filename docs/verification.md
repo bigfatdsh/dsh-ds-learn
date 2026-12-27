@@ -80,3 +80,15 @@
 - 问题二：DSH 对空白新会话传 `hideChrome: blank` 给 `conversation.session.header`，整个标题栏及 `header.actions` 都不渲染。修复：在 DSH 原生 `conversation.hero.options` 槽位注册 `ds-learn.hero-back`（order -20），复用同一过滤组件；空白新导师会话在 hero 行显示「学习工作台」，发送首条消息后标题栏的 `ds-learn.back` 接管。
 - 验证：tsc 0；36/36 测试通过（返回按钮断言改为 header + hero options、preset/known 过滤、useSessions 读取）；`node scripts/build.mjs` 10:25:05 构建（client.js 1169 KiB / index.js 5099 KiB / tools.js 20 KiB）；`scripts/check.mjs` 44 项通过；重新安装返回 `restart-required/unmanaged-plugin`。
 - Live Slots：`conversation.session.header.actions` 中 `ds-learn-client / ds-learn.back / order -20 / active`；`conversation.hero.options` 中 `ds-learn-client / ds-learn.hero-back / order -20 / active`。真实页面点击仍待用户刷新/重启 DSH 后验收（本会话不操作前台 GUI）。
+
+## v0.2.0 会话为单元 + 标签聚合 + 知识库 + 按题型组卷（2026-12-27）
+
+- 数据迁移 v2（增量）：`questions.session_id`；新增 `session_meta`、`knowledge_docs`、`knowledge_chunks`。`LearnStore.consolidateSingleLibrary()` 在 bootstrap 时把旧学习区数据按 `space_id` 合并到当前激活的学习库（若当前激活存在，否则第一个）；`session_meta` 一并迁移；旧 DSH 工作区不在 DS Learn 界面显示。代码层所有读写改为「一个学习库 + 会话标签范围」。
+- 会话标签：`sessions.tag` / `sessions.meta` / `tags.select`；顶栏「学习范围」和「会话标签」弹窗；新会话继承当前标签；`listQuestions`/`listNodes`/`masterySnapshot`/`getToday`/`getReport`/`getGraphPayload`/`listQuizzes`/`selectQuizQuestions` 应用全局 activeTag 范围。题目归属会话用 `session_id`，节点归属用既有 `session_ids`（`createQuestion` 将 `sessionId` 同步给知识点关联）；直接内容可用自身 `tags` 参与范围。
+- 知识库：`knowledge.import/list/get/update/delete/search/generateQuestions/generateHandout`；支持文件（DOCX/PDF/XLSX/CSV/MD/TXT/JSON ≤20MB）、DeepSeek 分享链接、粘贴文本；分块存储，带标签；`learn_search_knowledge` 工具按当前会话标签（再退回顶栏标签/全部）检索带出处的片段。
+- 自动分类与相似题：`analyzeImport` prompt 扩展为最多 6 道原题 + 4 道 `similarQuestions`，八种题型（single/multiple/true_false/fill/numeric/short/calculation/essay）；`generateKnowledgeQuestions` 将 AI 结果写入待确认题目与待确认节点/边；题库详情卡片新增「确认采用」。导入中心预览同样包含相似题。
+- 题型组卷：`QuizConfig.typeCounts/tag`；测验页 8 个题型数量输入（0–20，单型；总 1–60）；基础模式拒绝主观题，智能模式按题型缺口调用 `generateQuizVariants(typePlan)`，事务内校验每型配额；不足时错误信息列出缺口，不替换题型；`quizzes.list` 按 activeTag 的 config.tag 过滤。
+- 讲义：`generateHandout` AI 方法 + `knowledge.generateHandout` 汇总当前标签下知识库（排除已生成讲义）、知识树节点、最多 8 道例题，输出 Markdown+LaTeX，存为 `kind='handout'` 知识文档（可查看/下载/删除，可被后续检索），带 AI 任务记录与每日预算。
+- 测试：`test/features.test.mjs` 4 项新测试（两数学会话聚合/物理隔离、旧学习区合并、题型配额/基础模式拒绝/缺口提示、mock AI 的知识库导入→自动出题→检索→讲义全链路）；原有测试更新断言。最终：tsc 0 错误；40/40 通过；`node scripts/build.mjs` 成功（client.js 1224 KiB / index.js 5132 KiB / tools.js 22 KiB）；`scripts/check.mjs` 44 项通过。
+- 迁移演练：复制真实 `learn.sqlite` 到临时文件运行 `LearnStore` + `consolidateSingleLibrary()`，真实库 user_version=2、2 个旧学习区合并为 1 个，0 题目/0 节点保留完整，`questions.session_id` 列存在；未修改真实库副本之外的任何数据。
+- 安装：`plugin_manager remove_bundle` → `install_bundle`（本地链接）成功，version 0.2.0，返回 `restart-required/unmanaged-plugin`。本轮不操作前台 GUI；真实模型下的导入分类、讲义生成与 UI 点击需用户刷新/重启 DSH 后用真实 DSH 账号验收（自动化测试用 mock AI 走通代码路径）。

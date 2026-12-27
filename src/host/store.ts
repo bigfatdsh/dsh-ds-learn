@@ -5,6 +5,7 @@ import type {
   KnowledgeNode, KnowledgeNodeInput, MasteryEvidence, MasteryView, NodeDetail, NodeKind, Question, QuestionInput,
   QuestionOption, QuestionStats, QuestionType, Quiz, QuizConfig, QuizMode, QuizQuestionView, QuizReport,
   QuizResultItem, QuizSubmission, QuizStatus, ReportPayload, Settings, SourceRef, Space, TodayPayload, WrongState,
+  SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeChunk, KnowledgeSearchHit,
 } from '../shared/types.ts'
 import { coerceSettings, SETTINGS_KEYS } from '../shared/defaults.ts'
 import { deriveWrongState, gradeObjective, isAutoGradable, normalizeAnswerText, normalizeChoice, parseBoolean } from '../shared/grading.ts'
@@ -28,6 +29,37 @@ export class LearnError extends Error {
 }
 
 type Row = Record<string, any>
+const QUESTION_TYPE_ORDER: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
+
+/** Split reference documents into paragraph-aligned chunks for retrieval and handout context. */
+function chunkKnowledgeText(text: string, maxChars = 1400): Array<{ heading: string; text: string }> {
+  const paragraphs = String(text ?? '').replace(/\r\n/g, '\n').split(/\n{2,}/).map(p => p.trim()).filter(Boolean)
+  const out: Array<{ heading: string; text: string }> = []
+  let buf: string[] = []
+  let size = 0
+  let heading = ''
+  const flush = () => {
+    if (buf.length === 0) return
+    out.push({ heading, text: buf.join('\n\n') })
+    buf = []; size = 0
+  }
+  for (const para of paragraphs) {
+    const m = /^#{1,6}\s+(.+)$/.exec(para.split('\n')[0] ?? '')
+    if (m) {
+      flush()
+      heading = m[1]!.replace(/^#+\s*/, '').trim().slice(0, 120)
+    }
+    if (para.length > maxChars) {
+      flush()
+      for (let i = 0; i < para.length; i += maxChars) out.push({ heading, text: para.slice(i, i + maxChars) })
+      continue
+    }
+    if (size + para.length > maxChars) flush()
+    buf.push(para); size += para.length + 2
+  }
+  flush()
+  return out.length > 0 ? out : [{ heading: '', text: String(text ?? '').slice(0, maxChars) }]
+}
 /** Shared by saveDraft/getQuiz/listQuizzes/expiry/submit so a late write can never slip between different grace windows. */
 const QUIZ_GRACE_MS = 1500
 
@@ -257,11 +289,176 @@ export class LearnStore {
     return next
   }
 
+  // ── active tag & session metadata (conversation-first library) ───────────
+
+  getActiveTag(): string {
+    const row = this.one<Row>('SELECT value FROM settings WHERE key=?', 'activeTag')
+    return row ? String(json(row.value, '') ?? '') : ''
+  }
+
+  setActiveTag(tag: string): string {
+    const clean = normalizeTags([tag])[0] ?? ''
+    this.run("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", 'activeTag', JSON.stringify(clean))
+    return clean
+  }
+
+  listAllTags(spaceId: string): string[] {
+    const out = new Set<string>()
+    for (const r of this.all<Row>('SELECT tags FROM session_meta WHERE space_id=?', spaceId)) for (const t of json<string[]>(r.tags, [])) out.add(t)
+    for (const r of this.all<Row>('SELECT tags FROM knowledge_docs WHERE space_id=?', spaceId)) for (const t of json<string[]>(r.tags, [])) out.add(t)
+    const active = this.getActiveTag()
+    if (active) out.add(active)
+    return [...out].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  }
+
+  sessionIdsForTag(spaceId: string, tag: string): Set<string> {
+    const out = new Set<string>()
+    if (!tag) return out
+    for (const r of this.all<Row>('SELECT session_id, tags FROM session_meta WHERE space_id=?', spaceId)) {
+      if (json<string[]>(r.tags, []).includes(tag)) out.add(String(r.session_id))
+    }
+    return out
+  }
+
+  getSessionTags(spaceId: string, sessionId: string): string[] {
+    const r = this.one<Row>('SELECT tags FROM session_meta WHERE space_id=? AND session_id=?', spaceId, sessionId)
+    return r ? json<string[]>(r.tags, []) : []
+  }
+
+  listSessionMeta(spaceId: string): SessionMeta[] {
+    this.getSpace(spaceId)
+    return this.all<Row>('SELECT * FROM session_meta WHERE space_id=? ORDER BY updated_at DESC', spaceId).map(r => this.sessionMetaFromRow(r))
+  }
+
+  private sessionMetaFromRow(r: Row): SessionMeta {
+    return { sessionId: r.session_id, spaceId: r.space_id, title: r.title, tags: json<string[]>(r.tags, []), createdAt: r.created_at, updatedAt: r.updated_at }
+  }
+
+  tagSession(spaceId: string, sessionId: string, tags: unknown, title?: string): SessionMeta {
+    this.getSpace(spaceId)
+    const id = String(sessionId ?? '').trim()
+    if (!id) throw new LearnError('BAD_REQUEST', '缺少会话 id。')
+    const now = nowIso()
+    const existing = this.one<Row>('SELECT * FROM session_meta WHERE session_id=?', id)
+    const clean = normalizeTags(tags).slice(0, 24)
+    const nextTitle = String(title ?? existing?.title ?? '').trim() || '学习会话'
+    if (existing) {
+      this.run('UPDATE session_meta SET title=?, tags=?, space_id=?, updated_at=? WHERE session_id=?', nextTitle, JSON.stringify(clean), spaceId, now, id)
+    } else {
+      this.run('INSERT INTO session_meta(session_id, space_id, title, tags, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)', id, spaceId, nextTitle, JSON.stringify(clean), now, now)
+    }
+    return this.sessionMetaFromRow(this.one<Row>('SELECT * FROM session_meta WHERE session_id=?', id)!)
+  }
+
+  // ── knowledge base documents (model reference corpus) ────────────────────
+
+  private knowledgeSummaryFromRow(r: Row, chunkCount: number): KnowledgeDocSummary {
+    return {
+      id: r.id, spaceId: r.space_id, title: r.title, kind: r.kind, tags: json<string[]>(r.tags, []),
+      source: json<Record<string, unknown>>(r.source, {}), chunkCount, createdAt: r.created_at, updatedAt: r.updated_at,
+    }
+  }
+
+  listKnowledgeDocs(spaceId: string, tagOverride?: string): KnowledgeDocSummary[] {
+    this.getSpace(spaceId)
+    const active = tagOverride !== undefined ? tagOverride : this.getActiveTag()
+    const rows = this.all<Row>('SELECT d.*, (SELECT COUNT(*) FROM knowledge_chunks c WHERE c.doc_id=d.id) AS chunk_count FROM knowledge_docs d WHERE d.space_id=? ORDER BY d.updated_at DESC', spaceId)
+    const docs = rows.map(r => this.knowledgeSummaryFromRow(r, Number(r.chunk_count) || 0))
+    return active ? docs.filter(d => d.tags.includes(active)) : docs
+  }
+
+  getKnowledgeDoc(spaceId: string, id: string): KnowledgeDoc {
+    const r = this.one<Row>('SELECT d.*, (SELECT COUNT(*) FROM knowledge_chunks c WHERE c.doc_id=d.id) AS chunk_count FROM knowledge_docs d WHERE d.id=? AND d.space_id=?', id, spaceId)
+    if (!r) throw new LearnError('KNOWLEDGE_NOT_FOUND', '资料不存在。')
+    return { ...this.knowledgeSummaryFromRow(r, Number(r.chunk_count) || 0), text: r.text, meta: json<Record<string, unknown>>(r.meta, {}) }
+  }
+
+  createKnowledgeDoc(input: { spaceId: string; title: string; kind: KnowledgeDoc['kind']; tags?: unknown; source?: unknown; text: string; meta?: unknown }): KnowledgeDoc {
+    this.getSpace(input.spaceId)
+    const title = String(input.title ?? '').trim() || '未命名资料'
+    const text = String(input.text ?? '')
+    if (!text.trim()) throw new LearnError('EMPTY_TEXT', '资料内容为空。')
+    const id = `kn_${randomUUID()}`
+    const now = nowIso()
+    const chunks = chunkKnowledgeText(text)
+    this.tx(() => {
+      this.run(
+        `INSERT INTO knowledge_docs(id, space_id, title, kind, tags, source, text, meta, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, input.spaceId, title, input.kind, JSON.stringify(normalizeTags(input.tags)), JSON.stringify(input.source ?? {}), text, JSON.stringify(input.meta ?? {}), now, now,
+      )
+      chunks.forEach((c, i) => this.run('INSERT INTO knowledge_chunks(id, doc_id, ordinal, heading, text) VALUES(?, ?, ?, ?, ?)', `kc_${randomUUID()}`, id, i, c.heading, c.text))
+    })
+    return this.getKnowledgeDoc(input.spaceId, id)
+  }
+
+  updateKnowledgeDoc(spaceId: string, id: string, patch: { title?: string; tags?: unknown }): KnowledgeDoc {
+    const existing = this.getKnowledgeDoc(spaceId, id)
+    const title = patch.title !== undefined ? (String(patch.title).trim() || existing.title) : existing.title
+    const tags = patch.tags !== undefined ? normalizeTags(patch.tags) : existing.tags
+    this.run('UPDATE knowledge_docs SET title=?, tags=?, updated_at=? WHERE id=? AND space_id=?', title, JSON.stringify(tags), nowIso(), id, spaceId)
+    return this.getKnowledgeDoc(spaceId, id)
+  }
+
+  deleteKnowledgeDoc(spaceId: string, id: string): void {
+    this.getKnowledgeDoc(spaceId, id)
+    this.run('DELETE FROM knowledge_docs WHERE id=? AND space_id=?', id, spaceId)
+  }
+
+  knowledgeChunks(spaceId: string, tagOverride?: string): Array<{ doc: KnowledgeDocSummary; chunks: KnowledgeChunk[] }> {
+    const docs = this.listKnowledgeDocs(spaceId, tagOverride)
+    return docs.map(d => ({
+      doc: d,
+      chunks: this.all<Row>('SELECT * FROM knowledge_chunks WHERE doc_id=? ORDER BY ordinal ASC', d.id).map(c => ({
+        id: c.id, docId: c.doc_id, ordinal: Number(c.ordinal), heading: c.heading || undefined, text: c.text,
+      })),
+    }))
+  }
+
+  searchKnowledge(spaceId: string, query: string, tags?: string[], limit = 5): KnowledgeSearchHit[] {
+    const terms = String(query ?? '').toLowerCase().split(/\s+/).map(s => s.trim()).filter(Boolean).slice(0, 8)
+    if (terms.length === 0) return []
+    const docs = this.listKnowledgeDocs(spaceId, '')
+    const allowedDocs = tags && tags.length > 0 ? docs.filter(d => d.tags.some(t => tags.includes(t))) : docs
+    const hits: KnowledgeSearchHit[] = []
+    for (const d of allowedDocs) {
+      for (const c of this.all<Row>('SELECT * FROM knowledge_chunks WHERE doc_id=? ORDER BY ordinal ASC', d.id)) {
+        const hay = `${d.title}\n${c.heading ?? ''}\n${c.text}`.toLowerCase()
+        let score = 0
+        for (const term of terms) {
+          const occurrences = hay.split(term).length - 1
+          if (occurrences > 0) score += occurrences * (term.length >= 2 ? 2 : 1)
+        }
+        if (score > 0) hits.push({ docId: d.id, title: d.title, tags: d.tags, ordinal: Number(c.ordinal), heading: c.heading || undefined, text: String(c.text), score })
+      }
+    }
+    return hits.sort((a, b) => b.score - a.score).slice(0, clamp(limit, 1, 20))
+  }
+
   // ── spaces ────────────────────────────────────────────────────────────────
 
   listSpaces(): Space[] {
     const rows = this.all<Row>('SELECT * FROM spaces ORDER BY created_at ASC')
     return rows.map(row => this.spaceFromRow(row))
+  }
+
+  /** Conversation-first model: one internal library space. Re-home any legacy per-subject spaces' data. */
+  consolidateSingleLibrary(): Space {
+    let spaces = this.listSpaces()
+    if (spaces.length === 0) spaces = [this.ensureDefaultSpace()]
+    const preferredId = this.getSettings().activeSpaceId
+    const root = spaces.find(s => s.id === preferredId) ?? spaces[0]!
+    if (spaces.length > 1) {
+      this.tx(() => {
+        for (const table of ['questions', 'nodes', 'edges', 'attempts', 'quizzes', 'import_batches', 'ai_jobs', 'files', 'knowledge_docs', 'session_meta', 'audit']) {
+          this.run(`UPDATE ${table} SET space_id=? WHERE space_id<>?`, root.id, root.id)
+        }
+        for (const extra of spaces.filter(s => s.id !== root.id)) this.run('DELETE FROM spaces WHERE id=?', extra.id)
+        this.updateSettings({ activeSpaceId: root.id })
+      })
+    } else if (this.getSettings().activeSpaceId !== root.id) {
+      this.updateSettings({ activeSpaceId: root.id })
+    }
+    return this.getSpace(root.id)
   }
 
   private spaceFromRow(row: Row): Space {
@@ -413,6 +610,7 @@ export class LearnStore {
       autoGradable: bool(row.auto_gradable), createdAt: row.created_at, updatedAt: row.updated_at,
       version: Number(row.version),
     }
+    if (row.session_id) q.sessionId = row.session_id
     if (row.parent_question_id) q.parentQuestionId = row.parent_question_id
     if (stats) q.stats = stats
     return q
@@ -448,6 +646,11 @@ export class LearnStore {
     if (filters.tag) questions = questions.filter(q => q.tags.includes(filters.tag!))
     if (filters.type) questions = questions.filter(q => q.type === filters.type)
     if (filters.sourceKind) questions = questions.filter(q => q.source.kind === filters.sourceKind)
+    const activeTag = this.getActiveTag()
+    if (activeTag) {
+      const allowedSessions = this.sessionIdsForTag(spaceId, activeTag)
+      questions = questions.filter(q => q.tags.includes(activeTag) || Boolean(q.sessionId && allowedSessions.has(q.sessionId)))
+    }
     if (filters.search?.trim()) {
       const needle = filters.search.trim().toLowerCase()
       questions = questions.filter(q => [q.content, q.answerText, q.explanation, q.subject, ...q.tags, q.source.sessionTitle ?? '', q.source.fileName ?? '']
@@ -518,16 +721,17 @@ export class LearnStore {
     const difficulty = clampDifficulty(input.difficulty)
     this.tx(() => {
       this.run(
-        `INSERT INTO questions(id, space_id, content, type, options, answer, answer_text, explanation, subject, tags,
+        `INSERT INTO questions(id, space_id, session_id, content, type, options, answer, answer_text, explanation, subject, tags,
            difficulty, source, ai_generated, parent_question_id, fingerprint, status, auto_gradable, created_at, updated_at, version)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-        id, input.spaceId, n.content, n.type, JSON.stringify(n.options), JSON.stringify(n.answer), n.answerText,
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        id, input.spaceId, input.sessionId ?? null, n.content, n.type, JSON.stringify(n.options), JSON.stringify(n.answer), n.answerText,
         String(input.explanation ?? '').trim(), subject, JSON.stringify(tags), difficulty, JSON.stringify(source),
         aiGenerated ? 1 : 0, input.parentQuestionId ?? null, fp,
         input.status ?? (n.autoGradable || n.type === 'short' || n.type === 'essay' || n.type === 'calculation' ? 'active' : 'needs_review'),
         n.autoGradable ? 1 : 0, now, now,
       )
-      const nodeIds = this.resolveKnowledgeNodes(input.spaceId, input.knowledgeNodeIds, input.knowledgeTitles, source, aiGenerated)
+      const nodeSource: SourceRef = input.sessionId && !source.sessionId ? { ...source, sessionId: input.sessionId } : source
+      const nodeIds = this.resolveKnowledgeNodes(input.spaceId, input.knowledgeNodeIds, input.knowledgeTitles, nodeSource, aiGenerated)
       for (const nodeId of nodeIds) {
         this.run('INSERT OR IGNORE INTO question_nodes(question_id, node_id) VALUES(?, ?)', id, nodeId)
       }
@@ -553,6 +757,7 @@ export class LearnStore {
       source: patch.source ?? existing.source,
       aiGenerated: patch.aiGenerated ?? existing.aiGenerated,
       parentQuestionId: patch.parentQuestionId ?? existing.parentQuestionId,
+      sessionId: patch.sessionId ?? existing.sessionId,
       status: patch.status ?? existing.status,
     }
     const n = normalizeQuestionCore(mergedInput)
@@ -560,18 +765,19 @@ export class LearnStore {
     const now = nowIso()
     this.tx(() => {
       this.run(
-        `UPDATE questions SET content=?, type=?, options=?, answer=?, answer_text=?, explanation=?, subject=?, tags=?,
+        `UPDATE questions SET content=?, type=?, options=?, answer=?, answer_text=?, explanation=?, subject=?, tags=?, session_id=?,
            difficulty=?, source=?, ai_generated=?, parent_question_id=?, fingerprint=?, status=?, auto_gradable=?,
            updated_at=?, version=version+1 WHERE id=? AND space_id=?`,
         n.content, n.type, JSON.stringify(n.options), JSON.stringify(n.answer), n.answerText,
         String(mergedInput.explanation ?? '').trim(), String(mergedInput.subject ?? '').trim(),
-        JSON.stringify(normalizeTags(mergedInput.tags)), clampDifficulty(mergedInput.difficulty),
+        JSON.stringify(normalizeTags(mergedInput.tags)), mergedInput.sessionId ?? null, clampDifficulty(mergedInput.difficulty),
         JSON.stringify(mergedInput.source ?? { kind: 'manual' }), mergedInput.aiGenerated ? 1 : 0,
         mergedInput.parentQuestionId ?? null, fp, mergedInput.status, n.autoGradable ? 1 : 0, now, id, spaceId,
       )
       if (patch.knowledgeNodeIds !== undefined || patch.knowledgeTitles !== undefined) {
         this.run('DELETE FROM question_nodes WHERE question_id=?', id)
-        const nodeIds = this.resolveKnowledgeNodes(spaceId, mergedInput.knowledgeNodeIds, mergedInput.knowledgeTitles, mergedInput.source, Boolean(mergedInput.aiGenerated))
+        const nodeSource = mergedInput.sessionId && !mergedInput.source?.sessionId ? { ...(mergedInput.source ?? { kind: 'manual' }), sessionId: mergedInput.sessionId } : mergedInput.source
+        const nodeIds = this.resolveKnowledgeNodes(spaceId, mergedInput.knowledgeNodeIds, mergedInput.knowledgeTitles, nodeSource, Boolean(mergedInput.aiGenerated))
         for (const nodeId of nodeIds) this.run('INSERT OR IGNORE INTO question_nodes(question_id, node_id) VALUES(?, ?)', id, nodeId)
       }
     })
@@ -628,7 +834,22 @@ export class LearnStore {
 
   listNodes(spaceId: string): KnowledgeNode[] {
     this.getSpace(spaceId)
-    return this.all<Row>('SELECT * FROM nodes WHERE space_id=? ORDER BY created_at ASC', spaceId).map(r => this.nodeFromRow(r))
+    const nodes = this.all<Row>('SELECT * FROM nodes WHERE space_id=? ORDER BY created_at ASC', spaceId).map(r => this.nodeFromRow(r))
+    const activeTag = this.getActiveTag()
+    if (!activeTag) return nodes
+    const allowedSessions = this.sessionIdsForTag(spaceId, activeTag)
+    const byId = new Map(nodes.map(n => [n.id, n]))
+    const keep = new Set<string>()
+    for (const n of nodes) {
+      if (n.tags.includes(activeTag) || n.sessionIds.some(id => allowedSessions.has(id))) keep.add(n.id)
+    }
+    // Keep ancestors so parent links of in-scope nodes still resolve in the graph.
+    for (const id of [...keep]) {
+      let cur = byId.get(id)?.parentId
+      let guard = 0
+      while (cur && guard++ < 64) { keep.add(cur); cur = byId.get(cur)?.parentId }
+    }
+    return nodes.filter(n => keep.has(n.id))
   }
 
   getNode(spaceId: string, nodeId: string): KnowledgeNode {
@@ -792,7 +1013,8 @@ export class LearnStore {
   } {
     const nodes = this.listNodes(spaceId)
     const questions = this.listQuestions(spaceId, { limit: 100000 } as QuestionListFilters).items
-    const attempts = this.allAttempts(spaceId)
+    const qids = new Set(questions.map(q => q.id))
+    const attempts = this.allAttempts(spaceId).filter(a => qids.has(a.questionId))
     const wrongStates = wrongStatesByQuestion(attempts)
     const settings = this.getSettings()
     const views = computeMastery({
@@ -842,6 +1064,8 @@ export class LearnStore {
     if (!opts.includePending) {
       // Pending proposals are shown in the editor, not silently mixed into the confirmed graph.
     }
+    const visibleNodeIds = new Set(nodes.map(n => n.id))
+    edges = edges.filter(e => visibleNodeIds.has(e.from) && visibleNodeIds.has(e.to))
     const sessionsMap = new Map<string, { id: string; title: string; updatedAt?: string; source: 'dsh' | 'deepseek' | 'learn' }>()
     for (const n of nodes) for (const sid of n.sessionIds) if (!sessionsMap.has(sid)) sessionsMap.set(sid, { id: sid, title: `会话 ${sid.slice(0, 8)}`, source: 'dsh' })
     for (const q of snap.questions) if (q.source.sessionId) sessionsMap.set(q.source.sessionId, { id: q.source.sessionId, title: q.source.sessionTitle ?? `会话 ${q.source.sessionId.slice(0, 8)}`, updatedAt: q.source.at, source: 'dsh' })
@@ -939,6 +1163,19 @@ export class LearnStore {
         ;[a[i], a[j]] = [a[j]!, a[i]!]
       }
       return a
+    }
+    if (config.typeCounts && typeof config.typeCounts === 'object') {
+      const chosen: Question[] = []
+      for (const type of QUESTION_TYPE_ORDER) {
+        const quota = Math.max(0, Math.min(30, Math.trunc(Number(config.typeCounts[type]) || 0)))
+        if (quota <= 0) continue
+        const typePool = pool.filter(q => q.type === type && !excluded.has(q.id))
+        const ordered = config.wrongFirst
+          ? [...shuffle(typePool.filter(q => q.stats?.wrong.unresolved)), ...shuffle(typePool.filter(q => !q.stats?.wrong.unresolved))]
+          : shuffle(typePool)
+        chosen.push(...ordered.slice(0, quota))
+      }
+      return chosen.slice(0, count)
     }
     if (config.wrongFirst) {
       const wrong = shuffle(pool.filter(q => q.stats?.wrong.unresolved))
@@ -1246,7 +1483,10 @@ export class LearnStore {
       }
     }
     if (finalized) rows = this.all<Row>('SELECT * FROM quizzes WHERE space_id=? ORDER BY created_at DESC LIMIT ?', spaceId, clamp(limit, 1, 100))
-    return rows.map(r => this.quizFromRow(r))
+    let quizzes = rows.map(r => this.quizFromRow(r))
+    const activeTag = this.getActiveTag()
+    if (activeTag) quizzes = quizzes.filter(q => q.config?.tag === activeTag)
+    return quizzes.slice(0, limit)
   }
 
   listAttemptsByQuiz(spaceId: string, quizId: string): Attempt[] {

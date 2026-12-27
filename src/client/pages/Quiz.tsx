@@ -19,7 +19,7 @@ type ResultStatus = 'pending' | 'correct' | 'wrong'
 
 interface SetupForm {
   subject: string
-  countText: string
+  typeCounts: Record<QuestionType, string>
   timeText: string
   mode: QuizMode
   wrongFirst: boolean
@@ -30,12 +30,57 @@ interface SetupForm {
 const ALL_SUBJECTS_LABEL = '综合（全部）'
 const MAX_QUIZ_COUNT = 30
 const MAX_TIME_MIN = 120
+const MAX_PER_TYPE = 20
 const MAX_IMAGES = 4
 const DRAFT_DELAY_MS = 900
 
 const TYPE_LABEL: Record<QuestionType, string> = {
   single: '单选题', multiple: '多选题', true_false: '判断题', fill: '填空题', numeric: '数值题',
   short: '简答题', calculation: '计算题', essay: '论述题',
+}
+const QUIZ_TYPE_META: Array<{ type: QuestionType; label: string; objective: boolean; hint: string }> = [
+  { type: 'single', label: '单选题', objective: true, hint: '4 选 1' },
+  { type: 'multiple', label: '多选题', objective: true, hint: '至少 2 个正确项' },
+  { type: 'true_false', label: '判断题', objective: true, hint: '对 / 错' },
+  { type: 'fill', label: '填空题', objective: true, hint: '文本答案' },
+  { type: 'numeric', label: '数值题', objective: true, hint: '带容差数值' },
+  { type: 'short', label: '简答题', objective: false, hint: 'AI 批改' },
+  { type: 'calculation', label: '计算题', objective: false, hint: 'AI 批改' },
+  { type: 'essay', label: '论述题', objective: false, hint: 'AI 批改' },
+]
+const OBJECTIVE_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
+
+function emptyTypeCounts(): Record<QuestionType, string> {
+  return { single: '', multiple: '', true_false: '', fill: '', numeric: '', short: '', calculation: '', essay: '' }
+}
+
+/** A small default mix of auto-gradable types when a total count is supplied without typeCounts. */
+function mixFromTotal(total: number): Record<QuestionType, string> {
+  const out = emptyTypeCounts()
+  const order = OBJECTIVE_TYPES
+  const n = clampInt(total, 1, 60, 5)
+  for (let i = 0; i < n; i++) {
+    const t = order[i % order.length]!
+    out[t] = String(Number(out[t] || 0) + 1)
+  }
+  return out
+}
+
+function readTypeCounts(raw: Record<QuestionType, string>): { counts: Partial<Record<QuestionType, number>>; total: number; error: string | null } {
+  const counts: Partial<Record<QuestionType, number>> = {}
+  let total = 0
+  for (const meta of QUIZ_TYPE_META) {
+    const text = String(raw[meta.type] ?? '').trim()
+    const n = text === '' ? 0 : Number(text)
+    if (!Number.isInteger(n) || n < 0 || n > MAX_PER_TYPE) {
+      return { counts: {}, total: 0, error: `${meta.label}数量需为 0–${MAX_PER_TYPE} 的整数。` }
+    }
+    if (n > 0) counts[meta.type] = n
+    total += n
+  }
+  if (total < 1) return { counts, total, error: '至少为一个题型选择 1 道题。' }
+  if (total > 60) return { counts, total, error: '总题量不能超过 60 道。' }
+  return { counts, total, error: null }
 }
 
 const DIFFICULTY_OPTIONS: Array<{ value: Difficulty; label: string }> = [
@@ -120,7 +165,7 @@ function makeDefaultForm(space: Space, settings: Settings, aiAvailable: boolean)
   const minutes = clampInt(Math.round(seconds / 60), 0, MAX_TIME_MIN, 0)
   return {
     subject: '',
-    countText: String(count),
+    typeCounts: mixFromTotal(count),
     timeText: String(minutes),
     mode: 'basic',
     wrongFirst: true,
@@ -130,15 +175,21 @@ function makeDefaultForm(space: Space, settings: Settings, aiAvailable: boolean)
 }
 
 function applyPrefill(previous: SetupForm, prefill: Partial<QuizConfig>, aiAvailable: boolean): SetupForm {
-  const next: SetupForm = { ...previous }
+  const next: SetupForm = { ...previous, typeCounts: { ...previous.typeCounts } }
   if (typeof prefill.subject === 'string') next.subject = prefill.subject.trim()
-  if (typeof prefill.count === 'number' && Number.isFinite(prefill.count)) {
-    next.countText = String(clampInt(prefill.count, 1, MAX_QUIZ_COUNT, parseCount(previous.countText) ?? 5))
+  if (prefill.typeCounts && typeof prefill.typeCounts === 'object') {
+    for (const meta of QUIZ_TYPE_META) {
+      const raw = (prefill.typeCounts as any)[meta.type]
+      if (raw !== undefined) next.typeCounts[meta.type] = String(clampInt(Number(raw) || 0, 0, MAX_PER_TYPE, 0))
+    }
+  } else if (typeof prefill.count === 'number' && Number.isFinite(prefill.count)) {
+    next.typeCounts = mixFromTotal(prefill.count)
   }
   if (typeof prefill.timeLimitSec === 'number' && Number.isFinite(prefill.timeLimitSec)) {
     next.timeText = String(clampInt(Math.round(prefill.timeLimitSec / 60), 0, MAX_TIME_MIN, parseMinutes(previous.timeText) ?? 0))
   }
   if (prefill.mode === 'basic' || prefill.mode === 'smart') next.mode = prefill.mode
+  if (next.mode === 'basic') for (const meta of QUIZ_TYPE_META) if (!meta.objective) next.typeCounts[meta.type] = ''
   if (typeof prefill.wrongFirst === 'boolean') next.wrongFirst = prefill.wrongFirst
   if (typeof prefill.includeAiVariants === 'boolean') {
     next.includeAiVariants = aiAvailable ? prefill.includeAiVariants : false
@@ -600,9 +651,12 @@ function SetupView({
   const { navigate, reducedMotion } = useDsl()
   const rootRef = React.useRef<HTMLDivElement>(null)
   const errorRef = React.useRef<HTMLDivElement>(null)
-  const count = parseCount(form.countText)
+  const parsedTypes = readTypeCounts(form.typeCounts)
+  const count = parsedTypes.error ? null : parsedTypes.total
+  const hasSubjectiveInBasic = form.mode === 'basic' && QUIZ_TYPE_META.some(meta => !meta.objective && (parsedTypes.counts[meta.type] ?? 0) > 0)
+  const countError = parsedTypes.error ?? (hasSubjectiveInBasic ? '基础做题只支持单选、多选、判断、填空、数值；请把简答/计算/论述设为 0，或切换到智能做题。' : null)
   const minutes = parseMinutes(form.timeText)
-  const valid = count !== null && minutes !== null
+  const valid = count !== null && minutes !== null && !countError
   const subjectOptions = React.useMemo(
     () => mergeSubjects(subjects, form.subject ? [form.subject] : []),
     [subjects, form.subject],
@@ -634,9 +688,12 @@ function SetupView({
     setForm(previous => ({ ...previous, [key]: value }))
   }
 
-  function stepCount(delta: number): void {
-    const base = count ?? 5
-    update('countText', String(Math.max(1, Math.min(MAX_QUIZ_COUNT, base + delta))))
+  function setMode(mode: QuizMode): void {
+    setForm(previous => {
+      const typeCounts = { ...previous.typeCounts }
+      if (mode === 'basic') for (const meta of QUIZ_TYPE_META) if (!meta.objective) typeCounts[meta.type] = ''
+      return { ...previous, mode, typeCounts }
+    })
   }
 
   function handleStart(): void {
@@ -644,6 +701,9 @@ function SetupView({
     onStart({
       subject: form.subject.trim() || undefined,
       count: count!,
+      typeCounts: form.mode === 'basic'
+        ? Object.fromEntries(Object.entries(parsedTypes.counts).filter(([type]) => OBJECTIVE_TYPES.includes(type as QuestionType))) as Partial<Record<QuestionType, number>>
+        : parsedTypes.counts,
       timeLimitSec: minutes! * 60,
       mode: form.mode,
       wrongFirst: form.wrongFirst,
@@ -652,7 +712,6 @@ function SetupView({
     })
   }
 
-  const countError = count === null ? (form.countText.trim() ? `题量需为 1–${MAX_QUIZ_COUNT} 的整数。` : '请输入题量。') : null
   const timeError = minutes === null ? (form.timeText.trim() ? `限时需为 0–${MAX_TIME_MIN} 的整数分钟。` : '请输入限时分钟数，0 表示不限时。') : null
   const summarySubject = form.subject.trim() || ALL_SUBJECTS_LABEL
   const summaryTime = minutes === null ? '待确认' : minutes === 0 ? '不限时' : `${minutes} 分钟`
@@ -768,31 +827,36 @@ function SetupView({
               </Field>
             </div>
 
+            <Field label="题型与数量" hint={`每个题型 0–${MAX_PER_TYPE} 题，合计 1–60 题；在下方逐类选择题型数量。`} error={countError} className="dsl-quiz-type-field">
+              <div className="dsl-quiz-type-grid" role="group" aria-label="按题型选择题量">
+                {QUIZ_TYPE_META.map(meta => {
+                  const locked = form.mode === 'basic' && !meta.objective
+                  return (
+                    <label key={meta.type} className={cx('dsl-quiz-type-cell', (creating || locked) && 'is-disabled', locked && 'is-locked')} title={locked ? '主观题需要切换到智能做题' : meta.hint}>
+                      <span className="dsl-quiz-type-copy">
+                        <span className="dsl-quiz-type-name">{meta.label}</span>
+                        <small>{meta.hint}{locked ? ' · 仅智能' : ''}</small>
+                      </span>
+                      <input
+                        className="dsl-input dsl-quiz-type-input"
+                        type="number"
+                        min={0}
+                        max={MAX_PER_TYPE}
+                        step={1}
+                        inputMode="numeric"
+                        value={form.typeCounts[meta.type]}
+                        placeholder="0"
+                        aria-label={`${meta.label}数量`}
+                        disabled={creating || locked}
+                        onChange={event => setForm(prev => ({ ...prev, typeCounts: { ...prev.typeCounts, [meta.type]: event.target.value } }))}
+                      />
+                    </label>
+                  )
+                })}
+              </div>
+              <div className="dsl-quiz-type-total">合计 <strong>{count ?? 0}</strong> 题{form.mode === 'basic' ? ' · 基础模式只支持客观题' : ' · 智能模式可用主观题，缺题时按题型由 AI 补变式'}</div>
+            </Field>
             <div className="dsl-quiz-form-row">
-              <Field label="题量" htmlFor="dsl-quiz-count" hint={`1–${MAX_QUIZ_COUNT} 题，可按当前节奏调整。`} error={countError}>
-                <div className={cx('dsl-quiz-stepper', countError && 'has-error')}>
-                  <button type="button" className="dsl-quiz-step-btn" aria-label="减少一题" onClick={() => stepCount(-1)} disabled={creating}>
-                    <span aria-hidden="true">−</span>
-                  </button>
-                  <input
-                    id="dsl-quiz-count"
-                    className="dsl-quiz-step-input"
-                    type="number"
-                    min={1}
-                    max={MAX_QUIZ_COUNT}
-                    step={1}
-                    inputMode="numeric"
-                    value={form.countText}
-                    onChange={event => update('countText', event.target.value)}
-                    disabled={creating}
-                    aria-invalid={countError ? true : undefined}
-                  />
-                  <button type="button" className="dsl-quiz-step-btn" aria-label="增加一题" onClick={() => stepCount(1)} disabled={creating}>
-                    <span aria-hidden="true">+</span>
-                  </button>
-                  <span className="dsl-quiz-step-unit">题</span>
-                </div>
-              </Field>
               <Field label="限时" htmlFor="dsl-quiz-time" hint="0 表示不限时；到时系统会自动交卷。" error={timeError}>
                 <div className="dsl-quiz-time-wrap">
                   <input
@@ -838,7 +902,7 @@ function SetupView({
                   role="radio"
                   aria-checked={form.mode === 'basic'}
                   className={cx('dsl-quiz-mode-card', form.mode === 'basic' && 'is-selected')}
-                  onClick={() => update('mode', 'basic')}
+                  onClick={() => setMode('basic')}
                   disabled={creating}
                 >
                   <span className="dsl-quiz-mode-top">
@@ -854,7 +918,7 @@ function SetupView({
                   role="radio"
                   aria-checked={form.mode === 'smart'}
                   className={cx('dsl-quiz-mode-card', form.mode === 'smart' && 'is-selected')}
-                  onClick={() => update('mode', 'smart')}
+                  onClick={() => setMode('smart')}
                   disabled={creating}
                 >
                   <span className="dsl-quiz-mode-top">
@@ -872,7 +936,7 @@ function SetupView({
               <InlineNotice
                 tone="warn"
                 icon="alert"
-                action={<Button variant="ghost" size="sm" onClick={() => update('mode', 'basic')}>改用基础做题</Button>}
+                action={<Button variant="ghost" size="sm" onClick={() => setMode('basic')}>改用基础做题</Button>}
               >
                 AI 当前不可用。仍可创建智能测验，但只会从题库抽题，不会生成变式；主观题会先标记为待批改，待 AI 恢复后再批改。
               </InlineNotice>

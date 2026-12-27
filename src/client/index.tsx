@@ -12,8 +12,10 @@ import { BankPage } from './pages/Bank.tsx'
 import { QuizPage } from './pages/Quiz.tsx'
 import { GraphPage } from './pages/Graph.tsx'
 import { ImportPage } from './pages/Import.tsx'
+import { KnowledgePage } from './pages/Knowledge.tsx'
 import { ReportsPage } from './pages/Reports.tsx'
 import { SettingsPage } from './pages/Settings.tsx'
+import type { SessionMeta } from '../shared/types.ts'
 
 // ── transport: DSH's authenticated same-origin fetch bridge ──────────────────
 const transport = async (method: string, params: any): Promise<any> => {
@@ -174,9 +176,11 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
   const mountedRef = React.useRef(true)
   const [creatingChat, setCreatingChat] = React.useState(false)
   const [moreOpen, setMoreOpen] = React.useState(false)
-  const [newSpaceOpen, setNewSpaceOpen] = React.useState(false)
-  const [newSpaceName, setNewSpaceName] = React.useState('')
-  const [creatingSpace, setCreatingSpace] = React.useState(false)
+  const [sessionManagerOpen, setSessionManagerOpen] = React.useState(false)
+  const [managerSessions, setManagerSessions] = React.useState<any[]>([])
+  const [sessionMetaMap, setSessionMetaMap] = React.useState<Record<string, SessionMeta>>({})
+  const [tagDrafts, setTagDrafts] = React.useState<Record<string, string>>({})
+  const [savingTagId, setSavingTagId] = React.useState('')
 
   const sessionsService = (() => { try { return ctx.get?.('sessions') ?? ctx.sessions } catch { return undefined } })()
   const workspacesService = (() => { try { return ctx.get?.('workspaces') ?? ctx.workspaces } catch { return undefined } })()
@@ -195,6 +199,61 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
       .filter((row: any) => !archived.has(row.id))
       .sort((a: any, b: any) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0))
   }, [sessionsService, workspacesService])
+
+  const buildManagerSessions = React.useCallback((): any[] => {
+    const s = sessionsService?.list?.getSnapshot?.()
+    const w = workspacesService?.list?.getSnapshot?.()
+    const learnWorkspaceSessionIds = new Set<string>()
+    for (const ws of (w?.items ?? []) as any[]) {
+      const marker = `${ws?.path ?? ws?.cwd ?? ws?.directory ?? ''} ${ws?.title ?? ''}`
+      if (marker.includes('/ds-learn/') || marker.includes('DS Learn') || marker.includes('DeepSeek Learn')) {
+        for (const id of (ws?.sessionIds ?? [])) learnWorkspaceSessionIds.add(String(id))
+      }
+    }
+    const archived = new Set<string>(w?.archivedSessionIds ?? [])
+    const rows = Object.values(s?.byId ?? {}).filter((row: any) => row?.id && !['subagent', 'side'].includes(row.origin) && !archived.has(row.id) && (
+      learnWorkspaceSessionIds.has(row.id) || tutorSessionIds.has(row.id) ||
+      row.projectionValues?.agentPreset === 'ds-learn-tutor' || row.agentPreset === 'ds-learn-tutor'
+    ))
+    rows.sort((a: any, b: any) => (Number(b.updatedAt) || Date.parse(String(b.updatedAt ?? '')) || 0) - (Number(a.updatedAt) || Date.parse(String(a.updatedAt ?? '')) || 0))
+    return rows
+  }, [sessionsService, workspacesService])
+
+  const openSessionManager = React.useCallback(async () => {
+    setSessionManagerOpen(true)
+    const rows = buildManagerSessions()
+    setManagerSessions(rows)
+    try {
+      const metas = await api.listSessionMeta(dslRef.current.activeSpace.id)
+      const map: Record<string, SessionMeta> = {}
+      for (const m of metas) map[m.sessionId] = m
+      setSessionMetaMap(map)
+      const drafts: Record<string, string> = {}
+      for (const row of rows) drafts[row.id] = (map[row.id]?.tags ?? []).join('，')
+      setTagDrafts(drafts)
+    } catch (error: any) {
+      dslRef.current.toast(error?.message ?? '读取会话标签失败。', 'error')
+    }
+  }, [buildManagerSessions])
+
+  const saveSessionTags = React.useCallback(async (row: any) => {
+    const id = String(row.id ?? '')
+    if (!id || savingTagId) return
+    const tags = String(tagDrafts[id] ?? '').split(/[,，]/).map(s => s.trim()).filter(Boolean)
+    const title = String(row.title ?? row.displayTitle ?? sessionMetaMap[id]?.title ?? '')
+    setSavingTagId(id)
+    try {
+      const meta = await api.tagSession(dslRef.current.activeSpace.id, id, tags, title)
+      setSessionMetaMap(prev => ({ ...prev, [id]: meta }))
+      setTagDrafts(prev => ({ ...prev, [id]: meta.tags.join('，') }))
+      await dslRef.current.refreshSpaces()
+      dslRef.current.toast('会话标签已保存，题库与知识树会按标签聚合。', 'success')
+    } catch (error: any) {
+      dslRef.current.toast(error?.message ?? '保存会话标签失败。', 'error')
+    } finally {
+      setSavingTagId('')
+    }
+  }, [savingTagId, tagDrafts, sessionMetaMap])
 
   React.useEffect(() => {
     mountedRef.current = true
@@ -272,10 +331,12 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
         chatSessionIdRef.current = target
         rememberTutorSession(activeAtStart, target)
         markTutorSession(target)
+        const title = `${cur.activeSpace.name} · 导师对话 ${new Date().toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })}`
+        const tags = intent.tags && intent.tags.length > 0 ? [...new Set(intent.tags)] : (cur.activeTag ? [cur.activeTag] : [])
+        void api.tagSession(activeAtStart, target, tags, title).catch(() => { /* tagging is best-effort; session still opens */ })
         uiWorkspace.openSession(target)
         try {
           const remote = ctx.get?.('remote') ?? ctx.remote
-          const title = `${cur.activeSpace.name} · 导师对话 ${new Date().toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })}`
           void Promise.resolve(remote?.session?.rename?.({ sessionId: target, title })).catch(() => {})
         } catch { /* default title is fine */ }
         return
@@ -302,12 +363,6 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
     try { ctx.layout?.selectPanel?.(null) } catch { /* layout unavailable */ }
   }, [ctx])
 
-  const switchSpace = async (id: string) => {
-    if (!id || id === dsl.activeSpace.id) return
-    chatSessionIdRef.current = null
-    await dsl.switchSpace(id)
-  }
-
   React.useEffect(() => {
     const launcher = (intent: NavIntent) => { void openChat(intent) }
     chatLauncher = launcher
@@ -322,6 +377,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
     { view: 'wrong', label: '错题库', icon: 'wrong' },
     { view: 'quiz', label: '测验', icon: 'quiz' },
     { view: 'import', label: '导入中心', icon: 'upload' },
+    { view: 'knowledge', label: '知识库', icon: 'book' },
     { view: 'reports', label: '学习报告', icon: 'report' },
     { view: 'settings', label: '设置', icon: 'settings' },
   ]
@@ -346,6 +402,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
       case 'quiz': return <QuizPage />
       case 'graph': return <GraphPage />
       case 'import': return <ImportPage />
+      case 'knowledge': return <KnowledgePage />
       case 'reports': return <ReportsPage />
       case 'settings': return <SettingsPage />
       default: return null
@@ -368,12 +425,14 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
                 </div>
               </div>
               <div className="dsl-shell-space">
-                <label htmlFor="dsl-shell-space" className="dsl-shell-space-label">学习区</label>
-                <select id="dsl-shell-space" className="dsl-space-select" aria-label="切换学习区（科目）" value={dsl.activeSpace.id}
-                  onChange={e => void switchSpace(e.target.value)}>
-                  {dsl.spaces.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                <label htmlFor="dsl-shell-space" className="dsl-shell-space-label">学习范围</label>
+                <select id="dsl-shell-space" className="dsl-space-select" aria-label="按会话标签筛选学习范围" value={dsl.activeTag}
+                  onChange={e => void dsl.selectTag(e.target.value)}>
+                  <option value="">全部会话与资料</option>
+                  {dsl.tags.map(t => <option key={t} value={t}>{t}</option>)}
+                  {dsl.activeTag && !dsl.tags.includes(dsl.activeTag) ? <option value={dsl.activeTag}>{dsl.activeTag}</option> : null}
                 </select>
-                <Button variant="secondary" size="sm" icon="plus" onClick={() => setNewSpaceOpen(true)} title="新建学习区（科目）">新建科目</Button>
+                <Button variant="secondary" size="sm" icon="edit" onClick={() => void openSessionManager()} title="给会话打标签并管理聚合范围">会话标签</Button>
               </div>
               <div className="dsl-shellbar-actions">
                 <Button variant="ghost" size="sm" icon="plus" onClick={() => void openChat({ newSession: true })}
@@ -397,16 +456,18 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
 
           <div className="dsl-mobile-top">
             <div className="dsl-mobile-brand"><BrandMark size={28} /><span className="dsl-mobile-brand-name">DS Learn</span></div>
-            <select className="dsl-space-select" aria-label="切换学习区（科目）" value={dsl.activeSpace.id}
-              onChange={e => void switchSpace(e.target.value)}>
-              {dsl.spaces.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            <select className="dsl-space-select" aria-label="按会话标签筛选学习范围" value={dsl.activeTag}
+              onChange={e => void dsl.selectTag(e.target.value)}>
+              <option value="">全部会话与资料</option>
+              {dsl.tags.map(t => <option key={t} value={t}>{t}</option>)}
             </select>
+            <IconButton icon="edit" label="会话标签" size="md" onClick={() => void openSessionManager()} />
             <IconButton icon="settings" label="设置" size="md" onClick={() => nav('settings')} />
           </div>
 
           <main className={`dsl-main ${view === 'graph' ? 'dsl-main--flush' : ''}`}>
-            <div key={`${view}:${dsl.activeSpace.id}`} className={`dsl-page ${view === 'graph' ? 'dsl-page--flush' : ''}`}>
-              <PageBoundary resetKey={`${view}:${dsl.activeSpace.id}:${dsl.refreshKey}`}>{page}</PageBoundary>
+            <div key={`${view}:${dsl.activeSpace.id}:${dsl.activeTag}`} className={`dsl-page ${view === 'graph' ? 'dsl-page--flush' : ''}`}>
+              <PageBoundary resetKey={`${view}:${dsl.activeSpace.id}:${dsl.activeTag}:${dsl.refreshKey}`}>{page}</PageBoundary>
             </div>
           </main>
 
@@ -437,44 +498,46 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
           <div className="dsl-sheet-list">
             {sheetItem('wrong', '错题库', 'wrong')}
             {sheetItem('import', '导入中心', 'upload')}
+            {sheetItem('knowledge', '知识库', 'book')}
             {sheetItem('reports', '学习报告', 'report')}
             {sheetItem('settings', '设置', 'settings')}
             <button type="button" className="dsl-sheet-item" onClick={() => { setMoreOpen(false); nav('chat', { newSession: true }) }}><Icon name="plus" size={17} /><span>新导师对话</span></button>
             <button type="button" className="dsl-sheet-item" onClick={() => { setMoreOpen(false); exitLearn() }}><Icon name="logout" size={17} /><span>返回 DSH</span></button>
           </div>
-          <p className="dsl-caption dsl-mt-12">一个学习区就是一个科目；模型与思考等级在导师会话输入栏中调整。</p>
+          <p className="dsl-caption dsl-mt-12">学习范围按会话标签聚合：同一标签下的多个会话共享题库、错题与知识树；模型与思考等级在导师会话输入栏中调整。</p>
         </div>
       </Modal>
 
-      <Modal open={newSpaceOpen} onClose={() => { if (!creatingSpace) setNewSpaceOpen(false) }} title="新建学习区（科目）" icon="graduation"
-        description="一个学习区就是一个科目，例如数学、英语、物理；每个学习区独立保存题库、错题、知识树、测验和导入记录。"
-        footer={<>
-          <Button onClick={() => setNewSpaceOpen(false)} disabled={creatingSpace}>取消</Button>
-          <Button variant="primary" loading={creatingSpace} disabled={!newSpaceName.trim()} onClick={async () => {
-            if (!newSpaceName.trim() || creatingSpace) return
-            setCreatingSpace(true)
-            try {
-              const space = await dsl.createSpace(newSpaceName.trim(), [])
-              setNewSpaceOpen(false); setNewSpaceName('')
-              dsl.toast(`已创建学习区「${space.name}」`, 'success')
-            } catch (error: any) {
-              dsl.toast(error?.message ?? '创建学习区失败。', 'error')
-            } finally { setCreatingSpace(false) }
-          }}>创建学习区</Button>
-        </>}>
+      <Modal open={sessionManagerOpen} onClose={() => setSessionManagerOpen(false)} title="会话标签" icon="book" size="md"
+        description="会话是学习单元。给会话打上标签（例如：数学、高数），多个会话的题目、错题和知识树会在同一标签视图下聚合。">
         <div className="dsl-col">
-          <Field label="学习区（科目）名称" required htmlFor="dsl-new-space-name">
-            <input id="dsl-new-space-name" className="dsl-input" maxLength={40} placeholder="例如：数学、英语、物理"
-              value={newSpaceName} onChange={e => setNewSpaceName(e.target.value)}
-              onKeyDown={e => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                if (e.key === 'Enter' && newSpaceName.trim() && !creatingSpace) {
-                  e.currentTarget.blur()
-                  ;(e.currentTarget.closest('.dsl-modal')?.querySelector('.dsl-modal-foot .dsl-btn--primary') as HTMLButtonElement | null)?.click()
-                }
-              }} />
-          </Field>
-          <div className="dsl-notice dsl-notice--info"><Icon name="info" size={16} /><div>学习区就是科目，不再需要二级科目。每个学习区对应一个独立的 DSH 工作区；切换学习区后，题库、测验、知识树都会切换到该科目的数据。</div></div>
+          <div className="dsl-notice dsl-notice--info"><Icon name="info" size={16} /><div>一个会话可以填多个标签，用逗号分隔。标签保存后，可在顶栏「学习范围」中选择它查看聚合题库与知识树；不选标签时显示全部。新对话会自动继承当前学习范围作为标签。</div></div>
+          {managerSessions.length === 0 ? (
+            <div className="dsl-empty-quiet">还没有可标记的导师会话。点击「新对话」或「AI 导师」开始一个会话后，再回来打标签。</div>
+          ) : (
+            <div className="dsl-session-manager">
+              {managerSessions.map(row => {
+                const id = String(row.id)
+                const meta = sessionMetaMap[id]
+                const title = String(row.title ?? row.displayTitle ?? meta?.title ?? `会话 ${id.slice(0, 8)}`)
+                const dirty = (tagDrafts[id] ?? '') !== (meta?.tags ?? []).join('，')
+                return (
+                  <div key={id} className="dsl-session-row">
+                    <div className="dsl-session-row-main">
+                      <div className="dsl-session-row-title" title={title}>{title}</div>
+                      <div className="dsl-session-row-id">{id}</div>
+                    </div>
+                    <div className="dsl-session-row-edit">
+                      <input className="dsl-input" aria-label={`会话 ${title} 的标签`} placeholder="标签，如：数学，高数"
+                        value={tagDrafts[id] ?? ''} onChange={e => setTagDrafts(prev => ({ ...prev, [id]: e.target.value }))} />
+                      <Button size="sm" variant={dirty ? 'primary' : 'secondary'} loading={savingTagId === id} disabled={!dirty || (!!savingTagId && savingTagId !== id)}
+                        onClick={() => void saveSessionTags(row)}>保存</Button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </div>
       </Modal>
 

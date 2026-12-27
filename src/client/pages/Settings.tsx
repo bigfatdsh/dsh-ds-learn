@@ -6,7 +6,7 @@ import { Icon, type IconName } from '../icons.tsx'
 import { Badge, Button, Card, EmptyState, Field, InlineNotice, PageHeader, Segmented, Spinner, cx } from '../ui.tsx'
 import settingsCss from './settings.css'
 
-const APP_VERSION = '0.1.0'
+const APP_VERSION = '0.2.0'
 const MAX_TAGS = 8
 
 type BadgeTone = NonNullable<React.ComponentProps<typeof Badge>['tone']>
@@ -541,7 +541,7 @@ export function SettingsPage() {
         <PageHeader
           eyebrow="SETTINGS"
           title="设置"
-          description="管理学习区、学习节奏、AI 自动化、外观与数据备份。这里的设置只影响 DS Learn，不改动 DSH 的外观与模型选项。"
+          description="管理学习库、学习节奏、AI 自动化、外观与数据备份。学习范围由顶栏的会话标签聚合控制；这里的设置只影响 DS Learn，不改动 DSH 的外观与模型选项。"
           actions={
             <Badge
               tone={aiOk ? 'success' : 'warning'}
@@ -640,11 +640,11 @@ export function SettingsPage() {
           <SettingsSection
             id="space"
             icon="book"
-            title="学习区"
+            title="学习库"
             description={(
               <>
-                <p>当前学习区决定题库、知识树、测验与报告的数据范围。</p>
-                <p className="dsl-settings-intro-hint">学习区数据按学习区隔离。</p>
+                <p>所有会话共享同一个学习库；题库、知识树、测验与报告的范围由顶栏选择的会话标签聚合决定。</p>
+                <p className="dsl-settings-intro-hint">不再按科目新建学习区或工作区；在顶栏「会话标签」里管理聚合。</p>
               </>
             )}
           >
@@ -660,7 +660,7 @@ export function SettingsPage() {
               </div>
             </div>
             <form className="dsl-settings-form" noValidate onSubmit={event => void saveSpace(event)}>
-              <Field label="学习区名称" htmlFor="dsl-settings-space-name" error={spaceFieldErrors.name} required>
+              <Field label="学习库名称" htmlFor="dsl-settings-space-name" error={spaceFieldErrors.name} required>
                 <input
                   id="dsl-settings-space-name"
                   className="dsl-input"
