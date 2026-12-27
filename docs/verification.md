@@ -73,3 +73,10 @@
 
 - 新增 DSH 原生槽位 `conversation.session.header.actions` 入口 `ds-learn.back`（order -20，注册方 `ds-learn-client`，active）。组件 `LearnSessionBackButton` 渲染「学习工作台」按钮，点击 `ctx.layout.selectPanel('ds-learn')` 返回 Learn 主区域（恢复上次页面）；不新增 overlay/自绘侧栏，原生侧栏置顶 DS Learn 入口仍可用。
 - 36/36 测试通过（新增原生会话返回按钮契约断言）；tsc 0；重新构建与 44 项静态门禁通过；构建后重新安装（`restart-required/unmanaged-plugin`），仍需刷新/重启 DSH 让新 client 生效。live Slots 已确认 `conversation.session.header.actions` 中有 `ds-learn-client / ds-learn.back / active`。
+
+## 返回按钮按会话过滤 + 空白会话入口（2026-12-27 10:25 追加）
+
+- 问题一：`conversation.session.header.actions` 的返回按钮未按会话过滤，所有工作区/普通 DSH 会话都会显示。修复：`LearnSessionBackButton` 接收 slot 注入的 `sessionId` 与 `useSessions`，仅在 `projectionValues.agentPreset === 'ds-learn-tutor'` 或会话 ID 在 Learn 记录的导师会话集合（localStorage `dsl.tutorSessionIds` + 每次 openChat 的 markTutorSession + 从 `dsl.lastTutorSession.*` 种子）时渲染，否则返回 null。
+- 问题二：DSH 对空白新会话传 `hideChrome: blank` 给 `conversation.session.header`，整个标题栏及 `header.actions` 都不渲染。修复：在 DSH 原生 `conversation.hero.options` 槽位注册 `ds-learn.hero-back`（order -20），复用同一过滤组件；空白新导师会话在 hero 行显示「学习工作台」，发送首条消息后标题栏的 `ds-learn.back` 接管。
+- 验证：tsc 0；36/36 测试通过（返回按钮断言改为 header + hero options、preset/known 过滤、useSessions 读取）；`node scripts/build.mjs` 10:25:05 构建（client.js 1169 KiB / index.js 5099 KiB / tools.js 20 KiB）；`scripts/check.mjs` 44 项通过；重新安装返回 `restart-required/unmanaged-plugin`。
+- Live Slots：`conversation.session.header.actions` 中 `ds-learn-client / ds-learn.back / order -20 / active`；`conversation.hero.options` 中 `ds-learn-client / ds-learn.hero-back / order -20 / active`。真实页面点击仍待用户刷新/重启 DSH 后验收（本会话不操作前台 GUI）。

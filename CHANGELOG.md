@@ -22,3 +22,4 @@
 - 做题/导入/报告使用学习区隔离；题目级「科目」文案改为「主题」，题目主题筛选保留。
 - 题库来源标注：每道题的卡片与详情始终显示「原题」或「AI 生成」徽标（AI 变式/提取或手动/导入/会话原题），详情「题目来源」同时展示具体来源；AI 导师工具 `learn_add_question` 新增 `aiGenerated` 与 `parentQuestionId` 参数，要求模型如实标明 AI 生成题。
 - 原生会话页标题旁新增「学习工作台」返回按钮（DSH 原生 `conversation.session.header.actions` 槽位，仅当前平台注入，无 overlay）；从任何 DSH 原生 conversation 都能一键回到 Learn 上次打开的页面，原生侧栏的 DS Learn 入口继续保留。
+- 修复返回按钮范围与空白会话缺口：标题栏按钮现在只对 `ds-learn-tutor` 会话（或 Learn 创建并记录的会话）显示，普通工作区/普通预设会话返回 `null`；另在 DSH 原生 `conversation.hero.options` 注册同款按钮，覆盖标题栏被 DSH `hideChrome: blank` 隐藏的空白新导师会话，首条消息发送后由标题栏按钮接管。

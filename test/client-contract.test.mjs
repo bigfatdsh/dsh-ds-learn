@@ -59,9 +59,13 @@ test('question bank labels every question as 原题 or AI 生成, and the tutor 
   assert.match(tools, /parentQuestionId/)
 })
 
-test('native conversation header exposes a persistent return path to the Learn workspace', () => {
+test('return button is shown only for Learn tutor sessions, in the header and in the blank-session hero', () => {
   assert.match(src, /conversation\.session\.header\.actions/)
   assert.match(src, /id: 'ds-learn\.back'/)
+  assert.match(src, /conversation\.hero\.options/)
+  assert.match(src, /id: 'ds-learn\.hero-back'/)
   assert.match(src, /LearnSessionBackButton/)
+  assert.match(src, /if \(preset !== 'ds-learn-tutor' && !known\) return null/)
+  assert.match(src, /useSessions\(\(state: any\) => state\?\.byId\?\.\[sessionId \?\? ''\]\?\.projectionValues\?\.agentPreset\)/)
   assert.match(src, /selectPanel\?\.\('ds-learn'\)/)
 })

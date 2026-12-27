@@ -69,6 +69,17 @@ function loadTutorSessionIds(): string[] {
   } catch { return [] }
 }
 const tutorSessionIds = new Set<string>(typeof window === 'undefined' ? [] : loadTutorSessionIds())
+if (typeof window !== 'undefined') {
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i)
+      if (key?.startsWith(LAST_TUTOR_PREFIX)) {
+        const id = window.localStorage.getItem(key)
+        if (id) tutorSessionIds.add(id)
+      }
+    }
+  } catch { /* storage is optional */ }
+}
 function markTutorSession(sessionId: string): void {
   if (!sessionId || tutorSessionIds.has(sessionId)) return
   tutorSessionIds.add(sessionId)
@@ -83,14 +94,34 @@ function NavIcon({ size = 18 }: { size?: number; active?: boolean }): React.Reac
   return <BrandMark size={Math.min(22, Math.max(16, size))} />
 }
 
-/** Native conversation-header action: a persistent way back to the Learn workspace. */
-function LearnSessionBackButton({ openLearn }: { openLearn: () => void }): React.ReactElement {
+/** Native conversation header/hero action: a persistent way back to the Learn workspace. */
+function LearnSessionBackIfTutor({ sessionId, preset, openLearn }: { sessionId?: string; preset?: unknown; openLearn: () => void }): React.ReactElement | null {
+  const known = Boolean(sessionId && tutorSessionIds.has(sessionId))
+  if (preset !== 'ds-learn-tutor' && !known) return null
   return (
     <button type="button" className="dsl-session-back" title="返回 DS Learn 学习工作台" onClick={openLearn}>
       <Icon name="graduation" size={14} aria-hidden="true" />
       <span>学习工作台</span>
     </button>
   )
+}
+
+function LearnSessionBackWithSessions({ sessionId, useSessions, openLearn }: { sessionId?: string; useSessions: (selector: (state: any) => unknown) => unknown; openLearn: () => void }): React.ReactElement | null {
+  const preset = useSessions((state: any) => state?.byId?.[sessionId ?? '']?.projectionValues?.agentPreset)
+  return <LearnSessionBackIfTutor sessionId={sessionId} preset={preset} openLearn={openLearn} />
+}
+
+/**
+ * `conversation.session.header.actions` / `conversation.hero.options` both provide
+ * sessionId + useSessions. Only DS Learn tutor sessions may show the back button; ordinary
+ * DSH sessions (in any workspace) must not get it. The hero slot covers blank sessions
+ * where DSH hides the whole session header (`hideChrome: blank`).
+ */
+function LearnSessionBackButton({ sessionId, useSessions, openLearn }: { sessionId?: string; useSessions?: (selector: (state: any) => unknown) => unknown; openLearn: () => void }): React.ReactElement | null {
+  if (typeof useSessions === 'function') {
+    return <LearnSessionBackWithSessions sessionId={sessionId} useSessions={useSessions} openLearn={openLearn} />
+  }
+  return <LearnSessionBackIfTutor sessionId={sessionId} openLearn={openLearn} />
 }
 
 function LearnPresetLock(): React.ReactElement {
@@ -554,6 +585,14 @@ export function apply(ctx: any): void {
   // (The native sidebar remains available too; this header action is the obvious shortcut.)
   ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
     name: 'conversation.session.header.actions', id: 'ds-learn.back', order: -20,
+    inject: () => ({ openLearn: () => { try { ctx.layout?.selectPanel?.('ds-learn') } catch { /* layout unavailable */ } } }),
+  }, LearnSessionBackButton as any))
+
+  // Blank sessions hide the title/header (hideChrome: blank), so the header action alone
+  // disappears until the first message. The hero options row is rendered with the session
+  // during that blank phase; put the same tutor-only return action there too.
+  ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
+    name: 'conversation.hero.options', id: 'ds-learn.hero-back', order: -20,
     inject: () => ({ openLearn: () => { try { ctx.layout?.selectPanel?.('ds-learn') } catch { /* layout unavailable */ } } }),
   }, LearnSessionBackButton as any))
 
