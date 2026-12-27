@@ -315,7 +315,157 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_ai_jobs_run ON ai_jobs(run_id);
   CREATE INDEX IF NOT EXISTS idx_import_batches_space_cursor ON import_batches(space_id, created_at DESC, id DESC);
   `,
+  `
+  -- v9: explicit import ownership ledger and hidden/de-identified deleted import jobs
+  CREATE TABLE IF NOT EXISTS import_batch_items (
+    batch_id TEXT NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,
+    entity_kind TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    relation TEXT NOT NULL DEFAULT 'created',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(batch_id, entity_kind, entity_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_import_batch_items_entity ON import_batch_items(entity_kind, entity_id);
+  ALTER TABLE ai_jobs ADD COLUMN hidden_at TEXT;
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT d.import_batch_id, 'document', d.id, 'created', d.created_at
+  FROM knowledge_docs d
+  JOIN import_batches b ON b.id = d.import_batch_id
+  WHERE d.import_batch_id IS NOT NULL AND TRIM(d.import_batch_id) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'question', q.id, 'created', q.created_at
+  FROM questions q
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(q.source) = 1
+    THEN json_extract(q.source, '$.batchId') ELSE NULL END
+  WHERE json_valid(q.source) = 1
+    AND CASE WHEN json_valid(q.source) = 1 THEN json_type(q.source, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(q.source) = 1 THEN json_extract(q.source, '$.batchId') ELSE NULL END AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'node', n.id, 'created', n.created_at
+  FROM nodes n
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(n.source) = 1
+    THEN json_extract(n.source, '$.batchId') ELSE NULL END
+  WHERE json_valid(n.source) = 1
+    AND CASE WHEN json_valid(n.source) = 1 THEN json_type(n.source, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(n.source) = 1 THEN json_extract(n.source, '$.batchId') ELSE NULL END AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'question', CAST(j.value AS TEXT), 'created', a.at
+  FROM audit a
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(a.diff) = 1
+    THEN json_extract(a.diff, '$.batchId') ELSE NULL END
+  JOIN json_each(CASE
+    WHEN json_valid(a.diff) = 1 THEN
+      CASE WHEN json_type(a.diff, '$.created') = 'object'
+        AND json_type(a.diff, '$.created.questions') = 'array'
+        THEN json_extract(a.diff, '$.created.questions') ELSE '[]' END
+    ELSE '[]' END) j
+  WHERE a.kind = 'import.commit'
+    AND json_valid(a.diff) = 1
+    AND CASE WHEN json_valid(a.diff) = 1 THEN json_type(a.diff, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(a.diff) = 1 THEN json_extract(a.diff, '$.batchId') ELSE NULL END AS TEXT)) <> ''
+    AND j.type = 'text' AND TRIM(CAST(j.value AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'node', CAST(j.value AS TEXT), 'created', a.at
+  FROM audit a
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(a.diff) = 1
+    THEN json_extract(a.diff, '$.batchId') ELSE NULL END
+  JOIN json_each(CASE
+    WHEN json_valid(a.diff) = 1 THEN
+      CASE WHEN json_type(a.diff, '$.created') = 'object'
+        AND json_type(a.diff, '$.created.nodes') = 'array'
+        THEN json_extract(a.diff, '$.created.nodes') ELSE '[]' END
+    ELSE '[]' END) j
+  WHERE a.kind = 'import.commit'
+    AND json_valid(a.diff) = 1
+    AND CASE WHEN json_valid(a.diff) = 1 THEN json_type(a.diff, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(a.diff) = 1 THEN json_extract(a.diff, '$.batchId') ELSE NULL END AS TEXT)) <> ''
+    AND j.type = 'text' AND TRIM(CAST(j.value AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'edge', CAST(j.value AS TEXT), 'created', a.at
+  FROM audit a
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(a.diff) = 1
+    THEN json_extract(a.diff, '$.batchId') ELSE NULL END
+  JOIN json_each(CASE
+    WHEN json_valid(a.diff) = 1 THEN
+      CASE WHEN json_type(a.diff, '$.created') = 'object'
+        AND json_type(a.diff, '$.created.edges') = 'array'
+        THEN json_extract(a.diff, '$.created.edges') ELSE '[]' END
+    ELSE '[]' END) j
+  WHERE a.kind = 'import.commit'
+    AND json_valid(a.diff) = 1
+    AND CASE WHEN json_valid(a.diff) = 1 THEN json_type(a.diff, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(a.diff) = 1 THEN json_extract(a.diff, '$.batchId') ELSE NULL END AS TEXT)) <> ''
+    AND j.type = 'text' AND TRIM(CAST(j.value AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'document', CAST(j.value AS TEXT), 'created', a.at
+  FROM audit a
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(a.diff) = 1
+    THEN json_extract(a.diff, '$.batchId') ELSE NULL END
+  JOIN json_each(CASE
+    WHEN json_valid(a.diff) = 1 THEN
+      CASE WHEN json_type(a.diff, '$.created') = 'object'
+        AND json_type(a.diff, '$.created.documents') = 'array'
+        THEN json_extract(a.diff, '$.created.documents') ELSE '[]' END
+    ELSE '[]' END) j
+  WHERE a.kind = 'import.commit'
+    AND json_valid(a.diff) = 1
+    AND CASE WHEN json_valid(a.diff) = 1 THEN json_type(a.diff, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(a.diff) = 1 THEN json_extract(a.diff, '$.batchId') ELSE NULL END AS TEXT)) <> ''
+    AND j.type = 'text' AND TRIM(CAST(j.value AS TEXT)) <> '';
+  `,
 ]
+
+const V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL = `
+  UPDATE ai_jobs
+  SET batch_id = (
+    SELECT b.id FROM import_batches b
+    WHERE b.space_id = ai_jobs.space_id
+      AND b.updated_at IS NOT NULL
+      AND TRIM(COALESCE(b.source_name, '')) <> ''
+      AND TRIM(COALESCE(ai_jobs.summary, '')) <> ''
+      AND ai_jobs.created_at >= b.created_at
+      AND ai_jobs.created_at <= b.updated_at
+      AND ai_jobs.summary LIKE '%' || b.source_name || '%'
+    ORDER BY b.created_at DESC, b.id DESC
+    LIMIT 1
+  )
+  WHERE ai_jobs.batch_id IS NULL
+    AND ai_jobs.kind LIKE 'import.%'
+    AND (
+      SELECT COUNT(*) FROM import_batches b
+      WHERE b.space_id = ai_jobs.space_id
+        AND b.updated_at IS NOT NULL
+        AND TRIM(COALESCE(b.source_name, '')) <> ''
+        AND TRIM(COALESCE(ai_jobs.summary, '')) <> ''
+        AND ai_jobs.created_at >= b.created_at
+        AND ai_jobs.created_at <= b.updated_at
+        AND ai_jobs.summary LIKE '%' || b.source_name || '%'
+    ) = 1
+`
+
+function tableHasColumn(db: Db, table: 'ai_jobs' | 'import_batches', column: string): boolean {
+  const sql = table === 'ai_jobs' ? 'PRAGMA table_info(ai_jobs)' : 'PRAGMA table_info(import_batches)'
+  const columns = db.prepare(sql).all() as Array<{ name?: string }>
+  return columns.some(item => item.name === column)
+}
+
+function backfillLegacyImportAiJobBatches(db: Db): void {
+  const required: Array<['ai_jobs' | 'import_batches', string]> = [
+    ['ai_jobs', 'batch_id'], ['ai_jobs', 'space_id'], ['ai_jobs', 'kind'],
+    ['ai_jobs', 'summary'], ['ai_jobs', 'created_at'],
+    ['import_batches', 'id'], ['import_batches', 'space_id'], ['import_batches', 'source_name'],
+    ['import_batches', 'created_at'], ['import_batches', 'updated_at'],
+  ]
+  if (!required.every(([table, column]) => tableHasColumn(db, table, column))) return
+  db.exec(V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL)
+}
 
 export function openDatabase(file: string): Db {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -324,10 +474,11 @@ export function openDatabase(file: string): Db {
   const row = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined
   const current = Number(row?.user_version ?? 0)
   for (let i = current; i < MIGRATIONS.length; i++) {
-    db.exec('BEGIN')
-    try {
-      db.exec(MIGRATIONS[i]!)
-      db.exec(`PRAGMA user_version = ${i + 1}`)
+      db.exec('BEGIN')
+      try {
+        db.exec(MIGRATIONS[i]!)
+        if (i === 8) backfillLegacyImportAiJobBatches(db)
+        db.exec(`PRAGMA user_version = ${i + 1}`)
       db.exec('COMMIT')
     } catch (error) {
       db.exec('ROLLBACK')

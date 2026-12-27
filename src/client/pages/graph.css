@@ -727,11 +727,13 @@ button.dsl-graph-panel-parent:hover { text-decoration: underline; }
 
 /* Cross edges */
 
-.dsl-graph-rel-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.dsl-graph-rel-list { display: flex; flex-direction: column; gap: 6px; }
+.dsl-graph-rel-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .dsl-graph-rel-item {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex: 1 1 auto;
   min-width: 0;
   max-width: 100%;
   min-height: 34px;
@@ -756,6 +758,25 @@ button.dsl-graph-panel-parent:hover { text-decoration: underline; }
 .dsl-graph-rel-dir { flex: none; color: var(--dsl-muted); font-size: 11px; }
 .dsl-graph-rel-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; max-width: 190px; }
 .dsl-graph-rel-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsl-muted); font-size: 11px; }
+.dsl-graph-rel-pending { flex: none; color: var(--dsl-warning); font-size: 10px; font-weight: 650; line-height: 1.5; white-space: nowrap; }
+.dsl-graph-rel-delete {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--dsl-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dsl-graph-rel-delete:hover { border-color: color-mix(in srgb, var(--dsl-error) 22%, transparent); background: var(--dsl-error-soft); color: var(--dsl-error); }
+.dsl-graph-rel-delete:focus-visible { outline: 2px solid var(--dsl-focus); outline-offset: 2px; }
 
 /* Related questions */
 
@@ -838,6 +859,22 @@ button.dsl-graph-panel-parent:hover { text-decoration: underline; }
 .dsl-graph-confirm-check { align-self: flex-start; padding: 8px 10px; border: 1px solid var(--dsl-border); border-radius: 8px; background: var(--dsl-surface-2); line-height: 1.5; }
 .dsl-graph-confirm-body { display: flex; flex-direction: column; gap: 12px; color: var(--dsl-ink-2); font-size: 13.5px; line-height: 1.65; }
 .dsl-graph-confirm-body p { margin: 0; }
+.dsl-graph-delete-loading { display: flex; align-items: center; gap: 8px; padding: 6px 0; color: var(--dsl-muted); font-size: 12.5px; line-height: 1.6; }
+.dsl-graph-delete-impact { display: grid; gap: 0; margin: 0; overflow: hidden; border: 1px solid var(--dsl-border); border-radius: 10px; background: var(--dsl-surface); }
+.dsl-graph-delete-impact-row { display: grid; grid-template-columns: 68px minmax(0, 1fr); align-items: start; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--dsl-border); }
+.dsl-graph-delete-impact-row:last-child { border-bottom: 0; }
+.dsl-graph-delete-impact-row dt { color: var(--dsl-muted); font-size: 11.5px; line-height: 1.7; }
+.dsl-graph-delete-impact-row dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; margin: 0; }
+.dsl-graph-delete-impact-row dd strong { flex: none; color: var(--dsl-ink); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.6; }
+.dsl-graph-delete-impact-row dd span { min-width: 0; color: var(--dsl-ink-2); font-size: 11.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.dsl-graph-delete-messages { display: flex; flex-direction: column; gap: 4px; margin: 0; padding-left: 18px; color: var(--dsl-muted); font-size: 12px; line-height: 1.6; }
+.dsl-graph-edge-delete { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px 12px; border: 1px solid var(--dsl-border); border-radius: 10px; background: var(--dsl-surface-2); }
+.dsl-graph-edge-delete-nodes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; color: var(--dsl-ink); font-size: 13.5px; font-weight: 650; line-height: 1.5; }
+.dsl-graph-edge-delete-node { min-width: 0; overflow-wrap: anywhere; }
+.dsl-graph-edge-delete-arrow { flex: none; color: var(--dsl-muted); font-weight: 500; }
+.dsl-graph-edge-delete-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.dsl-graph-edge-delete-label { min-width: 0; color: var(--dsl-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.dsl-graph-delete-busy { color: var(--dsl-muted); font-size: 12px; line-height: 1.5; }
 .dsl-graph-foot-spacer { flex: 1 1 auto; }
 
 .dsl-graph-share-progress { display: flex; align-items: center; gap: 8px; color: var(--dsl-muted); font-size: 12.5px; line-height: 1.6; }
@@ -983,6 +1020,7 @@ button.dsl-graph-panel-parent:hover { text-decoration: underline; }
   .dsl-graph-panel-foot .dsl-btn { min-height: 40px; padding: 8px 9px; gap: 4px; font-size: 12.5px; }
   .dsl-graph-child-chip { min-height: 36px; padding: 6px 11px; }
   .dsl-graph-rel-item { min-height: 36px; }
+  .dsl-graph-rel-delete { min-height: 36px; }
   .dsl-graph-rel-name { max-width: 150px; }
   .dsl-graph-text-link { min-height: 36px; padding-left: 4px; padding-right: 4px; }
   .dsl-graph-form-row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
@@ -1003,5 +1041,7 @@ button.dsl-graph-panel-parent:hover { text-decoration: underline; }
   .dsl-graph-brand-title { font-size: 17px; }
   .dsl-graph-space { max-width: 88px; }
   .dsl-graph-panel-foot .dsl-btn { padding-left: 8px; padding-right: 8px; }
+  .dsl-graph-rel-delete { padding-left: 5px; padding-right: 5px; }
+  .dsl-graph-delete-impact-row { grid-template-columns: 60px minmax(0, 1fr); gap: 8px; }
   .dsl-graph-legend-panel { width: min(238px, calc(100vw - 32px)); }
 }

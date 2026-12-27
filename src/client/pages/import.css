@@ -229,3 +229,45 @@
 @media (max-width: 640px) {
   .dsl-import-jobactions .dsl-btn { flex: 1 1 auto; }
 }
+
+/* ── Import history deletion */
+.dsl-import-counts-snapshot { flex-basis: 100%; font-size: 11px; line-height: 1.5; color: var(--dsl-muted); font-variant-numeric: tabular-nums; }
+.dsl-import-batch-delete { color: var(--dsl-error); border-color: color-mix(in srgb, var(--dsl-error) 27%, var(--dsl-border)); background: var(--dsl-surface); }
+.dsl-import-batch-delete:hover:not(:disabled) { border-color: color-mix(in srgb, var(--dsl-error) 55%, var(--dsl-border)); background: var(--dsl-error-soft); }
+.dsl-import-batch-delete-hint { color: var(--dsl-muted); }
+.dsl-import-delete { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.dsl-import-delete-summary { padding: 11px 12px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-md); background: var(--dsl-surface-2); }
+.dsl-import-delete-headline { display: flex; align-items: center; gap: 6px 9px; flex-wrap: wrap; min-width: 0; }
+.dsl-import-delete-headline strong { min-width: 0; font-size: 14px; font-weight: 650; line-height: 1.5; color: var(--dsl-ink); overflow-wrap: anywhere; }
+.dsl-import-delete-note { margin-top: 4px; font-size: 12px; line-height: 1.6; color: var(--dsl-muted); }
+.dsl-import-delete-loading { padding: 18px 10px; }
+.dsl-import-delete-impact { display: flex; flex-direction: column; gap: 10px; padding: 11px 12px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-md); background: var(--dsl-surface); }
+.dsl-import-delete-section { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.dsl-import-delete-heading { margin: 0; font-size: 12px; font-weight: 650; color: var(--dsl-ink-2); }
+.dsl-import-delete-counts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--dsl-ink-2); font-variant-numeric: tabular-nums; }
+.dsl-import-delete-counts b { color: var(--dsl-ink); font-weight: 700; }
+.dsl-import-delete-counts-snapshot { display: block; margin-top: 1px; font-size: 11.5px; line-height: 1.5; color: var(--dsl-muted); font-variant-numeric: tabular-nums; }
+.dsl-import-delete-facts { display: flex; flex-direction: column; gap: 4px; padding-top: 9px; border-top: 1px solid var(--dsl-border); font-size: 12.5px; line-height: 1.6; color: var(--dsl-ink-2); }
+.dsl-import-delete-facts p { margin: 0; }
+.dsl-import-delete-facts b { color: var(--dsl-ink); font-variant-numeric: tabular-nums; }
+.dsl-import-delete-facts strong { color: var(--dsl-warning); font-weight: 650; }
+.dsl-import-delete-list { display: flex; flex-direction: column; gap: 3px; margin: 5px 0 0; padding-left: 1.15em; font-size: 12.5px; line-height: 1.65; overflow-wrap: anywhere; }
+.dsl-import-delete-modes { display: flex; flex-direction: column; gap: 8px; }
+.dsl-import-delete-option { display: flex; align-items: flex-start; gap: 9px; padding: 10px 11px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-md); background: var(--dsl-surface); cursor: pointer; transition: border-color .14s ease, background .14s ease; }
+.dsl-import-delete-option.is-selected { border-color: var(--dsl-accent); background: color-mix(in srgb, var(--dsl-accent-soft) 48%, var(--dsl-surface)); }
+.dsl-import-delete-option.is-disabled { cursor: not-allowed; background: var(--dsl-surface-2); opacity: .72; }
+.dsl-import-delete-option input { flex: none; margin-top: 3px; accent-color: var(--dsl-accent); }
+.dsl-import-delete-option-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.dsl-import-delete-option-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; line-height: 1.45; color: var(--dsl-ink); }
+.dsl-import-delete-option-head strong { font-weight: 650; }
+.dsl-import-delete-option-desc { font-size: 12px; line-height: 1.6; color: var(--dsl-muted); }
+.dsl-import-delete-option-reason { font-size: 11.5px; line-height: 1.55; color: var(--dsl-warning); }
+.dsl-import-delete-recordonly { display: flex; flex-direction: column; gap: 8px; }
+.dsl-import-delete-recordonly > p { margin: 0; font-size: 12px; line-height: 1.6; color: var(--dsl-muted); }
+.dsl-import-delete-foot { display: flex; flex-direction: column; gap: 8px; width: 100%; min-width: 0; }
+.dsl-import-delete-footreason { margin: 0; font-size: 12px; line-height: 1.55; color: var(--dsl-muted); }
+.dsl-import-delete-footrow { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+@media (max-width: 560px) {
+  .dsl-import-delete-footrow .dsl-btn { flex: 1 1 140px; }
+  .dsl-import-delete-option { padding: 9px 10px; }
+}

@@ -49,6 +49,7 @@ export const api = {
   getKnowledge: (spaceId: string, id: string) => rpc('knowledge.get', { spaceId, id }),
   importKnowledge: (spaceId: string, input: { title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('knowledge.import', { spaceId, ...input }),
   updateKnowledge: (spaceId: string, id: string, patch: { title?: string; tags?: string[] }) => rpc('knowledge.update', { spaceId, id, patch }),
+  getKnowledgeDeleteImpact: (spaceId: string, id: string) => rpc('knowledge.deleteImpact', { spaceId, id }),
   deleteKnowledge: (spaceId: string, id: string) => rpc('knowledge.delete', { spaceId, id }),
   generateKnowledgeQuestions: (spaceId: string, id: string) => rpc('knowledge.generateQuestions', { spaceId, id }),
   generateHandout: (spaceId: string, input: { tag?: string; title?: string } = {}) => rpc('knowledge.generateHandout', { spaceId, ...input }),
@@ -65,6 +66,8 @@ export const api = {
   updateQuestion: (spaceId: string, id: string, patch: LearnRpc['questions.update']['params']['patch']) => rpc('questions.update', { spaceId, id, patch }),
   archiveQuestion: (spaceId: string, id: string) => rpc('questions.archive', { spaceId, id }),
   restoreQuestion: (spaceId: string, id: string) => rpc('questions.restore', { spaceId, id }),
+  getQuestionDeleteImpact: (spaceId: string, id: string) => rpc('questions.deleteImpact', { spaceId, id }),
+  deleteQuestion: (spaceId: string, id: string) => rpc('questions.delete', { spaceId, id }),
   attempt: (spaceId: string, input: AttemptInput) => rpc('questions.attempt', { spaceId, input }),
   createQuiz: (spaceId: string, config: QuizConfig) => rpc('quizzes.create', { spaceId, config }),
   getQuiz: (spaceId: string, id: string) => rpc('quizzes.get', { spaceId, id }),
@@ -76,9 +79,11 @@ export const api = {
   getNode: (spaceId: string, nodeId: string) => rpc('graph.node', { spaceId, nodeId }),
   createNode: (spaceId: string, input: Partial<KnowledgeNodeInput> & { title: string }) => rpc('graph.createNode', { spaceId, input }),
   updateNode: (spaceId: string, nodeId: string, patch: Partial<KnowledgeNodeInput> & { status?: 'pending' | 'confirmed'; pinned?: boolean }) => rpc('graph.updateNode', { spaceId, nodeId, patch }),
+  getNodeDeleteImpact: (spaceId: string, nodeId: string) => rpc('graph.deleteNodeImpact', { spaceId, nodeId }),
   deleteNode: (spaceId: string, nodeId: string) => rpc('graph.deleteNode', { spaceId, nodeId }),
   createEdge: (spaceId: string, input: Partial<KnowledgeEdgeInput> & { from: string; to: string }) => rpc('graph.createEdge', { spaceId, input }),
   updateEdge: (spaceId: string, edgeId: string, patch: Partial<KnowledgeEdgeInput> & { status?: 'pending' | 'confirmed' }) => rpc('graph.updateEdge', { spaceId, edgeId, patch }),
+  getEdgeDeleteImpact: (spaceId: string, edgeId: string) => rpc('graph.deleteEdgeImpact', { spaceId, edgeId }),
   deleteEdge: (spaceId: string, edgeId: string) => rpc('graph.deleteEdge', { spaceId, edgeId }),
   getToday: (spaceId: string) => rpc('today.get', { spaceId }),
   getReport: (spaceId: string) => rpc('report.get', { spaceId }),
@@ -98,6 +103,10 @@ export const api = {
     allowPartial = false,
   ) => rpc('imports.commit', { spaceId, batchId, selected, ...(allowPartial ? { allowPartial: true } : {}) }),
   undoImport: (spaceId: string, batchId: string) => rpc('imports.undo', { spaceId, batchId }),
+  getImportDeleteImpact: (spaceId: string, batchId: string) => rpc('imports.deleteImpact', { spaceId, batchId }),
+  deleteImport: (spaceId: string, batchId: string, removeContent = false) => (
+    rpc('imports.delete', { spaceId, batchId, ...(removeContent ? { removeContent: true } : {}) })
+  ),
   uploadFile: async (spaceId: string, file: File, kind = 'attachment') => {
     const data = await uploadParts(file)
     return rpc('files.upload', { spaceId, ...data, kind })

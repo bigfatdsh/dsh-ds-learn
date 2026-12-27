@@ -7,6 +7,7 @@ import type {
   QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
   ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
   ImportBatch, ImportJobState, ImportJobProgress, ImportAnswerKey, AiBudgetInfo,
+  ImportDeleteImpact, ImportDeleteResult,
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod } from '../shared/rpc.ts'
 import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
@@ -22,7 +23,7 @@ export interface WorkspaceBridge {
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.10.1'
+export const APP_VERSION = '0.11.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -2129,6 +2130,101 @@ export class LearnService {
     }
   }
 
+  private importDirectoryState(batchId: string): { exists: boolean; target: string; warning?: string } {
+    const root = path.resolve(this.dataDir, 'imports')
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(batchId)) {
+      return { exists: false, target: '', warning: '批次标识包含不安全字符，未清理导入文件。' }
+    }
+    const target = path.resolve(root, batchId)
+    const relative = path.relative(root, target)
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      return { exists: false, target: '', warning: '导入目录不在安全范围内，未清理导入文件。' }
+    }
+    let rootStat: fs.Stats
+    try {
+      rootStat = fs.lstatSync(root)
+    } catch (error: any) {
+      if (error?.code === 'ENOENT') return { exists: false, target }
+      return { exists: false, target, warning: `无法检查导入目录：${String(error?.message ?? error).slice(0, 160)}` }
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      return { exists: false, target, warning: '导入根目录不是普通目录，已跳过清理。' }
+    }
+    let stat: fs.Stats
+    try {
+      stat = fs.lstatSync(target)
+    } catch (error: any) {
+      if (error?.code === 'ENOENT') return { exists: false, target }
+      return { exists: false, target, warning: `无法检查导入目录：${String(error?.message ?? error).slice(0, 160)}` }
+    }
+    if (stat.isSymbolicLink()) return { exists: false, target, warning: '导入目录是符号链接，已跳过清理。' }
+    if (!stat.isDirectory()) return { exists: false, target, warning: '导入路径不是目录，已跳过清理。' }
+    return { exists: true, target }
+  }
+
+  private removeImportDirectoryForDeletion(batchId: string): { filesRemoved: boolean; warnings: string[] } {
+    const state = this.importDirectoryState(batchId)
+    const warnings = state.warning ? [state.warning] : []
+    if (!state.exists || !state.target) return { filesRemoved: false, warnings }
+    try {
+      fs.rmSync(state.target, { recursive: true, force: true })
+      return { filesRemoved: true, warnings }
+    } catch (error: any) {
+      warnings.push(`清理导入文件失败：${String(error?.message ?? error).slice(0, 160)}`)
+      return { filesRemoved: false, warnings }
+    }
+  }
+
+  private assertImportNotBusy(batchId: string): void {
+    if (this.importJobHandles.has(batchId)) {
+      throw new LearnError('IMPORT_BUSY', '任务仍在运行，请先取消并等待收尾……', { batchId })
+    }
+  }
+
+  private getImportDeletionImpact(spaceId: string, batchId: string): ImportDeleteImpact {
+    const batch = this.store.getImportBatch(spaceId, batchId)
+    const files = this.importDirectoryState(batchId)
+    const impact = this.store.getImportDeleteImpact(spaceId, batchId, files.exists)
+    if (files.warning && !impact.messages.includes(files.warning)) impact.messages.push(files.warning)
+    const busy = this.importJobHandles.has(batchId) || ['queued', 'analyzing', 'answering', 'paused'].includes(batch.status)
+    if (busy) {
+      impact.canDeleteRecord = false
+      impact.canDeleteContent = false
+      impact.canUndo = false
+      const message = '任务仍在运行/暂停中，请先取消并等待收尾。'
+      if (!impact.messages.includes(message)) impact.messages.push(message)
+    }
+    return impact
+  }
+
+  private deleteImportRecord(spaceId: string, batchId: string, removeContent: boolean): ImportDeleteResult {
+    const batch = this.store.getImportBatch(spaceId, batchId)
+    this.assertImportNotBusy(batchId)
+    if (['queued', 'analyzing', 'answering', 'paused'].includes(batch.status)) {
+      throw new LearnError('IMPORT_BUSY', '任务仍在运行/暂停中，请先取消并等待收尾……', { batchId })
+    }
+    const base: any = this.store.deleteImportRecord(spaceId, batchId, removeContent === true)
+    const cleanup = this.removeImportDirectoryForDeletion(batchId)
+    const warnings = [...new Set([...(Array.isArray(base?.warnings) ? base.warnings : []), ...cleanup.warnings])]
+    if (cleanup.warnings.length > 0) {
+      try {
+        this.store.recordAudit(
+          spaceId, 'import.file_cleanup', `导入记录已删除，但导入文件清理未完成：${batch.sourceName}`,
+          { batchId, warnings: cleanup.warnings }, 'import', batchId,
+        )
+      } catch (error: any) {
+        console.warn(`[ds-learn] import file cleanup audit failed: ${String(error?.message ?? error).slice(0, 200)}`)
+      }
+    }
+    return {
+      ...base,
+      ok: true,
+      batchId,
+      filesRemoved: cleanup.filesRemoved,
+      warnings,
+    }
+  }
+
   async dispatch(method: string, rawParams: unknown): Promise<any> {
     const p: any = rawParams && typeof rawParams === 'object' ? rawParams : {}
     const requireObject = (key: string): void => {
@@ -2155,7 +2251,11 @@ export class LearnService {
       case 'knowledge.get': return this.store.getKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ''))
       case 'knowledge.import': throw new LearnError('IMPORT_CENTER_ONLY', '知识库导入已统一到导入中心：请从导入中心导入资料、题目和知识点。')
       case 'knowledge.update': return this.store.updateKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ''), p.patch ?? {})
-      case 'knowledge.delete': { this.store.deleteKnowledgeDoc(this.getSpaceId(p), String(p.id ?? '')); return { ok: true } }
+      case 'knowledge.deleteImpact': return this.store.getKnowledgeDocDeleteImpact(this.getSpaceId(p), String(p.id ?? ''))
+      case 'knowledge.delete': {
+        const result: any = this.store.deleteKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ''))
+        return result && typeof result === 'object' ? { ...result, ok: true } : { ok: true }
+      }
       case 'knowledge.generateQuestions': throw new LearnError('IMPORT_CENTER_ONLY', '知识库题目生成已统一到导入中心：请从导入中心重新导入资料，在预览中确认题目和知识点后再提交。')
       case 'knowledge.generateHandout': return this.generateHandout(this.getSpaceId(p), p)
       case 'knowledge.search': {
@@ -2206,6 +2306,11 @@ export class LearnService {
       }
       case 'questions.archive': return this.store.archiveQuestion(this.getSpaceId(p), String(p.id ?? ''))
       case 'questions.restore': return this.store.restoreQuestion(this.getSpaceId(p), String(p.id ?? ''))
+      case 'questions.deleteImpact': return this.store.getQuestionDeleteImpact(this.getSpaceId(p), String(p.id ?? ''))
+      case 'questions.delete': {
+        const result: any = this.store.deleteQuestion(this.getSpaceId(p), String(p.id ?? ''))
+        return result && typeof result === 'object' ? { ...result, ok: true } : { ok: true }
+      }
       case 'questions.attempt': {
         const spaceId = this.getSpaceId(p)
         return this.store.recordAttempt(spaceId, p.input)
@@ -2247,10 +2352,18 @@ export class LearnService {
         return this.store.createNode(input)
       }
       case 'graph.updateNode': return this.store.updateNode(this.getSpaceId(p), String(p.nodeId ?? ''), p.patch ?? {})
-      case 'graph.deleteNode': { this.store.deleteNode(this.getSpaceId(p), String(p.nodeId ?? '')); return { ok: true } }
+      case 'graph.deleteNodeImpact': return this.store.getNodeDeleteImpact(this.getSpaceId(p), String(p.nodeId ?? ''))
+      case 'graph.deleteNode': {
+        const result: any = this.store.deleteNode(this.getSpaceId(p), String(p.nodeId ?? ''))
+        return result && typeof result === 'object' ? { ...result, ok: true } : { ok: true }
+      }
       case 'graph.createEdge': return this.store.createEdge({ ...(p.input ?? {}), spaceId: this.getSpaceId(p) })
       case 'graph.updateEdge': return this.store.updateEdge(this.getSpaceId(p), String(p.edgeId ?? ''), p.patch ?? {})
-      case 'graph.deleteEdge': { this.store.deleteEdge(this.getSpaceId(p), String(p.edgeId ?? '')); return { ok: true } }
+      case 'graph.deleteEdgeImpact': return this.store.getEdgeDeleteImpact(this.getSpaceId(p), String(p.edgeId ?? ''))
+      case 'graph.deleteEdge': {
+        const result: any = this.store.deleteEdge(this.getSpaceId(p), String(p.edgeId ?? ''))
+        return result && typeof result === 'object' ? { ...result, ok: true } : { ok: true }
+      }
 
       case 'today.get': return this.store.getToday(this.getSpaceId(p))
       case 'report.get': return this.store.getReport(this.getSpaceId(p))
@@ -2273,7 +2386,16 @@ export class LearnService {
         return this.previewImport(spaceId, p)
       }
       case 'imports.commit': return this.commitImportJob(this.getSpaceId(p), String(p.batchId ?? ''), p.selected, Boolean(p.allowPartial))
-      case 'imports.undo': { this.store.undoImport(this.getSpaceId(p), String(p.batchId ?? '')); return { ok: true } }
+      case 'imports.deleteImpact': return this.getImportDeletionImpact(this.getSpaceId(p), String(p.batchId ?? ''))
+      case 'imports.delete': return this.deleteImportRecord(this.getSpaceId(p), String(p.batchId ?? ''), p.removeContent === true)
+      case 'imports.undo': {
+        const spaceId = this.getSpaceId(p)
+        const batchId = String(p.batchId ?? '')
+        this.store.getImportBatch(spaceId, batchId)
+        this.assertImportNotBusy(batchId)
+        this.store.undoImport(spaceId, batchId)
+        return { ok: true }
+      }
 
       case 'files.upload': return this.uploadFile(p.spaceId, p)
 

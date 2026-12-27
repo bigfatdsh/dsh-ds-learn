@@ -3,7 +3,9 @@ import type {
   ImportBatchPage, ImportCommitResult, ImportPreview, KnowledgeEdge, KnowledgeEdgeInput, KnowledgeNode, KnowledgeNodeInput,
   LlmStatus, NodeDetail, Question, QuestionInput, QuestionListResult, Quiz, QuizConfig, QuizSubmission,
   ReportPayload, Settings, Space, TodayPayload, SessionMeta, KnowledgeDoc, KnowledgeDocSummary,
-  KnowledgeImportResult, KnowledgeSearchHit, ImportJobState,
+  KnowledgeImportResult, KnowledgeSearchHit, ImportJobState, ImportDeleteImpact, ImportDeleteResult,
+  QuestionDeleteImpact, QuestionDeleteResult, KnowledgeDeleteImpact, KnowledgeDeleteResult,
+  GraphNodeDeleteImpact, GraphEdgeDeleteImpact,
 } from './types.ts'
 
 export interface LearnRpc {
@@ -18,7 +20,8 @@ export interface LearnRpc {
   'knowledge.get': { params: { spaceId: string; id: string }; result: KnowledgeDoc }
   'knowledge.import': { params: { spaceId: string; title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }; result: KnowledgeImportResult }
   'knowledge.update': { params: { spaceId: string; id: string; patch: { title?: string; tags?: string[] } }; result: KnowledgeDoc }
-  'knowledge.delete': { params: { spaceId: string; id: string }; result: { ok: true } }
+  'knowledge.deleteImpact': { params: { spaceId: string; id: string }; result: KnowledgeDeleteImpact }
+  'knowledge.delete': { params: { spaceId: string; id: string }; result: KnowledgeDeleteResult }
   'knowledge.generateQuestions': { params: { spaceId: string; id: string }; result: { questions: number; nodes: number; warnings: string[] } }
   'knowledge.generateHandout': { params: { spaceId: string; tag?: string; title?: string }; result: KnowledgeDoc }
   'knowledge.search': { params: { spaceId: string; query: string; tag?: string; limit?: number }; result: KnowledgeSearchHit[] }
@@ -33,6 +36,8 @@ export interface LearnRpc {
   'questions.update': { params: { spaceId: string; id: string; patch: Partial<QuestionInput> & { archived?: boolean; status?: Question['status'] } }; result: Question }
   'questions.archive': { params: { spaceId: string; id: string }; result: Question }
   'questions.restore': { params: { spaceId: string; id: string }; result: Question }
+  'questions.deleteImpact': { params: { spaceId: string; id: string }; result: QuestionDeleteImpact }
+  'questions.delete': { params: { spaceId: string; id: string }; result: QuestionDeleteResult }
   'questions.attempt': { params: { spaceId: string; input: AttemptInput }; result: Attempt }
   'quizzes.create': { params: { spaceId: string; config: QuizConfig }; result: Quiz }
   'quizzes.get': { params: { spaceId: string; id: string }; result: Quiz }
@@ -45,8 +50,10 @@ export interface LearnRpc {
   'graph.createNode': { params: { spaceId: string; input: Partial<KnowledgeNodeInput> & { title: string } }; result: KnowledgeNode }
   'graph.updateNode': { params: { spaceId: string; nodeId: string; patch: Partial<KnowledgeNodeInput> & { status?: 'pending' | 'confirmed'; pinned?: boolean } }; result: KnowledgeNode }
   'graph.deleteNode': { params: { spaceId: string; nodeId: string }; result: { ok: true } }
+  'graph.deleteNodeImpact': { params: { spaceId: string; nodeId: string }; result: GraphNodeDeleteImpact }
   'graph.createEdge': { params: { spaceId: string; input: Partial<KnowledgeEdgeInput> & { from: string; to: string } }; result: KnowledgeEdge }
   'graph.updateEdge': { params: { spaceId: string; edgeId: string; patch: Partial<KnowledgeEdgeInput> & { status?: 'pending' | 'confirmed' } }; result: KnowledgeEdge }
+  'graph.deleteEdgeImpact': { params: { spaceId: string; edgeId: string }; result: GraphEdgeDeleteImpact }
   'graph.deleteEdge': { params: { spaceId: string; edgeId: string }; result: { ok: true } }
   'today.get': { params: { spaceId: string }; result: TodayPayload }
   'report.get': { params: { spaceId: string }; result: ReportPayload }
@@ -56,6 +63,8 @@ export interface LearnRpc {
   'imports.preview': { params: { spaceId: string; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }; result: ImportPreview }
   'imports.commit': { params: { spaceId: string; batchId: string; selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }; allowPartial?: boolean }; result: ImportCommitResult }
   'imports.undo': { params: { spaceId: string; batchId: string }; result: { ok: true } }
+  'imports.deleteImpact': { params: { spaceId: string; batchId: string }; result: ImportDeleteImpact }
+  'imports.delete': { params: { spaceId: string; batchId: string; removeContent?: boolean }; result: ImportDeleteResult }
   'files.upload': { params: { spaceId: string; name: string; mime: string; base64: string; kind?: string }; result: FileInfo }
   'ai.status': { params: Record<string, never>; result: LlmStatus }
   'ai.budget': { params: Record<string, never>; result: AiBudgetInfo }

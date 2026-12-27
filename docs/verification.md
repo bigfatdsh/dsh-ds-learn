@@ -1,6 +1,42 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.10.1）**：**v0.10.0 已取得真实 provider 6/6 证据**（批次 `imp_9714…`，B1 PDF，6/6 块、71 题）；**v0.10.1 是公式规范化/渲染修复，离线验证通过，但未重新调用真实 provider 做整批验收**。v0.10.1 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.10.1；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。本文件从「以下为历史记录」起是 2026-12-26 起按当时版本写下的旧记录（未修改），不代表当前版本结果。
+> **当前状态指引（2026-12-27，v0.11.0）**：当前版本是「导入内容/导入记录可删除性」补完（`package.json` / `APP_VERSION` = 0.11.0），离线 209/209 与副本演练通过；**真实用户库只完成 v9 迁移与只读核对，没有执行任何真实删除**。v0.11.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.11.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。**v0.10.0 已取得真实 provider 6/6 证据**（`imp_9714…`）；**v0.10.1 公式修复只读验证 132 字段/224 片段/KaTeX 0 错误，未重跑真实 provider**。本文件从「以下为历史记录」起是 2026-12-26 起按当时版本写下的旧记录（未修改），不代表当前版本结果。
+
+## v0.11.0 — 2026-12-27（导入内容/导入记录可删除性全面补完；`package.json` / `APP_VERSION` = 0.11.0）
+
+**结论先行**：v0.11.0 离线与副本演练通过；**真实用户库只完成 v9 迁移与只读核对，未执行任何真实删除**。v0.11.0 已安装（`application:"applied"`，version 0.11.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+
+### 已执行离线证据（2026-12-27 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **209/209** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 22.1s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 209 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，**0 次真实 provider 调用**）。新增 `test/deletion-store.test.mjs`、`test/service-deletion.test.mjs`、`test/client-deletion-content.test.mjs`、`test/client-graph-deletion.test.mjs` 及导入页状态/迁移回归；其中 `test/math-normalization.test.mjs` 14 项。
+- 新增覆盖：v9 归属回填、隐式 concept 节点入账、`liveCounts`、committed 仅删记录/同时删内容、blockers 整批零删除、undone 残留清理、AI job 隐藏脱敏且额度不变、文件安全清理（symlink/非目录/缺失）、题目/资料/节点/关系删除影响与审计、UI 确认状态与 tombstone。
+
+### 真实库只读核对（未执行任何真实删除）
+
+- 只读打开 `~/.dsh/ds-learn/desktop/learn.sqlite`：`user_version=9`；`PRAGMA integrity_check=ok`；`foreign_key_check` 0 行；`import_batch_items` **159 行**；`ai_jobs` **36 条**（33 条有 `batch_id`、3 条 legacy `import.*` 无 `batch_id`：2 done + 1 failed）；`import_batches=6`、`import_chunks=18`、`nodes=5` 仍在（未删除任何批次/内容）。
+- 未在真实库执行 `imports.delete` / `questions.delete` / `knowledge.delete` / `graph.deleteNode` / `graph.deleteEdge`；用户数据没有被清理。
+
+### 副本演练（真实库副本，不是真实库）
+
+- v8→v9：旧表行数与哈希无损、`FK check=0`、`import_batch_items` 回填 159。
+- 删除 `undone` 批次 `ea92…`：清掉 3 个残留节点；`99f1…` 仍有 2 个残留节点。
+- 删除 `preview_ready` 批次 `imp_9714…` 的导入记录（仅删记录）：隐藏 6 条 AI jobs、清 6 chunks，不删题库/其他批次；`countAiJobsToday` 保持 36；清掉该批文件目录而其他目录保留。
+- 以上均为数据库副本演练结果，不能写成已经在真实库删除。
+
+### 功能与边界摘要
+
+- DB v9 新增 `import_batch_items` 归属账本与 `ai_jobs.hidden_at`；回填来自 `knowledge_docs.import_batch_id`、题目/节点 `source.batchId`、`audit import.commit` 的 created 清单；修复 `createQuestion → resolveKnowledgeNodes` 隐式新建 concept 节点漏入 created；`commitImport` 记录本批全部 created；`ImportBatch.liveCounts` 与历史 `counts` 分离。
+- `imports.deleteImpact` / `imports.delete`：终态可删，active/paused/handle → `IMPORT_BUSY`；`committed` 可仅删记录（保留内容）或同时删内容（引用预检）；`undone` 强制清理残留；blockers（attempts、quiz_items、外部题关联、外部子节点、外部边）时内容整批零删除；AI jobs 保留计数、隐藏脱敏；只清安全 `dataDir/imports/<batchId>`，失败/跳过返回 warnings + `import.file_cleanup` 审计、不回滚 DB，无单独重试入口。
+- 单条删除：题目（attempts/quiz_items 阻断，子变题 `parent_question_id` 置 NULL 保留，Bank「已归档」可恢复）；资料（展示分块/answerRefs，不影响题/树/作答，仅清可确定答案出处引用/evidence）；知识树节点（展示题关联/边/子节点上移/quizRefs，清 `quiz_items.knowledge_node_ids` 与 `quiz_reports.byKnowledge`/`masteryDelta`，保留作答）与关系（UI 入口、影响模态、审计）。
+- UI：Import 删除按钮终态启用/active 禁用；删除 Modal 按 `removeContent` 模式显示文案、blockers/影响数/AI 额度提示；成功 tombstone 防轮询复活并更新 total/cursor；`warnings`/`clearedAnswerRefs` 持久提示；忙态/预览竞态修复；优先显示 `liveCounts` 并保留“导入时 …”历史 `counts`。Bank/Knowledge/Graph 正式确认 Modal、加载/失败/重试、旧响应丢弃、防重复；Knowledge 提交锁成功即释放。
+- 已知边界：旧 AI 任务无 `batch_id` 的按唯一时间窗+文件名回填 27/30，剩余 3 条无法唯一归属，保留为全局任务记录（仍计额度，删除旧批次不会隐藏它们）；旧 `answerRef` 等弱引用只清可确定字段；文件清理失败不回滚 DB，有 warning + 审计但无单独重试入口；**真实删除尚未在真实用户库执行，只做了副本演练**。
 
 ## v0.10.1 — 2026-12-27（数学公式规范化与预览渲染修复；`package.json` / `APP_VERSION` = 0.10.1）
 
@@ -19,7 +55,7 @@
 
 ### 验证（v0.10.1 离线）
 
-- 最终离线门禁见下表（163/163、build、check 45/45、tsc exit 0）。
+- 最终离线门禁见下表（209/209、build、check 45/45、tsc exit 0；最终累计，含 v0.11.0 删除用例）。
 - 真实批次只读验证（不产生新请求/不写库）：读取真实库 `imp_9714…` 的 71 题，按落库字段规范化后统计 **132 个字段发生规范化、224 个数学片段**，KaTeX 渲染 **0 个错误**、规范化后 **0 处明显公式残留**（扫描裸 TeX 命令、`^(`、`√` 等）、**幂等 0 失败**。这是对 v0.10.0 真实结果的离线回放验证，**不是 v0.10.1 的新真实调用**。
 - 残余边界：`normalizeMathMarkdown` 是确定性启发式，不是任意手写数学的万能识别器；它会保护普通中英文正文、Markdown 表格、代码与已有 `$...$`，对裸 TeX 环境混合正文采取不破坏性降级（完整环境才包裹，混合正文保持原文）；核心公式模式已通过真实批次 224 片段 KaTeX 验证（132 字段规范化、幂等 0 失败）；**v0.10.1 尚未重新做真实 provider 整批验收**，待下一次实际导入。
 
@@ -34,12 +70,12 @@
 | 检查 | 命令 | 结果 |
 |---|---|---|
 | TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
-| 全量测试 | `node --test "test/*.test.mjs"` | **163/163** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 9.5s |
+| 全量测试 | `node --test "test/*.test.mjs"` | **209/209** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 22.1s |
 | 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
 | 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []`（移除恒真门禁、新增版本宿主包检查） |
 
 - 工具误报说明：`plugin_doctor` 的静态扫描会把打包进来的 `unpdf` 中 `getWorkerSrc` 模板字符串 `await import("${new URL(e3, window.location).href}")` 当成缺失 import；该字符串在 v0.9.0 产物中同样存在，不是实际模块加载失败。v0.10.0 发布时曾用 `plugin_manager install_bundle` 得到 `application:"applied"`、version 0.10.0，且运行时 `include:ds-learn` / `include:preset-ds-learn-tutor` 均 `enabled=true, fiberPhase=active`（v0.10.0 历史安装记录）。
-- 163 项均为离线测试：fake AI、协议回放、本地 SQLite 与客户端状态/契约，**0 次真实 provider 调用**。覆盖最小提取（每页/块一次 `stage:'questions'`、reasoning 按 `off → low → 不显式指定` 降级、无自动二分/修复、空题 `noQuestionsReason` 约束）、失败页不丢成功页、16000/24000/32000 三档与每批 cap `max(3, 块数×3)`、partial 显式 `allowPartial`、预算阻断与恢复续跑、只重试未完成块、真实 total + seen-set 游标分页、旧 `preview_ready` 读取归一、v7→v8 迁移，以及 v0.10.1 数学规范化（14 项，含真实批次边界/误包防护 + 落库 1 项）等。新增/调整文件包括 `test/import-v010.integration.test.mjs`、`test/service-v010.test.mjs`、`test/store-v010.test.mjs`、`test/ai-minimal-extraction.test.mjs`、`test/client-import-state.test.mjs`、`test/math-normalization.test.mjs` 与 `test/fixtures/b1-pages/`。
+- 209 项均为离线测试（最终累计，含 v0.11.0 删除用例）：fake AI、协议回放、本地 SQLite 与客户端状态/契约，**0 次真实 provider 调用**。覆盖最小提取（每页/块一次 `stage:'questions'`、reasoning 按 `off → low → 不显式指定` 降级、无自动二分/修复、空题 `noQuestionsReason` 约束）、失败页不丢成功页、16000/24000/32000 三档与每批 cap `max(3, 块数×3)`、partial 显式 `allowPartial`、预算阻断与恢复续跑、只重试未完成块、真实 total + seen-set 游标分页、旧 `preview_ready` 读取归一、v7→v8 迁移，以及 v0.10.1 数学规范化（14 项，含真实批次边界/误包防护 + 落库 1 项）、v0.11.0 删除/归档/归属账本等。新增/调整文件包括 `test/import-v010.integration.test.mjs`、`test/service-v010.test.mjs`、`test/store-v010.test.mjs`、`test/ai-minimal-extraction.test.mjs`、`test/client-import-state.test.mjs`、`test/math-normalization.test.mjs`、`test/deletion-store.test.mjs`、`test/service-deletion.test.mjs`、`test/client-deletion-content.test.mjs`、`test/client-graph-deletion.test.mjs` 与 `test/fixtures/b1-pages/`。
 - 其中 `test/fixtures/b1-pages/source.pdf`（6 页真实 B1 PDF，约 358K）经真实页面渲染 → 真实 `LearnService`/`LearnAI` → fake `llm.stream` 回放 synthetic protocol questions 的离线 E2E 通过：6/6 页、9 道题、6 个 AIJob（均 `stage=questions`、`reasoningEffort=off`、`maxTokens=16000`）、每页渲染 PNG 哈希与捕获页一致、`budgetLimit=18`；回放元数据明确 `synthetic=true / realModelOutput=false`。该测试本身是 synthetic 离线回放，不替代真实 provider 证据（真实证据见上方 v0.10.0 段）。
 - 构建在临时副本执行以避免改写工作树 bundle；本项只证明当前源码可构建。
 

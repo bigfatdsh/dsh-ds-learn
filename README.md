@@ -11,15 +11,15 @@
 | 模块 | 能力 |
 |---|---|
 | 会话与标签 | **会话是学习单元**：所有导师会话进入同一个学习工作区，不再按科目新建工作区。每个会话可打多个标签（数学、高数…）；顶栏按标签聚合范围，多个带同一标签的会话共用题库与知识树（同名知识点合并，题目保留来源会话）。顶栏「会话标签」可管理所有历史/新会话的标签。 |
-| 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）。 |
+| 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）；支持归档/恢复与永久删除（作答/测验引用阻断，子变题保留）。 |
 | 错题库 | 不是题目副本，而是由作答证据派生的视图：答错自动进入，答对可恢复为「已攻克」；红色身份主题；支持待攻克/已攻克筛选与错题小测。 |
 | 测验 | 创建：选当前标签范围、**按题型填数量**（单选/多选/判断/填空/数值/简答/计算/论述，各 0–20、合计 1–60）、限时、基础/智能模式、错题优先。基础模式只出可自动判分的客观题；智能模式可用主观题，并按缺少的题型让 AI 生成相似变式补齐；题型不足时会明确提示，不偷偷改题型。支持自动保存草稿、断点继续、服务端截止时间、到点自动交卷。 |
-| 知识树 | Canvas 自动布局 + 缩放/平移/适应画面、搜索定位、会话筛选、节点/关系绘制、节点抽屉、附知识点分组、编辑/新增、关联关系、待确认节点确认或移除、掌握度证据链；导入统一跳转导入中心（不再在知识树内嵌分享链接导入）。 |
+| 知识树 | Canvas 自动布局 + 缩放/平移/适应画面、搜索定位、会话筛选、节点/关系绘制、节点抽屉、附知识点分组、编辑/新增、关联关系、待确认节点确认或移除、掌握度证据链；导入统一跳转导入中心（不再在知识树内嵌分享链接导入）；v0.11.0 起支持节点/关系删除（影响模态、子节点上移、清测验快照引用、保留作答与审计）。 |
 | 掌握度 | 贝叶斯式证据累加：答对/答错、题目难度、提示次数、作答信心、时间衰减；错题未清红色标记；颜色随证据由红→橙→黄绿→绿连续变化；讲解/作答可追溯。 |
 | 今日学习 | 今日主行动、到期知识、薄弱知识、错题、最近测验、关键统计；从「孩子该练什么」直接进入题单。 |
 | 学习报告 | 正确率/独立正确率/延迟保持率、掌握度分布、14 天趋势、薄弱知识、错因分布与下一步建议。 |
-| 导入中心 | **唯一导入入口**：文件（DOCX / PDF / XLSX / CSV / Markdown / TXT，≤42MB；host RPC body 80MB 容纳 base64）、粘贴文本、DeepSeek 分享链接；旧 `knowledge.import` / `knowledge.generateQuestions` 已禁用。v0.10.0 起关键路径为**题目优先**：PDF / 图片 / Word / Excel 经页面渲染后由 AI 逐页/逐块只提取题目与材料已有答案；不再自动执行全文转写、文档分类、知识点/关系抽取、答案区/知识库匹配、双解补答与相似题。预览显示已分析 x/y 块、失败/阻断块与逐块错误；`partial` 必须显式二次确认（`allowPartial`）才能导入；历史支持真实总数、游标分页与加载更多。v0.10.1 起数学公式经规范化后用 KaTeX 渲染（历史批次无需迁移）。详见下方「导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）」。 |
-| 知识库 | **已导入资料的浏览/检索/讲义/删除页**，不再提供独立导入入口；所有资料通过导入中心导入并一次保存资料正文+分块+标签+导入批次 id，作为模型参考资料（文本导入正文为完整原文；页面导入为明确标注的题目索引文本，非完整原文）。导师工具 `learn_search_knowledge` 按会话标签检索带出处的片段。 |
+| 导入中心 | **唯一导入入口**：文件（DOCX / PDF / XLSX / CSV / Markdown / TXT，≤42MB；host RPC body 80MB 容纳 base64）、粘贴文本、DeepSeek 分享链接；旧 `knowledge.import` / `knowledge.generateQuestions` 已禁用。v0.10.0 起关键路径为**题目优先**：PDF / 图片 / Word / Excel 经页面渲染后由 AI 逐页/逐块只提取题目与材料已有答案；不再自动执行全文转写、文档分类、知识点/关系抽取、答案区/知识库匹配、双解补答与相似题。预览显示已分析 x/y 块、失败/阻断块与逐块错误；`partial` 必须显式二次确认（`allowPartial`）才能导入；历史支持真实总数、游标分页与加载更多。v0.10.1 起数学公式经规范化后用 KaTeX 渲染（历史批次无需迁移）。v0.11.0 起导入记录可永久删除（仅删记录保留内容 / 同时删内容，遵守引用阻断与文件清理警告）。详见下方「导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）」与「删除与归档（v0.11.0）」。 |
+| 知识库 | **已导入资料的浏览/检索/讲义/删除页**，不再提供独立导入入口；所有资料通过导入中心导入并一次保存资料正文+分块+标签+导入批次 id，作为模型参考资料（文本导入正文为完整原文；页面导入为明确标注的题目索引文本，非完整原文）。导师工具 `learn_search_knowledge` 按会话标签检索带出处的片段；支持永久删除资料（清理可确定答案出处引用，不影响题目/知识树/作答）。 |
 | 生成讲义 | 知识库中的「一键生成讲义」按当前标签汇总资料、知识树知识点和例题，生成带来源引用、可编辑下载 Markdown 的讲义，并保存回知识库；素材覆盖不完整或正文被截断时会明确提示；受每日 AI 上限与后台任务记录约束。 |
 | 设置 | 外观（主题/动效/晨雾/高对比）、学习节奏、AI 自动化与每日上限、后台模型、任务记录、JSON 备份导出。 |
 | AI 导师 | 独立 `ds-learn-tutor` 预设：复制标准预设完整工具组合（含 todo、web、文档、子代理、工作流等）并加入 `learn_*` 工具；Computer Use 沿用 DSH CUA 默认机制（macOS/Windows 的 `cua_run_code`）。Learn 内不提供预设切换入口。 |
@@ -49,7 +49,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染，离线验证通过，但未重新调用真实 provider 做整批验收。v0.10.1 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.10.1；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染，离线验证通过，但未重新调用真实 provider 做整批验收。v0.11.0 新增导入内容/记录删除能力（见「删除与归档（v0.11.0）」）；v0.11.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.11.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
 
 ### 关键路径（已启用）
 
@@ -87,6 +87,32 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 - 文件解码/保存、PDF/Office 页面渲染仍在 `imports.start` 返回前同步完成，之后逐页/逐块 AI 提取才在 Host 后台运行；长文档的 `imports.start` 可能等待渲染完成。`imports.preview` 是等待完成的同步兼容入口。任务启动后页面可关闭，AI 提取留在 Host；刷新页面可继续看进度。
 
+## 删除与归档（v0.11.0）
+
+> v0.11.0 补完“导入内容/导入记录可删除性”。**真实用户库只做了 v9 迁移与只读核对，没有执行任何真实删除；删除演练全部在数据库副本。** 详见本节末尾与 [docs/verification.md](docs/verification.md)。
+
+### 导入记录删除（`imports.deleteImpact` / `imports.delete`）
+
+- **归属账本（DB v9）**：新增 `import_batch_items`（记录 batch → question / node / edge / document 的 created 归属），回填来源为 `knowledge_docs.import_batch_id`、题目/节点的 `source.batchId`、`audit import.commit` 的 created 清单；修复 `createQuestion → resolveKnowledgeNodes` 隐式新建 concept 节点未记入 created 的问题，`commitImport` 现在记录本批 created 的全部内容。`ImportBatch.liveCounts`（当前仍存在的本批内容）与历史 `counts`（导入时数量）分开。
+- **可删范围**：终态记录可删；`committed` 支持「仅删除记录，保留已导入内容」（清 `knowledge_docs.import_batch_id`、隐藏并脱敏该批 AI 任务，题库/知识树/作答不变）或「同时删除内容」（先跑引用预检）；`undone` 删除记录时会强制安全清理仍存在的残留内容；运行中/暂停中或仍有 job handle 时返回 `IMPORT_BUSY`。存在 `blockers`（题目有 `attempts` / `quiz_items` 引用、节点被外部题目关联或有外部子节点、外部边等）时内容清理整批零删除；`committed` 仍可仅删记录保留内容。
+- **AI 任务与额度**：被删批次的 `ai_jobs` 不物理删除（继续计入每日额度），改为 `hidden_at` 隐藏并按白名单脱敏（清 `inputPreview`、`partialText`、`error` 等，保留用量/状态等安全字段）；`ai.jobs` 只列出未隐藏任务，`countAiJobsToday` 不变。
+- **原文件清理**：只按安全 `batchId` 清理 `dataDir/imports/<batchId>`（校验字符集与范围、`lstat` 拒绝符号链接或非目录）；缺失目录按幂等处理；失败/跳过返回 `warnings` 并写 `import.file_cleanup` 审计，**不回滚数据库**；**目前没有单独的“重试清理”入口**。
+- **界面**：导入历史在终态显示删除入口（运行中禁用）；确认 Modal 按“仅删记录 / 同时删内容”给出不同文案，并展示 blockers、影响数、AI 额度提示；成功后用 tombstone 防轮询把已删记录复活，更新 `total`/cursor；`warnings` / `clearedAnswerRefs` 持续提示；忙态/旧预览响应的竞态已修复。当前数量优先用 `liveCounts`，并保留“导入时 …”的历史 `counts` 展示。
+
+### 单条永久删除与归档
+
+- **题库**：新增「已归档」页签可恢复；卡片菜单与详情都可永久删除（确认 Modal 先加载 `questions.deleteImpact`，展示节点关联/子变题影响）。有 `attempts` 或 `quiz_items` 引用时阻断；否则删题，将子变题的 `parent_question_id` 置 NULL（子题保留）并写 `question.delete` 审计。
+- **知识库**：`knowledge.deleteImpact` 展示分块数与 `answerRefs`；删除资料不影响题目/知识树/作答，只清理可确定的答案出处引用/evidence，并写 `knowledge.delete` 审计。
+- **知识树**：`graph.deleteNodeImpact` 展示题目关联/边/子节点（删除后上移）/quizRefs；删除节点会清 `quiz_items.knowledge_node_ids` 与 `quiz_reports.byKnowledge` / `masteryDelta`，保留题目与作答，并写审计；关系删除也有 UI 入口、影响模态与审计。
+- Bank / Knowledge / Graph 的删除均走正式确认 Modal（加载/失败/重试、旧响应丢弃、防重复提交；Knowledge 的提交锁在成功时立即释放）。
+
+### 已知边界
+
+- 旧 AI 任务没有 `batch_id`：v9 迁移按“唯一时间窗 + 文件名”回填 27/30；剩余 3 条无法唯一归属，保留为全局任务记录（仍计额度，删除旧批次不会隐藏它们）。
+- 旧 `answerRef` 等弱引用清理逻辑只清理可确定字段，不猜测无法确定的关系。
+- 数据库删除在事务中完成；文件清理在数据库提交后单独执行，失败不回滚 DB，只给 `warnings` + 审计，且当前没有单独重试入口。
+- 真实用户库未执行任何删除；副本演练结果见 [docs/verification.md](docs/verification.md)。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -108,7 +134,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用且 `dailyAiLimit > 0`（默认 30 次/日）；额度用尽或模型不可用时页面会如实提示，不回退本地文本识别，也不会生成假题目。导入启动与重试在额度为 0 时会被拒绝并显示重置时间；单纯代码判分的客观题仍可正常作答。智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配、双解补答/AI 验证、相似题生成（旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.10.1 离线证据**：tsc、build、45 项静态门禁、`node --test` **163/163** 通过（`test/math-normalization.test.mjs` 14 项，含真实批次边界/误包防护；`questions` 规范化落库 1 项；含真实 B1 PDF 渲染 + fake `llm.stream` 回放的 synthetic 6/6 离线 E2E，不是真实 provider 调用）；对真实批次 `imp_9714…` 的 71 题只读离线规范化得到 132 个字段变化、224 个数学片段、KaTeX 0 错误/0 明显残留/幂等 0 失败。**v0.10.0 已取得真实 provider 6/6 证据**：批次 `imp_9714b234-e38b-4e47-9239-06737d2d6745`（B1 PDF，6/6 chunks、71 题；6 个 `import.analyze` AI job 全 done、finishKind=stop、reasoningEffort=off、maxTokens=16000，output tokens 951/866/894/902/658/2145；今日 jobs 36 = 旧 30 + 新 6，限额此时为 500；早先 30/30 为历史事实）。**v0.10.1 未再真实调用 provider 做整批验收**，真实重跑待下一次实际导入。7→8 迁移在真实库副本演练无损，旧 1/6 批次读取层归一为 `partial`。v0.10.1 已安装（`application:"applied"`，version 0.10.1；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.11.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **209/209** 通过（新增 `test/deletion-store.test.mjs`、`test/service-deletion.test.mjs`、`test/client-deletion-content.test.mjs`、`test/client-graph-deletion.test.mjs` 与导入页状态/迁移用例；`test/math-normalization.test.mjs` 14 项；含真实 B1 PDF 渲染 + fake `llm.stream` 回放的 synthetic 6/6 离线 E2E，不是真实 provider 调用）。**v0.11.0 数据（只读）**：真实库 `user_version=9`、`integrity_check=ok`、`import_batch_items` 159 行；36 条 `ai_jobs` 中 33 条有 `batch_id`，3 条 legacy `import.*` 未归属；6 批次 / 18 chunks / 5 nodes 仍在——**没有在真实库执行删除**。副本演练 v8→v9 无损、FK check=0、回填 159；删除 `preview_ready` 批次 `imp_9714…` 记录时隐藏 6 条 AI job、清 6 chunks、不删题库/其他批次，`countAiJobsToday` 保持 36，对应文件目录清掉而其他目录保留。**v0.10.0 已取得真实 provider 6/6 证据**：批次 `imp_9714…`（B1 PDF，6/6 chunks、71 题；6 个 `import.analyze` job 全 done、finishKind=stop、reasoningEffort=off、maxTokens=16000）；v0.10.1 公式修复对真实批次只读验证 132 字段/224 片段/KaTeX 0 错误，未重跑真实 provider。v0.11.0 已安装（`application:"applied"`，version 0.11.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

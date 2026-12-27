@@ -69,7 +69,7 @@ function addChunk(store, batchId, index, status, overrides = {}) {
   )
 }
 
-test('v8 migration adds AI job columns and indexes without losing old data', () => {
+test('v8/v9 migrations add AI job, ledger and pagination structures without losing old data', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-learn-migrate-v010-'))
   const file = path.join(dir, 'learn.sqlite')
   try {
@@ -81,6 +81,10 @@ test('v8 migration adds AI job columns and indexes without losing old data', () 
         summary TEXT NOT NULL DEFAULT '', params TEXT NOT NULL DEFAULT '{}', result TEXT, error TEXT,
         model TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, finished_at TEXT
       );
+      CREATE TABLE knowledge_docs (id TEXT PRIMARY KEY, space_id TEXT, import_batch_id TEXT, created_at TEXT);
+      CREATE TABLE questions (id TEXT PRIMARY KEY, space_id TEXT, source TEXT, created_at TEXT);
+      CREATE TABLE nodes (id TEXT PRIMARY KEY, space_id TEXT, source TEXT, created_at TEXT);
+      CREATE TABLE audit (id TEXT PRIMARY KEY, space_id TEXT, at TEXT, kind TEXT, diff TEXT);
       INSERT INTO import_batches(id, space_id, created_at)
         VALUES ('imp_old', 'space_old', '2026-01-01T00:00:00.000Z');
       INSERT INTO ai_jobs(id, space_id, kind, status, summary, params, result, error, model, created_at, finished_at)
@@ -91,7 +95,7 @@ test('v8 migration adds AI job columns and indexes without losing old data', () 
     old.close()
 
     let store = new LearnStore(file)
-    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 8)
+    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 9)
     const columns = store.db.prepare('PRAGMA table_info(ai_jobs)').all().map(column => column.name)
     for (const name of ['batch_id', 'run_id', 'stage']) assert.ok(columns.includes(name), `missing ai_jobs.${name}`)
     for (const index of ['idx_ai_jobs_batch', 'idx_ai_jobs_run']) {
@@ -114,7 +118,7 @@ test('v8 migration adds AI job columns and indexes without losing old data', () 
     store.close()
 
     store = new LearnStore(file)
-    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 8)
+    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 9)
     assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM ai_jobs').get().n, 1)
     store.close()
   } finally {
@@ -125,7 +129,7 @@ test('v8 migration adds AI job columns and indexes without losing old data', () 
 test('import history page reports true total, stable cursor and priority order', () => {
   const { store, cleanup } = tempStore()
   try {
-    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 8)
+    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 9)
     const space = store.ensureDefaultSpace()
     const other = store.createSpace({ name: '另一个学习区' })
     const statuses = [

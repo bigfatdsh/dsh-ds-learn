@@ -1,16 +1,26 @@
 import React from 'react'
-import type { KnowledgeDoc, KnowledgeDocSummary } from '../../shared/types.ts'
+import type { KnowledgeDeleteImpact, KnowledgeDoc, KnowledgeDocSummary } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
 import { Icon } from '../icons.tsx'
 import { MathText } from '../math.tsx'
-import { Badge, Button, EmptyState, Modal } from '../ui.tsx'
+import { Badge, Button, EmptyState, InlineNotice, Modal, Spinner } from '../ui.tsx'
 import css from './knowledge.css'
+import { knowledgeDeleteGuidance, knowledgeDeleteSuccessToast } from './delete-state.ts'
 
 const KIND_LABEL: Record<string, string> = { file: '文件', share: 'DeepSeek 会话', text: '粘贴文本', handout: 'AI 讲义' }
 
 function errorText(error: any, fallback: string): string {
   return String(error?.message ?? error?.rpcError?.message ?? fallback)
+}
+
+interface KnowledgeDeleteState {
+  doc: KnowledgeDoc
+  impact: KnowledgeDeleteImpact | null
+  loading: boolean
+  error: string
+  deleting: boolean
+  restoreDetail: boolean
 }
 
 /**
@@ -27,8 +37,13 @@ export function KnowledgePage(): React.ReactElement {
   const [detail, setDetail] = React.useState<KnowledgeDoc | null>(null)
   const [detailLoading, setDetailLoading] = React.useState(false)
   const [handoutBusy, setHandoutBusy] = React.useState(false)
-  const [deleting, setDeleting] = React.useState(false)
+  const [deleteState, setDeleteState] = React.useState<KnowledgeDeleteState | null>(null)
   const seqRef = React.useRef(0)
+  const detailSeqRef = React.useRef(0)
+  const deleteSeqRef = React.useRef(0)
+  const deleteLockRef = React.useRef(false)
+  const spaceIdRef = React.useRef(spaceId)
+  spaceIdRef.current = spaceId
 
   const load = React.useCallback(async () => {
     const seq = ++seqRef.current
@@ -47,6 +62,15 @@ export function KnowledgePage(): React.ReactElement {
 
   React.useEffect(() => { void load() }, [load, dsl.activeTag, dsl.refreshKey])
 
+  React.useEffect(() => {
+    detailSeqRef.current += 1
+    deleteSeqRef.current += 1
+    deleteLockRef.current = false
+    setDetail(null)
+    setDetailLoading(false)
+    setDeleteState(null)
+  }, [spaceId])
+
   const generateHandout = async () => {
     if (handoutBusy) return
     setHandoutBusy(true)
@@ -62,31 +86,94 @@ export function KnowledgePage(): React.ReactElement {
   }
 
   const openDoc = async (id: string) => {
+    const seq = ++detailSeqRef.current
+    const requestSpaceId = spaceId
     setDetailLoading(true)
     try {
-      const doc = await api.getKnowledge(spaceId, id)
+      const doc = await api.getKnowledge(requestSpaceId, id)
+      if (seq !== detailSeqRef.current || spaceIdRef.current !== requestSpaceId) return
       setDetail(doc)
     } catch (err: any) {
+      if (seq !== detailSeqRef.current || spaceIdRef.current !== requestSpaceId) return
       dsl.toast(errorText(err, '读取资料失败。'), 'error')
-    } finally { setDetailLoading(false) }
+    } finally { if (seq === detailSeqRef.current) setDetailLoading(false) }
   }
 
-  const removeDoc = async (doc: KnowledgeDoc) => {
-    if (deleting) return
-    const note = doc.importBatchId
-      ? '只删除知识库中的这份资料，不会删除题库题目、知识树节点或历史作答。'
-      : '只删除知识库中的这份资料；旧版自动生成的题目和知识点不会被删除。'
-    if (!window.confirm(`删除知识库资料《${doc.title}》？${note}`)) return
-    setDeleting(true)
+  const loadDeleteImpact = React.useCallback((doc: KnowledgeDoc, restoreDetail: boolean) => {
+    const seq = ++deleteSeqRef.current
+    const requestSpaceId = spaceId
+    setDeleteState({ doc, impact: null, loading: true, error: '', deleting: false, restoreDetail })
+    api.getKnowledgeDeleteImpact(requestSpaceId, doc.id).then(impact => {
+      if (seq !== deleteSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      if (!impact || impact.docId !== doc.id) {
+        setDeleteState(prev => prev && prev.doc.id === doc.id
+          ? { ...prev, loading: false, error: '删除影响数据与当前资料不一致，请重试检查。' }
+          : prev)
+        return
+      }
+      setDeleteState(prev => prev && prev.doc.id === doc.id
+        ? { ...prev, impact, loading: false, error: '' }
+        : prev)
+    }).catch((err: any) => {
+      if (seq !== deleteSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      setDeleteState(prev => prev && prev.doc.id === doc.id
+        ? { ...prev, loading: false, error: errorText(err, '读取知识库删除影响失败，请重试。') }
+        : prev)
+    })
+  }, [spaceId])
+
+  const openDelete = React.useCallback((doc: KnowledgeDoc) => {
+    if (deleteLockRef.current) return
+    detailSeqRef.current += 1
+    setDetail(null)
+    loadDeleteImpact(doc, true)
+  }, [loadDeleteImpact])
+
+  const retryDeleteImpact = React.useCallback(() => {
+    if (!deleteState || deleteState.loading || deleteState.deleting || deleteLockRef.current) return
+    loadDeleteImpact(deleteState.doc, deleteState.restoreDetail)
+  }, [deleteState, loadDeleteImpact])
+
+  const closeDelete = React.useCallback(() => {
+    if (deleteState?.deleting || deleteLockRef.current) return
+    const restore = deleteState?.restoreDetail ? deleteState.doc : null
+    deleteSeqRef.current += 1
+    setDeleteState(null)
+    if (restore) setDetail(restore)
+  }, [deleteState])
+
+  const confirmDelete = React.useCallback(async () => {
+    const target = deleteState
+    if (!target || !target.impact || target.loading || target.deleting || deleteLockRef.current) return
+    if (!knowledgeDeleteGuidance(target.impact).allowed) return
+    const seq = deleteSeqRef.current
+    const requestSpaceId = spaceId
+    deleteLockRef.current = true
+    setDeleteState(prev => prev && prev.doc.id === target.doc.id ? { ...prev, deleting: true, error: '' } : prev)
     try {
-      await api.deleteKnowledge(spaceId, doc.id)
-      setDetail(null)
-      dsl.toast('已删除知识库资料。', 'success')
-      await load(); await dsl.refreshSpaces()
+      const result = await api.deleteKnowledge(requestSpaceId, target.doc.id)
+      if (seq !== deleteSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      if (!result || result.ok !== true) throw new Error('删除结果异常，请刷新知识库后确认。')
+      deleteSeqRef.current += 1
+      setDeleteState(null)
+      setDetail(prev => prev && prev.id === target.doc.id ? null : prev)
+      setDocs(prev => prev.filter(doc => doc.id !== target.doc.id))
+      // The destructive request is finished and its dialog is closed. Let a
+      // second delete start while the list/spaces refresh continues; load()
+      // uses seqRef so an older refresh cannot overwrite a newer result.
+      deleteLockRef.current = false
+      dsl.toast(knowledgeDeleteSuccessToast(result), 'success')
+      await load()
+      await dsl.refreshSpaces()
     } catch (err: any) {
-      dsl.toast(errorText(err, '删除资料失败。'), 'error')
-    } finally { setDeleting(false) }
-  }
+      if (seq === deleteSeqRef.current && spaceIdRef.current === requestSpaceId) {
+        deleteLockRef.current = false
+        setDeleteState(prev => prev && prev.doc.id === target.doc.id
+          ? { ...prev, deleting: false, error: errorText(err, '删除资料失败，请重试。') }
+          : prev)
+      }
+    }
+  }, [deleteState, dsl, load, spaceId])
 
   const download = (doc: KnowledgeDoc) => {
     const blob = new Blob([doc.text], { type: 'text/markdown;charset=utf-8' })
@@ -100,6 +187,7 @@ export function KnowledgePage(): React.ReactElement {
 
   const goImport = () => dsl.navigate('import')
   const scopeLabel = dsl.activeTag || '全部标签'
+  const deleteGuidance = deleteState?.impact ? knowledgeDeleteGuidance(deleteState.impact) : null
   return (
     <div className="dsl-kn">
       <style>{css}</style>
@@ -169,7 +257,7 @@ export function KnowledgePage(): React.ReactElement {
       <Modal open={!!detail} onClose={() => setDetail(null)} title={detail?.title ?? '资料'} icon={detail?.kind === 'handout' ? 'sparkles' : 'book'} size="lg"
         footer={detail ? <>
           <Button onClick={() => setDetail(null)}>关闭</Button>
-          <Button icon="trash" variant="danger" loading={deleting} onClick={() => void removeDoc(detail)}>删除资料</Button>
+          <Button icon="trash" variant="danger" onClick={() => openDelete(detail)}>删除资料</Button>
           <Button icon="download" variant="primary" onClick={() => download(detail)}>下载 Markdown</Button>
         </> : null}>
         {detail ? (
@@ -185,6 +273,74 @@ export function KnowledgePage(): React.ReactElement {
           </div>
         ) : null}
       </Modal>
+
+      {deleteState ? (
+        <Modal
+          open
+          onClose={closeDelete}
+          title="永久删除知识库资料？"
+          description="删除后无法恢复。请先确认影响范围。"
+          icon="trash"
+          size="md"
+          footer={(
+            <>
+              <Button variant="secondary" data-autofocus disabled={deleteState.deleting} onClick={closeDelete}>取消</Button>
+              {!deleteState.impact && !deleteState.loading ? (
+                <Button variant="secondary" icon="refresh" disabled={deleteState.deleting} onClick={retryDeleteImpact}>重试检查</Button>
+              ) : null}
+              {deleteGuidance ? (
+                <Button
+                  variant="danger"
+                  icon="trash"
+                  loading={deleteState.deleting}
+                  disabled={!deleteGuidance.allowed || deleteState.deleting}
+                  title={!deleteGuidance.allowed ? deleteGuidance.blockers[0] : undefined}
+                  onClick={() => void confirmDelete()}
+                >
+                  {deleteState.error ? '重试删除' : '确认永久删除'}
+                </Button>
+              ) : null}
+            </>
+          )}
+        >
+          <div className="dsl-kn-delete">
+            <div className="dsl-kn-delete-doc">
+              <span className="dsl-kn-delete-label">资料</span>
+              <p className="dsl-kn-delete-title" title={deleteState.doc.title}>{deleteState.doc.title || '（未命名资料）'}</p>
+            </div>
+            {deleteState.loading ? <Spinner label="正在检查删除影响…" /> : null}
+            {deleteState.error ? <InlineNotice tone="error" icon="alert">{deleteState.error}</InlineNotice> : null}
+            {deleteGuidance ? (
+              <>
+                <div className="dsl-kn-delete-stats" aria-label="删除影响">
+                  <div className="dsl-kn-delete-stat">
+                    <span>分块数</span>
+                    <strong>{deleteGuidance.chunks}</strong>
+                  </div>
+                  <div className="dsl-kn-delete-stat">
+                    <span>答案出处引用</span>
+                    <strong>{deleteGuidance.answerRefs}</strong>
+                  </div>
+                </div>
+                <InlineNotice tone="info" icon="book">{deleteGuidance.retentionNotice}</InlineNotice>
+                <InlineNotice tone={deleteGuidance.answerRefs > 0 ? 'warn' : 'info'} icon="link">
+                  {deleteGuidance.answerRefNotice}
+                </InlineNotice>
+                {!deleteGuidance.allowed ? (
+                  <InlineNotice tone="error" icon="alert">
+                    <div className="dsl-kn-delete-blockers">
+                      <strong>当前资料不能删除：</strong>
+                      <ul>
+                        {deleteGuidance.blockers.map((blocker, index) => <li key={index}>{blocker}</li>)}
+                      </ul>
+                    </div>
+                  </InlineNotice>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        </Modal>
+      ) : null}
     </div>
   )
 }

@@ -3,6 +3,8 @@ import type {
   AIJob, AiBudgetInfo, AiTokenUsage, AnswerSpec, Attempt, AttemptAnswer, AttemptContext, AttemptInput, BootstrapPayload, Confidence,
   EdgeRelation, GraphPayload, ImportBatch, ImportPreview, KnowledgeDelta, KnowledgeEdge, KnowledgeEdgeInput,
   ImportBatchPage, ImportChunkFailure,
+  GraphEdgeDeleteImpact, GraphNodeDeleteImpact, ImportDeleteBlocker, ImportDeleteImpact,
+  KnowledgeDeleteImpact, KnowledgeDeleteResult, QuestionDeleteImpact, QuestionDeleteResult,
   KnowledgeNode, KnowledgeNodeInput, MasteryEvidence, MasteryView, NodeDetail, NodeKind, Question, QuestionInput,
   QuestionOption, QuestionStats, QuestionType, Quiz, QuizConfig, QuizMode, QuizQuestionView, QuizReport,
   QuizResultItem, QuizSubmission, QuizStatus, ReportPayload, Settings, SourceRef, Space, TodayPayload, WrongState,
@@ -30,6 +32,23 @@ export class LearnError extends Error {
 }
 
 type Row = Record<string, any>
+const IMPORT_ACTIVE_STATUSES = new Set(['queued', 'analyzing', 'answering', 'paused'])
+
+interface ImportOwnedItems {
+  questions: string[]
+  nodes: string[]
+  edges: string[]
+  documents: string[]
+}
+
+type ImportLiveCounts = { questions: number; nodes: number; edges: number; documents: number }
+
+interface ImportDeleteContentResult {
+  counts: ImportLiveCounts
+  clearedAnswerRefs: number
+  detachedChildren: number
+}
+
 const QUESTION_TYPE_ORDER: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const MAX_IMPORT_CHUNK_FAILURES = 20
 const IMPORT_BATCH_PRIORITY_SQL = `CASE
@@ -80,6 +99,11 @@ function cleanString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const text = value.trim()
   return text ? text : undefined
+}
+
+function compactLabel(value: unknown, max = 60): string {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim()
+  return text.length > max ? `${text.slice(0, max)}…` : text
 }
 
 function numberArray(value: unknown): number[] {
@@ -515,9 +539,54 @@ export class LearnStore {
     return this.getKnowledgeDoc(spaceId, id)
   }
 
-  deleteKnowledgeDoc(spaceId: string, id: string): void {
-    this.getKnowledgeDoc(spaceId, id)
-    this.run('DELETE FROM knowledge_docs WHERE id=? AND space_id=?', id, spaceId)
+  private questionIdsReferencingDocs(spaceId: string, docIds: string[]): string[] {
+    const wanted = new Set(docIds.filter(Boolean))
+    if (wanted.size === 0) return []
+    const rows = this.all<{ id: string; answer_ref: string | null }>(
+      'SELECT id, answer_ref FROM questions WHERE space_id=? AND answer_ref IS NOT NULL', spaceId,
+    )
+    const ids: string[] = []
+    for (const row of rows) {
+      const ref = json<unknown>(row.answer_ref, undefined)
+      if (isRecord(ref) && typeof ref.knowledgeDocId === 'string' && wanted.has(ref.knowledgeDocId)) ids.push(row.id)
+    }
+    return ids
+  }
+
+  private clearAnswerRefsForDocs(spaceId: string, docIds: string[]): number {
+    const questionIds = this.questionIdsReferencingDocs(spaceId, docIds)
+    if (questionIds.length === 0) return 0
+    const placeholders = questionIds.map(() => '?').join(', ')
+    this.run(
+      `UPDATE questions SET answer_ref=NULL, answer_evidence=NULL, updated_at=? WHERE space_id=? AND id IN (${placeholders})`,
+      nowIso(), spaceId, ...questionIds,
+    )
+    return questionIds.length
+  }
+
+  getKnowledgeDocDeleteImpact(spaceId: string, id: string): KnowledgeDeleteImpact {
+    const doc = this.getKnowledgeDoc(spaceId, id)
+    const chunks = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM knowledge_chunks WHERE doc_id=?', id)?.n ?? 0)
+    const answerRefs = this.questionIdsReferencingDocs(spaceId, [id]).length
+    const messages = [`将删除资料「${compactLabel(doc.title, 80)}」的 ${chunks} 个知识分块。`]
+    messages.push(answerRefs > 0
+      ? `将清理 ${answerRefs} 条答案出处引用（题目和答案正文保留）。`
+      : '当前没有题目的答案出处引用该资料。')
+    return { docId: id, title: doc.title, chunks, answerRefs, canDelete: true, messages }
+  }
+
+  deleteKnowledgeDoc(spaceId: string, id: string): KnowledgeDeleteResult {
+    const doc = this.getKnowledgeDoc(spaceId, id)
+    return this.tx(() => {
+      const deletedChunks = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM knowledge_chunks WHERE doc_id=?', id)?.n ?? 0)
+      const clearedAnswerRefs = this.clearAnswerRefsForDocs(spaceId, [id])
+      this.run('DELETE FROM knowledge_docs WHERE id=? AND space_id=?', id, spaceId)
+      this.recordAudit(
+        spaceId, 'knowledge.delete', `删除资料「${compactLabel(doc.title, 80)}」`,
+        { docId: id, clearedAnswerRefs, deletedChunks }, 'knowledge', id,
+      )
+      return { ok: true as const, clearedAnswerRefs, deletedChunks }
+    })
   }
 
   knowledgeChunks(spaceId: string, tagOverride?: string): Array<{ doc: KnowledgeDocSummary; chunks: KnowledgeChunk[] }> {
@@ -797,7 +866,7 @@ export class LearnStore {
     return { items: questions.slice(offset, offset + limit), total }
   }
 
-  private resolveKnowledgeNodes(spaceId: string, ids: unknown, titles: unknown, source: SourceRef, aiGenerated: boolean): string[] {
+  private resolveKnowledgeNodes(spaceId: string, ids: unknown, titles: unknown, source: SourceRef, aiGenerated: boolean, createdNodeIds?: Set<string>): string[] {
     const out = new Set<string>()
     for (const id of asStringArray(ids)) {
       const row = this.one<{ id: string }>('SELECT id FROM nodes WHERE id=? AND space_id=?', id, spaceId)
@@ -813,6 +882,7 @@ export class LearnStore {
           source, sessionIds: source.sessionId ? [source.sessionId] : [], aiGenerated, status: 'confirmed',
         })
         row = { id: created.id }
+        createdNodeIds?.add(created.id)
       } else {
         const existing = this.one<Row>('SELECT session_ids FROM nodes WHERE id=?', row.id)
         const ids2 = new Set(json<string[]>(existing?.session_ids, []))
@@ -824,7 +894,7 @@ export class LearnStore {
     return [...out]
   }
 
-  createQuestion(input: QuestionInput, opts: { allowDuplicate?: boolean } = {}): Question {
+  createQuestion(input: QuestionInput, opts: { allowDuplicate?: boolean; createdNodeIds?: Set<string> } = {}): Question {
     this.getSpace(input.spaceId)
     const n = normalizeQuestionCore(input)
     const now = nowIso()
@@ -860,7 +930,7 @@ export class LearnStore {
         now, now,
       )
       const nodeSource: SourceRef = input.sessionId && !source.sessionId ? { ...source, sessionId: input.sessionId } : source
-      const nodeIds = this.resolveKnowledgeNodes(input.spaceId, input.knowledgeNodeIds, input.knowledgeTitles, nodeSource, aiGenerated)
+      const nodeIds = this.resolveKnowledgeNodes(input.spaceId, input.knowledgeNodeIds, input.knowledgeTitles, nodeSource, aiGenerated, opts.createdNodeIds)
       for (const nodeId of nodeIds) {
         this.run('INSERT OR IGNORE INTO question_nodes(question_id, node_id) VALUES(?, ?)', id, nodeId)
       }
@@ -937,6 +1007,38 @@ export class LearnStore {
     const q = this.getQuestion(spaceId, id)
     this.run('UPDATE questions SET status=?, updated_at=? WHERE id=? AND space_id=?', q.autoGradable ? 'active' : 'needs_review', nowIso(), id, spaceId)
     return this.getQuestion(spaceId, id)
+  }
+
+  getQuestionDeleteImpact(spaceId: string, id: string): QuestionDeleteImpact {
+    this.getQuestion(spaceId, id)
+    const attempts = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM attempts WHERE question_id=?', id)?.n ?? 0)
+    const quizItems = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM quiz_items WHERE question_id=?', id)?.n ?? 0)
+    const childQuestions = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM questions WHERE parent_question_id=? AND space_id=?', id, spaceId)?.n ?? 0)
+    const nodeLinks = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM question_nodes WHERE question_id=?', id)?.n ?? 0)
+    const blockers: string[] = []
+    if (attempts > 0) blockers.push(`该题目已有 ${attempts} 条作答记录，不能删除。`)
+    if (quizItems > 0) blockers.push(`该题目已被 ${quizItems} 个测验引用，不能删除。`)
+    return { questionId: id, attempts, quizItems, childQuestions, nodeLinks, canDelete: blockers.length === 0, blockers }
+  }
+
+  deleteQuestion(spaceId: string, id: string): QuestionDeleteResult {
+    const affected = this.getQuestionDeleteImpact(spaceId, id)
+    if (!affected.canDelete) {
+      const reason = [affected.attempts > 0 ? `${affected.attempts} 条作答记录` : '', affected.quizItems > 0 ? `${affected.quizItems} 个测验引用` : '']
+        .filter(Boolean).join('、')
+      throw new LearnError('QUESTION_IN_USE', `题目已被使用（${reason}），不能删除；可以改为归档。`, { impact: affected })
+    }
+    return this.tx(() => {
+      const detachedChildren = this.run(
+        'UPDATE questions SET parent_question_id=NULL, updated_at=? WHERE parent_question_id=? AND space_id=?',
+        nowIso(), id, spaceId,
+      )
+      this.run('DELETE FROM questions WHERE id=? AND space_id=?', id, spaceId)
+      this.recordAudit(
+        spaceId, 'question.delete', '删除题目', { questionId: id, detachedChildren }, 'question', id,
+      )
+      return { ok: true as const, questionId: id, detachedChildren }
+    })
   }
 
   linkQuestionNode(spaceId: string, questionId: string, nodeId: string): void {
@@ -1098,11 +1200,115 @@ export class LearnStore {
     return this.getNode(spaceId, nodeId)
   }
 
-  deleteNode(spaceId: string, nodeId: string): void {
+  private quizSnapshotsForSpace(spaceId: string): Array<{ id: string; knowledge_node_ids: string }> {
+    return this.all<{ id: string; knowledge_node_ids: string }>(
+      `SELECT qi.id, qi.knowledge_node_ids FROM quiz_items qi
+       JOIN quizzes z ON z.id=qi.quiz_id WHERE z.space_id=?`, spaceId,
+    )
+  }
+
+  private countQuizRefsForNodes(spaceId: string, nodeIds: string[]): number {
+    const wanted = new Set(nodeIds.filter(Boolean))
+    if (wanted.size === 0) return 0
+    let count = 0
+    for (const row of this.quizSnapshotsForSpace(spaceId)) {
+      const parsed = json<unknown>(row.knowledge_node_ids, undefined)
+      if (Array.isArray(parsed) && parsed.some(id => typeof id === 'string' && wanted.has(id))) count += 1
+    }
+    return count
+  }
+
+  private removeNodeIdsFromQuizSnapshots(spaceId: string, nodeIds: string[]): number {
+    const wanted = new Set(nodeIds.filter(Boolean))
+    if (wanted.size === 0) return 0
+    let changed = 0
+    const now = nowIso()
+    for (const row of this.quizSnapshotsForSpace(spaceId)) {
+      const parsed = json<unknown>(row.knowledge_node_ids, undefined)
+      if (!Array.isArray(parsed)) continue
+      const next = parsed.filter(id => !(typeof id === 'string' && wanted.has(id)))
+      if (next.length === parsed.length) continue
+      this.run('UPDATE quiz_items SET knowledge_node_ids=? WHERE id=?', JSON.stringify(next), row.id)
+      changed += 1
+    }
+    const reports = this.all<{ quiz_id: string; report: string }>(
+      `SELECT r.quiz_id, r.report FROM quiz_reports r
+       JOIN quizzes z ON z.id=r.quiz_id WHERE z.space_id=?`, spaceId,
+    )
+    for (const row of reports) {
+      const parsed = json<unknown>(row.report, undefined)
+      if (!isRecord(parsed)) continue
+      const nextReport: Record<string, unknown> = { ...parsed }
+      let reportChanged = false
+      if (Array.isArray(parsed.byKnowledge)) {
+        const next = parsed.byKnowledge.filter(item =>
+          !(isRecord(item) && typeof item.nodeId === 'string' && wanted.has(item.nodeId)))
+        if (next.length !== parsed.byKnowledge.length) {
+          nextReport.byKnowledge = next
+          reportChanged = true
+        }
+      }
+      if (Array.isArray(parsed.masteryDelta)) {
+        const next = parsed.masteryDelta.filter(item =>
+          !(isRecord(item) && typeof item.nodeId === 'string' && wanted.has(item.nodeId)))
+        if (next.length !== parsed.masteryDelta.length) {
+          nextReport.masteryDelta = next
+          reportChanged = true
+        }
+      }
+      if (!reportChanged) continue
+      this.run(
+        'UPDATE quiz_reports SET report=?, updated_at=? WHERE quiz_id=?',
+        JSON.stringify(nextReport), now, row.quiz_id,
+      )
+      changed += 1
+    }
+    return changed
+  }
+
+  getNodeDeleteImpact(spaceId: string, nodeId: string): GraphNodeDeleteImpact {
+    const node = this.getNode(spaceId, nodeId)
+    const questionLinks = Number(this.one<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM question_nodes qn
+       JOIN questions q ON q.id=qn.question_id WHERE qn.node_id=? AND q.space_id=?`,
+      nodeId, spaceId,
+    )?.n ?? 0)
+    const edges = Number(this.one<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM edges WHERE space_id=? AND (from_node=? OR to_node=?)',
+      spaceId, nodeId, nodeId,
+    )?.n ?? 0)
+    const children = Number(this.one<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM nodes WHERE space_id=? AND parent_id=?', spaceId, nodeId,
+    )?.n ?? 0)
+    const quizRefs = this.countQuizRefsForNodes(spaceId, [nodeId])
+    const parent = node.parentId
+      ? this.one<{ title: string }>('SELECT title FROM nodes WHERE id=? AND space_id=?', node.parentId, spaceId)
+      : undefined
+    const messages = [
+      children > 0
+        ? `删除后 ${children} 个下级知识点会改为挂到${parent?.title ? `「${compactLabel(parent.title)}」` : '顶层'}。`
+        : '没有下级知识点需要重新挂载。',
+      questionLinks > 0 ? `将解除 ${questionLinks} 道题与该知识点的关联（题目保留）。` : '没有题目关联该知识点。',
+      edges > 0 ? `将同时删除 ${edges} 条相连知识关系。` : '没有相连的知识关系。',
+      quizRefs > 0 ? `将从 ${quizRefs} 个测验快照中移除该知识点引用。` : '没有测验快照引用该知识点。',
+    ]
+    const impact: GraphNodeDeleteImpact = { nodeId, title: node.title, questionLinks, edges, children, quizRefs, messages }
+    if (parent?.title) impact.parentTitle = parent.title
+    return impact
+  }
+
+  deleteNode(spaceId: string, nodeId: string): GraphNodeDeleteImpact {
     const existing = this.getNode(spaceId, nodeId)
-    this.tx(() => {
-      this.run('UPDATE nodes SET parent_id=? WHERE parent_id=? AND space_id=?', existing.parentId ?? null, nodeId, spaceId)
+    return this.tx(() => {
+      const impact = this.getNodeDeleteImpact(spaceId, nodeId)
+      this.run('UPDATE nodes SET parent_id=?, updated_at=? WHERE parent_id=? AND space_id=?', existing.parentId ?? null, nowIso(), nodeId, spaceId)
+      this.removeNodeIdsFromQuizSnapshots(spaceId, [nodeId])
       this.run('DELETE FROM nodes WHERE id=? AND space_id=?', nodeId, spaceId)
+      this.recordAudit(
+        spaceId, 'graph.node.delete', `删除知识点「${compactLabel(existing.title, 80)}」`,
+        { ...impact }, 'node', nodeId,
+      )
+      return impact
     })
   }
 
@@ -1145,8 +1351,28 @@ export class LearnStore {
     return this.listEdges(spaceId).find(e => e.id === edgeId)!
   }
 
-  deleteEdge(spaceId: string, edgeId: string): void {
-    this.run('DELETE FROM edges WHERE id=? AND space_id=?', edgeId, spaceId)
+  getEdgeDeleteImpact(spaceId: string, edgeId: string): GraphEdgeDeleteImpact {
+    const row = this.one<Row>('SELECT * FROM edges WHERE id=? AND space_id=?', edgeId, spaceId)
+    if (!row) throw new LearnError('EDGE_NOT_FOUND', '知识关系不存在。')
+    const from = this.one<{ title: string }>('SELECT title FROM nodes WHERE id=?', row.from_node)
+    const to = this.one<{ title: string }>('SELECT title FROM nodes WHERE id=?', row.to_node)
+    const impact: GraphEdgeDeleteImpact = {
+      edgeId, fromTitle: from?.title ?? '', toTitle: to?.title ?? '', relation: String(row.relation),
+    }
+    if (row.label) impact.label = String(row.label)
+    return impact
+  }
+
+  deleteEdge(spaceId: string, edgeId: string): GraphEdgeDeleteImpact {
+    const impact = this.getEdgeDeleteImpact(spaceId, edgeId)
+    this.tx(() => {
+      this.run('DELETE FROM edges WHERE id=? AND space_id=?', edgeId, spaceId)
+      this.recordAudit(
+        spaceId, 'graph.edge.delete', `删除知识关系：${compactLabel(impact.fromTitle, 40)} → ${compactLabel(impact.toTitle, 40)}`,
+        { ...impact }, 'edge', edgeId,
+      )
+    })
+    return impact
   }
 
   /** Nodes, questions, attempts, derived wrong states and mastery in one snapshot. */
@@ -1825,6 +2051,177 @@ export class LearnStore {
     return json<ImportPreview>(row.proposal, null as any)
   }
 
+  private existingOwnedIds(batchId: string, kind: 'question' | 'node' | 'edge' | 'document'): string[] {
+    const table = { question: 'questions', node: 'nodes', edge: 'edges', document: 'knowledge_docs' }[kind]
+    return this.all<{ id: string }>(
+      `SELECT i.entity_id AS id FROM import_batch_items i
+       JOIN import_batches b ON b.id=i.batch_id
+       JOIN ${table} e ON e.id=i.entity_id AND e.space_id=b.space_id
+       WHERE i.batch_id=? AND i.entity_kind=? AND i.relation='created'
+       ORDER BY e.created_at ASC, e.id ASC`,
+      batchId, kind,
+    ).map(row => String(row.id))
+  }
+
+  ownedImportItems(batchId: string): ImportOwnedItems {
+    return {
+      questions: this.existingOwnedIds(batchId, 'question'),
+      nodes: this.existingOwnedIds(batchId, 'node'),
+      edges: this.existingOwnedIds(batchId, 'edge'),
+      documents: this.existingOwnedIds(batchId, 'document'),
+    }
+  }
+
+  importLiveCounts(batchId: string): ImportLiveCounts {
+    const owned = this.ownedImportItems(batchId)
+    return {
+      questions: owned.questions.length,
+      nodes: owned.nodes.length,
+      edges: owned.edges.length,
+      documents: owned.documents.length,
+    }
+  }
+
+  private importLiveCountsMap(batchIds: string[]): Map<string, ImportLiveCounts> {
+    const ids = [...new Set(batchIds.filter(Boolean))]
+    const counts = new Map<string, ImportLiveCounts>()
+    for (const id of ids) counts.set(id, { questions: 0, nodes: 0, edges: 0, documents: 0 })
+    if (ids.length === 0) return counts
+    const placeholders = ids.map(() => '?').join(', ')
+    for (const [kind, table, key] of [
+      ['question', 'questions', 'questions'],
+      ['node', 'nodes', 'nodes'],
+      ['edge', 'edges', 'edges'],
+      ['document', 'knowledge_docs', 'documents'],
+    ] as const) {
+      const rows = this.all<{ batch_id: string; n: number }>(
+        `SELECT i.batch_id AS batch_id, COUNT(*) AS n FROM import_batch_items i
+         JOIN import_batches b ON b.id=i.batch_id
+         JOIN ${table} e ON e.id=i.entity_id AND e.space_id=b.space_id
+         WHERE i.batch_id IN (${placeholders}) AND i.entity_kind=? AND i.relation='created'
+         GROUP BY i.batch_id`,
+        ...ids, kind,
+      )
+      for (const row of rows) {
+        const entry = counts.get(String(row.batch_id))
+        if (entry) entry[key] = Number(row.n)
+      }
+    }
+    return counts
+  }
+
+  private recordImportOwnership(batchId: string, created: {
+    questions: string[]; nodes: string[]; edges: string[]; documents?: string[]
+  }): void {
+    const now = nowIso()
+    const add = (kind: string, ids: string[] | undefined) => {
+      for (const id of ids ?? []) {
+        if (!id) continue
+        this.run(
+          `INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+           VALUES(?, ?, ?, 'created', ?)`, batchId, kind, id, now,
+        )
+      }
+    }
+    add('question', created.questions)
+    add('node', created.nodes)
+    add('edge', created.edges)
+    add('document', created.documents)
+  }
+
+  private importContentBlockers(spaceId: string, owned: ImportOwnedItems): ImportDeleteBlocker[] {
+    const blockers: ImportDeleteBlocker[] = []
+    const ownedQuestions = new Set(owned.questions)
+    const ownedNodes = new Set(owned.nodes)
+    const ownedEdges = new Set(owned.edges)
+    for (const questionId of owned.questions) {
+      const question = this.one<{ content: string }>('SELECT content FROM questions WHERE id=? AND space_id=?', questionId, spaceId)
+      if (!question) continue
+      const label = compactLabel(question.content) || questionId
+      const attempts = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM attempts WHERE question_id=?', questionId)?.n ?? 0)
+      if (attempts > 0) {
+        blockers.push({
+          kind: 'question', entityId: questionId, label, count: attempts,
+          message: `题目「${label}」已有 ${attempts} 条作答记录，不能清理本批次内容。`,
+        })
+      }
+      const quizItems = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM quiz_items WHERE question_id=?', questionId)?.n ?? 0)
+      if (quizItems > 0) {
+        blockers.push({
+          kind: 'question', entityId: questionId, label, count: quizItems,
+          message: `题目「${label}」已被 ${quizItems} 个测验引用，不能清理本批次内容。`,
+        })
+      }
+    }
+    for (const nodeId of owned.nodes) {
+      const node = this.one<{ title: string }>('SELECT title FROM nodes WHERE id=? AND space_id=?', nodeId, spaceId)
+      if (!node) continue
+      const label = compactLabel(node.title) || nodeId
+      const links = this.all<{ question_id: string }>('SELECT question_id FROM question_nodes WHERE node_id=?', nodeId)
+        .filter(link => !ownedQuestions.has(String(link.question_id))).length
+      if (links > 0) {
+        blockers.push({
+          kind: 'node', entityId: nodeId, label, count: links,
+          message: `知识点「${label}」仍被其他题目关联（${links} 条），不能清理本批次内容。`,
+        })
+      }
+      const children = this.all<{ id: string }>('SELECT id FROM nodes WHERE space_id=? AND parent_id=?', spaceId, nodeId)
+        .filter(child => !ownedNodes.has(String(child.id))).length
+      if (children > 0) {
+        blockers.push({
+          kind: 'node', entityId: nodeId, label, count: children,
+          message: `知识点「${label}」仍有 ${children} 个外部下级知识点，不能清理本批次内容。`,
+        })
+      }
+      const edges = this.all<{ id: string }>(
+        'SELECT id FROM edges WHERE space_id=? AND (from_node=? OR to_node=?)', spaceId, nodeId, nodeId,
+      ).filter(edge => !ownedEdges.has(String(edge.id))).length
+      if (edges > 0) {
+        blockers.push({
+          kind: 'node', entityId: nodeId, label, count: edges,
+          message: `知识点「${label}」仍被 ${edges} 条外部知识关系引用，不能清理本批次内容。`,
+        })
+      }
+    }
+    return blockers
+  }
+
+  getImportDeleteImpact(spaceId: string, batchId: string, fileExists = false): ImportDeleteImpact {
+    const row = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
+    if (!row) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
+    const status = String(row.status) as ImportBatch['status']
+    const owned = this.ownedImportItems(batchId)
+    const counts: ImportLiveCounts = {
+      questions: owned.questions.length,
+      nodes: owned.nodes.length,
+      edges: owned.edges.length,
+      documents: owned.documents.length,
+    }
+    const answerRefs = this.questionIdsReferencingDocs(spaceId, owned.documents).length
+    const aiJobs = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM ai_jobs WHERE batch_id=?', batchId)?.n ?? 0)
+    const blockers = this.importContentBlockers(spaceId, owned)
+    const active = IMPORT_ACTIVE_STATUSES.has(status)
+    const canDeleteContent = !active && blockers.length === 0
+    const canUndo = status === 'committed' && blockers.length === 0
+    const canDeleteRecord = active ? false : status === 'committed' ? true : blockers.length === 0
+    const messages: string[] = []
+    const contentTotal = counts.questions + counts.nodes + counts.edges + counts.documents
+    messages.push(contentTotal > 0
+      ? `将清理本批次创建且仍存在的内容：${counts.questions} 道题、${counts.nodes} 个知识点、${counts.edges} 条知识关系、${counts.documents} 份资料。`
+      : '本批次当前没有仍存在的已导入内容。')
+    if (answerRefs > 0) messages.push(`将清理 ${answerRefs} 条答案出处引用（题目和答案正文保留）。`)
+    if (aiJobs > 0) messages.push(`将隐藏 ${aiJobs} 条 AI 分析任务记录并脱敏；当日调用额度保持不变。`)
+    if (fileExists) messages.push('原始导入文件仍存在，删除记录时会一并清理。')
+    if (blockers.length > 0) messages.push('存在引用或历史记录阻断，当前不能清理本批次内容。')
+    if (active) messages.push('任务仍在运行或已暂停，请先取消并等待收尾。')
+    else if (status === 'committed' && blockers.length > 0) messages.push('仍可仅删除导入记录并保留已导入内容。')
+    else if (status === 'undone' && blockers.length > 0) messages.push('已撤销批次仍有残留内容被引用，需要先处理引用才能删除记录。')
+    return {
+      batchId, status, sourceName: String(row.source_name), counts, answerRefs, aiJobs,
+      fileExists: Boolean(fileExists), canDeleteRecord, canDeleteContent, canUndo, blockers, messages,
+    }
+  }
+
   listImportBatches(spaceId: string, limit = 30): ImportBatch[] {
     this.getSpace(spaceId)
     const rows = this.all<Row>('SELECT * FROM import_batches WHERE space_id=? ORDER BY created_at DESC LIMIT ?', spaceId, limit)
@@ -1877,7 +2274,12 @@ export class LearnStore {
 
   private importBatchesFromRows(rows: Row[]): ImportBatch[] {
     const runtimes = this.importBatchRuntimes(rows)
-    return rows.map(row => this.importBatchFromRow(row, runtimes.get(String(row.id)) ?? emptyImportRuntime()))
+    const liveCounts = this.importLiveCountsMap(rows.map(row => String(row.id)))
+    return rows.map(row => this.importBatchFromRow(
+      row,
+      runtimes.get(String(row.id)) ?? emptyImportRuntime(),
+      liveCounts.get(String(row.id)),
+    ))
   }
 
   listImportBatchesPage(spaceId: string, options: { limit?: number; cursor?: string } = {}): ImportBatchPage {
@@ -1932,11 +2334,12 @@ export class LearnStore {
     return { retryable: true }
   }
 
-  private importBatchFromRow(r: Row, runtime: ImportBatchRuntime = emptyImportRuntime()): ImportBatch {
+  private importBatchFromRow(r: Row, runtime: ImportBatchRuntime = emptyImportRuntime(), liveCounts?: ImportLiveCounts): ImportBatch {
     const b: ImportBatch = {
       id: r.id, spaceId: r.space_id, sourceName: r.source_name, sourceKind: r.source_kind,
       status: r.status, summary: r.summary, createdAt: r.created_at, counts: json(r.counts, undefined),
     }
+    b.liveCounts = liveCounts ?? this.importLiveCounts(String(r.id))
     if (r.committed_at) b.committedAt = r.committed_at
     const progressRaw = json<unknown>(r.progress, undefined)
     const progress = isRecord(progressRaw) ? { ...progressRaw } : undefined
@@ -1961,7 +2364,11 @@ export class LearnStore {
   getImportBatch(spaceId: string, id: string): ImportBatch {
     const r = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', id, spaceId)
     if (!r) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
-    return this.importBatchFromRow(r, this.importBatchRuntimes([r]).get(String(r.id)) ?? emptyImportRuntime())
+    return this.importBatchFromRow(
+      r,
+      this.importBatchRuntimes([r]).get(String(r.id)) ?? emptyImportRuntime(),
+      this.importLiveCountsMap([String(r.id)]).get(String(r.id)),
+    )
   }
 
   /** Create a resumable import job: full source + document plan + chunk rows (all pending). */
@@ -2102,6 +2509,7 @@ export class LearnStore {
     const keyToNode = new Map<string, string>()
     this.tx(() => {
       const pendingParents: Array<{ nodeId: string; parentRef: string }> = []
+      const implicitNodeIds = new Set<string>()
       for (const pn of preview.nodes) {
         if (!nSel.has(pn.key)) continue
         const { parentId: parentRef, ...pnRest } = pn
@@ -2146,9 +2554,12 @@ export class LearnStore {
           ...pq, spaceId, knowledgeNodeIds: nodeIds, knowledgeTitles: titles,
           source: { ...pqSource, kind: pqSource.kind ?? 'file', batchId, fileName: preview.sourceName, ...(page !== undefined ? { page } : {}) },
         }
-        const q = this.createQuestion(input)
+        const q = this.createQuestion(input, { createdNodeIds: implicitNodeIds })
         if (q.duplicate) created.duplicates += 1
         else created.questions.push(q.id)
+      }
+      for (const nodeId of implicitNodeIds) {
+        if (!created.nodes.includes(nodeId)) created.nodes.push(nodeId)
       }
       // The unified import center saves the FULL source as a knowledge-base document
       // in the same transaction as the selected questions/nodes/edges.
@@ -2166,6 +2577,7 @@ export class LearnStore {
           created.documents.push(doc.id)
         }
       }
+      this.recordImportOwnership(batchId, created)
       const counts = { questions: created.questions.length, nodes: created.nodes.length, edges: created.edges.length, documents: created.documents.length, duplicates: created.duplicates }
       this.run('UPDATE import_batches SET status=?, summary=?, counts=?, committed_at=? WHERE id=?',
         'committed', preview.summary, JSON.stringify(counts), nowIso(), batchId)
@@ -2177,44 +2589,146 @@ export class LearnStore {
     }
   }
 
+  deleteOwnedImportContentTx(spaceId: string, batchId: string): ImportDeleteContentResult {
+    return this.tx(() => {
+      const row = this.one<{ id: string; status: string }>('SELECT id, status FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
+      if (!row) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
+      if (IMPORT_ACTIVE_STATUSES.has(row.status)) {
+        throw new LearnError('IMPORT_BUSY', '任务仍在运行或已暂停，请先取消后再清理内容。', { batchId })
+      }
+      const impact = this.getImportDeleteImpact(spaceId, batchId)
+      if (impact.blockers.length > 0) {
+        const reason = impact.blockers.map(blocker => blocker.message).join('；')
+        throw new LearnError(
+          'IMPORT_DELETE_BLOCKED', `本批次创建的仍存在内容仍被引用，无法清理：${reason.slice(0, 600)}`,
+          { blockers: impact.blockers, impact },
+        )
+      }
+      const owned = this.ownedImportItems(batchId)
+      const counts: ImportLiveCounts = {
+        questions: owned.questions.length,
+        nodes: owned.nodes.length,
+        edges: owned.edges.length,
+        documents: owned.documents.length,
+      }
+      const clearedAnswerRefs = this.clearAnswerRefsForDocs(spaceId, owned.documents)
+      let detachedChildren = 0
+      if (owned.questions.length > 0) {
+        const placeholders = owned.questions.map(() => '?').join(', ')
+        const ownedQuestions = new Set(owned.questions)
+        const children = this.all<{ id: string }>(
+          `SELECT id FROM questions WHERE space_id=? AND parent_question_id IN (${placeholders})`,
+          spaceId, ...owned.questions,
+        )
+        detachedChildren = children.filter(child => !ownedQuestions.has(String(child.id))).length
+        this.run(
+          `UPDATE questions SET parent_question_id=NULL, updated_at=? WHERE space_id=? AND parent_question_id IN (${placeholders})`,
+          nowIso(), spaceId, ...owned.questions,
+        )
+      }
+      this.removeNodeIdsFromQuizSnapshots(spaceId, owned.nodes)
+      const deleteOwned = (table: 'edges' | 'questions' | 'nodes' | 'knowledge_docs', ids: string[]) => {
+        if (ids.length === 0) return
+        const placeholders = ids.map(() => '?').join(', ')
+        this.run(`DELETE FROM ${table} WHERE space_id=? AND id IN (${placeholders})`, spaceId, ...ids)
+      }
+      deleteOwned('edges', owned.edges)
+      deleteOwned('questions', owned.questions)
+      deleteOwned('nodes', owned.nodes)
+      deleteOwned('knowledge_docs', owned.documents)
+      return { counts, clearedAnswerRefs, detachedChildren }
+    })
+  }
+
+  private hideImportAiJobs(batchId: string): number {
+    const rows = this.all<Row>('SELECT id, params, result FROM ai_jobs WHERE batch_id=?', batchId)
+    if (rows.length === 0) return 0
+    const hiddenAt = nowIso()
+    const paramTextFields = ['stage', 'reasoningEffort', 'reasoningEffortRequested', 'reasoningEffortFallback'] as const
+    const resultTextFields = ['code', 'finishKind', 'reasoningEffort', 'reasoningEffortRequested', 'reasoningEffortFallback'] as const
+    const resultNumberFields = ['maxTokens', 'partialChars', 'reasoningChars'] as const
+    for (const row of rows) {
+      const params: Record<string, unknown> = {}
+      const paramsRaw = json<unknown>(row.params, undefined)
+      if (isRecord(paramsRaw)) {
+        for (const key of paramTextFields) {
+          const value = cleanString(paramsRaw[key])
+          if (value !== undefined) params[key] = value
+        }
+        const maxTokens = nonNegativeNumber(paramsRaw.maxTokens)
+        if (maxTokens !== undefined) params.maxTokens = maxTokens
+      }
+      const result: Record<string, unknown> = {}
+      const resultRaw = row.result == null ? null : json<unknown>(row.result, undefined)
+      if (isRecord(resultRaw)) {
+        if (typeof resultRaw.ok === 'boolean') result.ok = resultRaw.ok
+        for (const key of resultTextFields) {
+          const value = cleanString(resultRaw[key])
+          if (value !== undefined) result[key] = value
+        }
+        for (const key of resultNumberFields) {
+          const value = nonNegativeNumber(resultRaw[key])
+          if (value !== undefined) result[key] = value
+        }
+        const usage = normalizeTokenUsage(resultRaw.usage)
+        if (usage) result.usage = usage
+      }
+      this.run(
+        `UPDATE ai_jobs SET hidden_at=?, batch_id=NULL, run_id=NULL, error=NULL, params=?, result=?, summary=? WHERE id=?`,
+        hiddenAt, JSON.stringify(params), isRecord(resultRaw) ? JSON.stringify(result) : null,
+        '导入分析任务（来源记录已删除）', row.id,
+      )
+    }
+    return rows.length
+  }
+
   undoImport(spaceId: string, batchId: string): void {
     const row = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
     if (!row) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
     if (row.status !== 'committed') throw new LearnError('IMPORT_NOT_COMMITTED', '该批次没有可撤销的导入。')
-    const audit = this.one<Row>("SELECT * FROM audit WHERE space_id=? AND kind='import.commit' AND entity_id=? ORDER BY at DESC LIMIT 1", spaceId, batchId)
-    const diff = json<any>(audit?.diff, {})
-    const created = diff.created ?? { questions: [], nodes: [], edges: [] }
-    const createdQ = new Set<string>(created.questions ?? [])
-    const createdN = new Set<string>(created.nodes ?? [])
-    const createdE = new Set<string>(created.edges ?? [])
     this.tx(() => {
-      for (const qid of created.questions ?? []) {
-        const attempts = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM attempts WHERE question_id=?', qid)?.n ?? 0)
-        if (attempts > 0) throw new LearnError('UNDO_BLOCKED', '这批导入的部分题目已有作答记录，不能整批撤销；可以单独归档题目。')
-        const inQuiz = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM quiz_items WHERE question_id=?', qid)?.n ?? 0)
-        if (inQuiz > 0) throw new LearnError('UNDO_BLOCKED', '这批导入的部分题目已被测验引用，不能整批撤销；可以单独归档题目。')
-      }
-      for (const nid of created.nodes ?? []) {
-        const linked = this.all<{ question_id: string }>('SELECT DISTINCT question_id FROM question_nodes WHERE node_id=?', nid)
-        if (linked.some(l => !createdQ.has(l.question_id))) {
-          throw new LearnError('UNDO_BLOCKED', '这批导入的部分知识点已被其他题目关联，不能整批撤销。')
-        }
-        const children = this.all<{ id: string }>('SELECT id FROM nodes WHERE parent_id=?', nid)
-        if (children.some(c => !createdN.has(c.id))) {
-          throw new LearnError('UNDO_BLOCKED', '这批导入的部分知识点已有新的下级内容，不能整批撤销。')
-        }
-        const edges = this.all<{ id: string }>('SELECT id FROM edges WHERE space_id=? AND (from_node=? OR to_node=?)', spaceId, nid, nid)
-        if (edges.some(e => !createdE.has(e.id))) {
-          throw new LearnError('UNDO_BLOCKED', '这批导入的部分知识点已被其他知识关系引用，不能整批撤销。')
-        }
-      }
-      for (const eid of created.edges ?? []) this.run('DELETE FROM edges WHERE id=? AND space_id=?', eid, spaceId)
-      for (const qid of created.questions ?? []) this.run('DELETE FROM questions WHERE id=? AND space_id=?', qid, spaceId)
-      for (const nid of created.nodes ?? []) this.run('DELETE FROM nodes WHERE id=? AND space_id=?', nid, spaceId)
-      for (const did of created.documents ?? []) this.run('DELETE FROM knowledge_docs WHERE id=? AND space_id=? AND import_batch_id=?', did, spaceId, batchId)
+      const result = this.deleteOwnedImportContentTx(spaceId, batchId)
       this.run("UPDATE import_batches SET status='undone' WHERE id=? AND space_id=?", batchId, spaceId)
+      const audit = this.one<{ id: string }>(
+        "SELECT id FROM audit WHERE space_id=? AND kind='import.commit' AND entity_id=? ORDER BY at DESC LIMIT 1",
+        spaceId, batchId,
+      )
       if (audit?.id) this.run('UPDATE audit SET undone=1 WHERE id=?', audit.id)
-      this.recordAudit(spaceId, 'import.undo', `撤销导入批次 ${batchId}`, { created }, 'import', batchId)
+      this.recordAudit(spaceId, 'import.undo', `撤销导入批次 ${batchId}`, {
+        batchId, deletedContent: result.counts, clearedAnswerRefs: result.clearedAnswerRefs, detachedChildren: result.detachedChildren,
+      }, 'import', batchId)
+    })
+  }
+
+  deleteImportRecord(spaceId: string, batchId: string, removeContent: boolean): {
+    deletedContent: ImportLiveCounts; clearedAnswerRefs: number; hiddenAiJobs: number
+  } {
+    return this.tx(() => {
+      const row = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
+      if (!row) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
+      const status = String(row.status)
+      if (IMPORT_ACTIVE_STATUSES.has(status)) {
+        throw new LearnError('IMPORT_BUSY', '任务仍在运行或已暂停，请先取消后再删除记录。', { batchId })
+      }
+      let deleted: ImportDeleteContentResult = {
+        counts: { questions: 0, nodes: 0, edges: 0, documents: 0 },
+        clearedAnswerRefs: 0,
+        detachedChildren: 0,
+      }
+      const shouldCleanup = status === 'committed' ? removeContent === true : true
+      if (shouldCleanup) deleted = this.deleteOwnedImportContentTx(spaceId, batchId)
+      this.run('UPDATE knowledge_docs SET import_batch_id=NULL WHERE import_batch_id=? AND space_id=?', batchId, spaceId)
+      const hiddenAiJobs = this.hideImportAiJobs(batchId)
+      this.run('DELETE FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
+      this.recordAudit(spaceId, 'import.delete', `删除导入记录「${compactLabel(row.source_name, 80)}」`, {
+        batchId, removeContent: Boolean(removeContent), deletedContent: deleted.counts,
+        clearedAnswerRefs: deleted.clearedAnswerRefs, detachedChildren: deleted.detachedChildren, hiddenAiJobs,
+      }, 'import', batchId)
+      return {
+        deletedContent: deleted.counts,
+        clearedAnswerRefs: deleted.clearedAnswerRefs,
+        hiddenAiJobs,
+      }
     })
   }
 
@@ -2336,7 +2850,10 @@ export class LearnStore {
   }
 
   listAiJobs(spaceId: string, limit = 20): AIJob[] {
-    return this.all<Row>('SELECT * FROM ai_jobs WHERE space_id=? OR space_id IS NULL ORDER BY created_at DESC LIMIT ?', spaceId, limit).map(r => this.getAiJob(r.id))
+    return this.all<Row>(
+      'SELECT * FROM ai_jobs WHERE hidden_at IS NULL AND (space_id=? OR space_id IS NULL) ORDER BY created_at DESC LIMIT ?',
+      spaceId, limit,
+    ).map(r => this.getAiJob(r.id))
   }
 
   countAiJobsToday(): number {

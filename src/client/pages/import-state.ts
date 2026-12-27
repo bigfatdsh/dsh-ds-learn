@@ -1,5 +1,6 @@
 import type {
-  AiBudgetInfo, ImportBatch, ImportBatchStatus, ImportChunkFailure, ImportPreview,
+  AiBudgetInfo, ImportBatch, ImportBatchStatus, ImportChunkFailure, ImportDeleteImpact, ImportDeleteResult,
+  ImportPreview,
 } from '../../shared/types.ts'
 
 export type StatusTone = 'neutral' | 'info' | 'warning' | 'error' | 'success' | 'ai'
@@ -307,4 +308,226 @@ export function orderedChunkFailures(batch: ImportBatch): ImportChunkFailure[] {
 export function chunkFailureLocation(batch: ImportBatch, index: number): string {
   const ordinal = Math.max(0, Math.floor(index)) + 1
   return batch.inputMode === 'pages' ? `第 ${ordinal} 页` : `第 ${ordinal} 块`
+}
+
+const TERMINAL_IMPORT_DELETE_STATUSES: ReadonlySet<ImportBatchStatus> = new Set([
+  'preview', 'preview_ready', 'partial', 'blocked', 'failed', 'cancelled', 'undone', 'committed',
+])
+
+export interface ImportDeleteAction {
+  visible: boolean
+  disabled: boolean
+  terminal: boolean
+  reason: string
+}
+
+export function importDeleteAction(batch: ImportBatch): ImportDeleteAction {
+  const effective = effectiveBatchStatus(batch)
+  const locked = isActiveImportStatus(batch.status) || effective === 'paused' || isActiveImportStatus(effective)
+  if (locked) {
+    return { visible: true, disabled: true, terminal: false, reason: '请先取消任务并等待收尾' }
+  }
+  return {
+    visible: true,
+    disabled: false,
+    terminal: TERMINAL_IMPORT_DELETE_STATUSES.has(effective),
+    reason: '',
+  }
+}
+
+export interface ImportCountValues {
+  questions: number
+  nodes: number
+  edges: number
+  documents: number
+}
+
+export function normalizeImportCounts(
+  raw?: Partial<ImportCountValues> | null,
+): ImportCountValues {
+  return {
+    questions: Math.max(0, Number(raw?.questions) || 0),
+    nodes: Math.max(0, Number(raw?.nodes) || 0),
+    edges: Math.max(0, Number(raw?.edges) || 0),
+    documents: Math.max(0, Number(raw?.documents) || 0),
+  }
+}
+
+/** Current counts for the card: liveCounts wins over the historical commit snapshot. */
+export function importDisplayCounts(batch: ImportBatch): ImportCountValues {
+  return normalizeImportCounts(batch.liveCounts ?? batch.counts)
+}
+
+export function importCountsTotal(raw?: Partial<ImportCountValues> | null): number {
+  const counts = normalizeImportCounts(raw)
+  return counts.questions + counts.nodes + counts.edges + counts.documents
+}
+
+/** True when live counts differ from the original import-time counts. */
+export function importCountsHistoricalChanged(batch: ImportBatch): boolean {
+  if (!batch.liveCounts || !batch.counts) return false
+  const live = normalizeImportCounts(batch.liveCounts)
+  const historical = normalizeImportCounts(batch.counts)
+  return live.questions !== historical.questions
+    || live.nodes !== historical.nodes
+    || live.edges !== historical.edges
+    || live.documents !== historical.documents
+}
+
+export type ImportDeleteMode = 'record' | 'content'
+
+export interface ImportDeleteModePlan {
+  mode: ImportDeleteMode
+  removeContent: boolean
+  cleanupResidual: boolean
+  residualCount: number
+  disabled: boolean
+  reason: string
+  buttonLabel: '永久删除记录' | '永久删除记录和内容'
+}
+
+function importDeleteIssue(impact: ImportDeleteImpact): string {
+  for (const blocker of impact.blockers ?? []) {
+    const message = String(blocker.message ?? '').trim()
+    if (message) return message
+  }
+  for (const message of impact.messages ?? []) {
+    const text = String(message ?? '').trim()
+    if (text) return text
+  }
+  return ''
+}
+
+/**
+ * Derive whether the selected deletion scope is allowed. Non-committed records
+ * only delete the record; an undone record with live remnants is cleaned up
+ * together when content deletion is allowed. Committed records can choose to
+ * keep imported content (the recommended default) or remove it too.
+ */
+export function importDeleteModePlan(
+  batch: ImportBatch,
+  impact: ImportDeleteImpact,
+  mode: ImportDeleteMode,
+): ImportDeleteModePlan {
+  const effective = effectiveBatchStatus(batch)
+  const committed = effective === 'committed'
+  const residualCount = importCountsTotal(impact.counts)
+  const issue = importDeleteIssue(impact)
+
+  if (!committed) {
+    const cleanupResidual = effective === 'undone' && residualCount > 0
+    const removeContent = cleanupResidual && impact.canDeleteContent
+    let reason = ''
+    if (mode !== 'record') {
+      reason = '仅已导入记录可以选择同时删除导入内容。'
+    } else if (!impact.canDeleteRecord) {
+      reason = issue || '当前记录暂不能删除。'
+    } else if (cleanupResidual && !impact.canDeleteContent) {
+      reason = issue || '仍有残留内容，但受引用或任务收尾限制，暂不能一并清理。'
+    }
+    return {
+      mode,
+      removeContent,
+      cleanupResidual,
+      residualCount,
+      disabled: Boolean(reason),
+      reason,
+      buttonLabel: removeContent ? '永久删除记录和内容' : '永久删除记录',
+    }
+  }
+
+  if (mode === 'content') {
+    let reason = ''
+    if (!impact.canDeleteRecord) reason = issue || '当前记录暂不能删除。'
+    else if (!impact.canDeleteContent) reason = issue || '存在引用或任务仍在收尾，不能同时删除导入内容。'
+    return {
+      mode,
+      removeContent: true,
+      cleanupResidual: false,
+      residualCount,
+      disabled: Boolean(reason),
+      reason,
+      buttonLabel: '永久删除记录和内容',
+    }
+  }
+
+  return {
+    mode: 'record',
+    removeContent: false,
+    cleanupResidual: false,
+    residualCount,
+    disabled: !impact.canDeleteRecord,
+    reason: impact.canDeleteRecord ? '' : (issue || '当前记录暂不能删除。'),
+    buttonLabel: '永久删除记录',
+  }
+}
+
+export function filterTombstonedImports(
+  items: ImportBatch[],
+  tombstones: ReadonlySet<string>,
+): ImportBatch[] {
+  if (tombstones.size === 0) return items
+  return items.filter(item => !tombstones.has(item.id))
+}
+
+/** Plan-specific impact text; generic server messages are deliberately not reused verbatim. */
+export function importDeleteImpactNotes(
+  batch: ImportBatch,
+  impact: ImportDeleteImpact,
+  mode: ImportDeleteMode,
+): string[] {
+  const plan = importDeleteModePlan(batch, impact, mode)
+  const committed = effectiveBatchStatus(batch) === 'committed'
+  const counts = normalizeImportCounts(impact.counts)
+  const countText = `${counts.questions} 题、${counts.nodes} 个知识点、${counts.edges} 条关系、${counts.documents} 份资料`
+  const notes: string[] = []
+  if (committed) {
+    if (plan.removeContent) {
+      notes.push(`将同时删除本次导入现存内容（${countText}）并删除导入记录。`)
+      if (impact.answerRefs > 0) notes.push(`${impact.answerRefs} 道题的答案出处引用将被清理（题目和答案正文保留）。`)
+    } else {
+      notes.push('仅删除导入记录：保留题目、知识点、关系、知识库资料及答案出处引用，不删除已导入内容。')
+    }
+  } else if (plan.cleanupResidual) {
+    if (plan.removeContent) {
+      notes.push(`将清理 ${plan.residualCount} 项残留内容并删除导入记录（${countText}）。`)
+      if (impact.answerRefs > 0) notes.push(`${impact.answerRefs} 道题的答案出处引用将被清理（题目和答案正文保留）。`)
+    } else {
+      notes.push(`检测到 ${plan.residualCount} 项残留内容；需先解除引用阻断后才能一并清理并删除记录。`)
+    }
+  } else {
+    notes.push('仅删除导入记录；未提交的解析结果不会保留到题库、知识树或知识库。')
+    if (plan.residualCount > 0) notes.push(`本批次剩余的 ${plan.residualCount} 项内容将随记录一并清理。`)
+  }
+  notes.push(`将隐藏 ${impact.aiJobs} 个 AI 任务记录；已用额度不退回。`)
+  if (impact.fileExists) notes.push('将同时清理原始导入文件。')
+  return notes
+}
+
+export interface ImportDeleteResultNotice {
+  warning: boolean
+  title: string
+  details: string[]
+}
+
+export function importDeleteResultNotice(
+  result: Pick<ImportDeleteResult, 'warnings' | 'filesRemoved' | 'clearedAnswerRefs'>,
+  options: { fileWasExpected?: boolean } = {},
+): ImportDeleteResultNotice {
+  const details: string[] = []
+  const warnings = (result.warnings ?? [])
+    .map(raw => String(raw ?? '').trim())
+    .filter(Boolean)
+  const fileWarning = options.fileWasExpected === true && result.filesRemoved === false
+  if (fileWarning) details.push('记录已删除，但文件清理未完成或已跳过；原始导入文件可能仍保留。')
+  for (const warning of warnings) {
+    if (!details.includes(warning)) details.push(warning)
+  }
+  if (result.clearedAnswerRefs > 0) details.push(`已清理 ${result.clearedAnswerRefs} 条答案出处引用。`)
+  const warning = fileWarning || warnings.length > 0
+  return {
+    warning,
+    title: warning ? '导入记录已删除，但有清理警告' : '导入记录已删除',
+    details,
+  }
 }

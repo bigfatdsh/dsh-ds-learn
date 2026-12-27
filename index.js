@@ -83680,8 +83680,161 @@ var MIGRATIONS = [
   CREATE INDEX IF NOT EXISTS idx_ai_jobs_batch ON ai_jobs(batch_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_ai_jobs_run ON ai_jobs(run_id);
   CREATE INDEX IF NOT EXISTS idx_import_batches_space_cursor ON import_batches(space_id, created_at DESC, id DESC);
+  `,
+  `
+  -- v9: explicit import ownership ledger and hidden/de-identified deleted import jobs
+  CREATE TABLE IF NOT EXISTS import_batch_items (
+    batch_id TEXT NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,
+    entity_kind TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    relation TEXT NOT NULL DEFAULT 'created',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(batch_id, entity_kind, entity_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_import_batch_items_entity ON import_batch_items(entity_kind, entity_id);
+  ALTER TABLE ai_jobs ADD COLUMN hidden_at TEXT;
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT d.import_batch_id, 'document', d.id, 'created', d.created_at
+  FROM knowledge_docs d
+  JOIN import_batches b ON b.id = d.import_batch_id
+  WHERE d.import_batch_id IS NOT NULL AND TRIM(d.import_batch_id) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'question', q.id, 'created', q.created_at
+  FROM questions q
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(q.source) = 1
+    THEN json_extract(q.source, '$.batchId') ELSE NULL END
+  WHERE json_valid(q.source) = 1
+    AND CASE WHEN json_valid(q.source) = 1 THEN json_type(q.source, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(q.source) = 1 THEN json_extract(q.source, '$.batchId') ELSE NULL END AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'node', n.id, 'created', n.created_at
+  FROM nodes n
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(n.source) = 1
+    THEN json_extract(n.source, '$.batchId') ELSE NULL END
+  WHERE json_valid(n.source) = 1
+    AND CASE WHEN json_valid(n.source) = 1 THEN json_type(n.source, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(n.source) = 1 THEN json_extract(n.source, '$.batchId') ELSE NULL END AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'question', CAST(j.value AS TEXT), 'created', a.at
+  FROM audit a
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(a.diff) = 1
+    THEN json_extract(a.diff, '$.batchId') ELSE NULL END
+  JOIN json_each(CASE
+    WHEN json_valid(a.diff) = 1 THEN
+      CASE WHEN json_type(a.diff, '$.created') = 'object'
+        AND json_type(a.diff, '$.created.questions') = 'array'
+        THEN json_extract(a.diff, '$.created.questions') ELSE '[]' END
+    ELSE '[]' END) j
+  WHERE a.kind = 'import.commit'
+    AND json_valid(a.diff) = 1
+    AND CASE WHEN json_valid(a.diff) = 1 THEN json_type(a.diff, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(a.diff) = 1 THEN json_extract(a.diff, '$.batchId') ELSE NULL END AS TEXT)) <> ''
+    AND j.type = 'text' AND TRIM(CAST(j.value AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'node', CAST(j.value AS TEXT), 'created', a.at
+  FROM audit a
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(a.diff) = 1
+    THEN json_extract(a.diff, '$.batchId') ELSE NULL END
+  JOIN json_each(CASE
+    WHEN json_valid(a.diff) = 1 THEN
+      CASE WHEN json_type(a.diff, '$.created') = 'object'
+        AND json_type(a.diff, '$.created.nodes') = 'array'
+        THEN json_extract(a.diff, '$.created.nodes') ELSE '[]' END
+    ELSE '[]' END) j
+  WHERE a.kind = 'import.commit'
+    AND json_valid(a.diff) = 1
+    AND CASE WHEN json_valid(a.diff) = 1 THEN json_type(a.diff, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(a.diff) = 1 THEN json_extract(a.diff, '$.batchId') ELSE NULL END AS TEXT)) <> ''
+    AND j.type = 'text' AND TRIM(CAST(j.value AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'edge', CAST(j.value AS TEXT), 'created', a.at
+  FROM audit a
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(a.diff) = 1
+    THEN json_extract(a.diff, '$.batchId') ELSE NULL END
+  JOIN json_each(CASE
+    WHEN json_valid(a.diff) = 1 THEN
+      CASE WHEN json_type(a.diff, '$.created') = 'object'
+        AND json_type(a.diff, '$.created.edges') = 'array'
+        THEN json_extract(a.diff, '$.created.edges') ELSE '[]' END
+    ELSE '[]' END) j
+  WHERE a.kind = 'import.commit'
+    AND json_valid(a.diff) = 1
+    AND CASE WHEN json_valid(a.diff) = 1 THEN json_type(a.diff, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(a.diff) = 1 THEN json_extract(a.diff, '$.batchId') ELSE NULL END AS TEXT)) <> ''
+    AND j.type = 'text' AND TRIM(CAST(j.value AS TEXT)) <> '';
+
+  INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+  SELECT b.id, 'document', CAST(j.value AS TEXT), 'created', a.at
+  FROM audit a
+  JOIN import_batches b ON b.id = CASE WHEN json_valid(a.diff) = 1
+    THEN json_extract(a.diff, '$.batchId') ELSE NULL END
+  JOIN json_each(CASE
+    WHEN json_valid(a.diff) = 1 THEN
+      CASE WHEN json_type(a.diff, '$.created') = 'object'
+        AND json_type(a.diff, '$.created.documents') = 'array'
+        THEN json_extract(a.diff, '$.created.documents') ELSE '[]' END
+    ELSE '[]' END) j
+  WHERE a.kind = 'import.commit'
+    AND json_valid(a.diff) = 1
+    AND CASE WHEN json_valid(a.diff) = 1 THEN json_type(a.diff, '$.batchId') ELSE NULL END = 'text'
+    AND TRIM(CAST(CASE WHEN json_valid(a.diff) = 1 THEN json_extract(a.diff, '$.batchId') ELSE NULL END AS TEXT)) <> ''
+    AND j.type = 'text' AND TRIM(CAST(j.value AS TEXT)) <> '';
   `
 ];
+var V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL = `
+  UPDATE ai_jobs
+  SET batch_id = (
+    SELECT b.id FROM import_batches b
+    WHERE b.space_id = ai_jobs.space_id
+      AND b.updated_at IS NOT NULL
+      AND TRIM(COALESCE(b.source_name, '')) <> ''
+      AND TRIM(COALESCE(ai_jobs.summary, '')) <> ''
+      AND ai_jobs.created_at >= b.created_at
+      AND ai_jobs.created_at <= b.updated_at
+      AND ai_jobs.summary LIKE '%' || b.source_name || '%'
+    ORDER BY b.created_at DESC, b.id DESC
+    LIMIT 1
+  )
+  WHERE ai_jobs.batch_id IS NULL
+    AND ai_jobs.kind LIKE 'import.%'
+    AND (
+      SELECT COUNT(*) FROM import_batches b
+      WHERE b.space_id = ai_jobs.space_id
+        AND b.updated_at IS NOT NULL
+        AND TRIM(COALESCE(b.source_name, '')) <> ''
+        AND TRIM(COALESCE(ai_jobs.summary, '')) <> ''
+        AND ai_jobs.created_at >= b.created_at
+        AND ai_jobs.created_at <= b.updated_at
+        AND ai_jobs.summary LIKE '%' || b.source_name || '%'
+    ) = 1
+`;
+function tableHasColumn(db, table, column) {
+  const sql = table === "ai_jobs" ? "PRAGMA table_info(ai_jobs)" : "PRAGMA table_info(import_batches)";
+  const columns = db.prepare(sql).all();
+  return columns.some((item) => item.name === column);
+}
+function backfillLegacyImportAiJobBatches(db) {
+  const required = [
+    ["ai_jobs", "batch_id"],
+    ["ai_jobs", "space_id"],
+    ["ai_jobs", "kind"],
+    ["ai_jobs", "summary"],
+    ["ai_jobs", "created_at"],
+    ["import_batches", "id"],
+    ["import_batches", "space_id"],
+    ["import_batches", "source_name"],
+    ["import_batches", "created_at"],
+    ["import_batches", "updated_at"]
+  ];
+  if (!required.every(([table, column]) => tableHasColumn(db, table, column))) return;
+  db.exec(V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL);
+}
 function openDatabase(file) {
   if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
@@ -83692,6 +83845,7 @@ function openDatabase(file) {
     db.exec("BEGIN");
     try {
       db.exec(MIGRATIONS[i3]);
+      if (i3 === 8) backfillLegacyImportAiJobBatches(db);
       db.exec(`PRAGMA user_version = ${i3 + 1}`);
       db.exec("COMMIT");
     } catch (error) {
@@ -83724,6 +83878,7 @@ var LearnError = class extends Error {
     this.details = details;
   }
 };
+var IMPORT_ACTIVE_STATUSES = /* @__PURE__ */ new Set(["queued", "analyzing", "answering", "paused"]);
 var QUESTION_TYPE_ORDER = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var MAX_IMPORT_CHUNK_FAILURES = 20;
 var IMPORT_BATCH_PRIORITY_SQL = `CASE
@@ -83753,6 +83908,10 @@ function cleanString(value) {
   if (typeof value !== "string") return void 0;
   const text = value.trim();
   return text ? text : void 0;
+}
+function compactLabel(value, max2 = 60) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > max2 ? `${text.slice(0, max2)}\u2026` : text;
 }
 function numberArray(value) {
   if (!Array.isArray(value)) return [];
@@ -84154,9 +84313,56 @@ var LearnStore = class {
     this.run("UPDATE knowledge_docs SET title=?, tags=?, updated_at=? WHERE id=? AND space_id=?", title, JSON.stringify(tags), nowIso(), id, spaceId);
     return this.getKnowledgeDoc(spaceId, id);
   }
+  questionIdsReferencingDocs(spaceId, docIds) {
+    const wanted = new Set(docIds.filter(Boolean));
+    if (wanted.size === 0) return [];
+    const rows = this.all(
+      "SELECT id, answer_ref FROM questions WHERE space_id=? AND answer_ref IS NOT NULL",
+      spaceId
+    );
+    const ids = [];
+    for (const row of rows) {
+      const ref = json(row.answer_ref, void 0);
+      if (isRecord(ref) && typeof ref.knowledgeDocId === "string" && wanted.has(ref.knowledgeDocId)) ids.push(row.id);
+    }
+    return ids;
+  }
+  clearAnswerRefsForDocs(spaceId, docIds) {
+    const questionIds = this.questionIdsReferencingDocs(spaceId, docIds);
+    if (questionIds.length === 0) return 0;
+    const placeholders = questionIds.map(() => "?").join(", ");
+    this.run(
+      `UPDATE questions SET answer_ref=NULL, answer_evidence=NULL, updated_at=? WHERE space_id=? AND id IN (${placeholders})`,
+      nowIso(),
+      spaceId,
+      ...questionIds
+    );
+    return questionIds.length;
+  }
+  getKnowledgeDocDeleteImpact(spaceId, id) {
+    const doc = this.getKnowledgeDoc(spaceId, id);
+    const chunks = Number(this.one("SELECT COUNT(*) AS n FROM knowledge_chunks WHERE doc_id=?", id)?.n ?? 0);
+    const answerRefs = this.questionIdsReferencingDocs(spaceId, [id]).length;
+    const messages = [`\u5C06\u5220\u9664\u8D44\u6599\u300C${compactLabel(doc.title, 80)}\u300D\u7684 ${chunks} \u4E2A\u77E5\u8BC6\u5206\u5757\u3002`];
+    messages.push(answerRefs > 0 ? `\u5C06\u6E05\u7406 ${answerRefs} \u6761\u7B54\u6848\u51FA\u5904\u5F15\u7528\uFF08\u9898\u76EE\u548C\u7B54\u6848\u6B63\u6587\u4FDD\u7559\uFF09\u3002` : "\u5F53\u524D\u6CA1\u6709\u9898\u76EE\u7684\u7B54\u6848\u51FA\u5904\u5F15\u7528\u8BE5\u8D44\u6599\u3002");
+    return { docId: id, title: doc.title, chunks, answerRefs, canDelete: true, messages };
+  }
   deleteKnowledgeDoc(spaceId, id) {
-    this.getKnowledgeDoc(spaceId, id);
-    this.run("DELETE FROM knowledge_docs WHERE id=? AND space_id=?", id, spaceId);
+    const doc = this.getKnowledgeDoc(spaceId, id);
+    return this.tx(() => {
+      const deletedChunks = Number(this.one("SELECT COUNT(*) AS n FROM knowledge_chunks WHERE doc_id=?", id)?.n ?? 0);
+      const clearedAnswerRefs = this.clearAnswerRefsForDocs(spaceId, [id]);
+      this.run("DELETE FROM knowledge_docs WHERE id=? AND space_id=?", id, spaceId);
+      this.recordAudit(
+        spaceId,
+        "knowledge.delete",
+        `\u5220\u9664\u8D44\u6599\u300C${compactLabel(doc.title, 80)}\u300D`,
+        { docId: id, clearedAnswerRefs, deletedChunks },
+        "knowledge",
+        id
+      );
+      return { ok: true, clearedAnswerRefs, deletedChunks };
+    });
   }
   knowledgeChunks(spaceId, tagOverride) {
     const docs = this.listKnowledgeDocs(spaceId, tagOverride);
@@ -84471,7 +84677,7 @@ ${c2.text}`.toLowerCase();
     const offset = Math.max(0, Math.trunc(Number(filters.offset) || 0));
     return { items: questions.slice(offset, offset + limit), total };
   }
-  resolveKnowledgeNodes(spaceId, ids, titles, source, aiGenerated) {
+  resolveKnowledgeNodes(spaceId, ids, titles, source, aiGenerated, createdNodeIds) {
     const out = /* @__PURE__ */ new Set();
     for (const id of asStringArray(ids)) {
       const row = this.one("SELECT id FROM nodes WHERE id=? AND space_id=?", id, spaceId);
@@ -84494,6 +84700,7 @@ ${c2.text}`.toLowerCase();
           status: "confirmed"
         });
         row = { id: created.id };
+        createdNodeIds?.add(created.id);
       } else {
         const existing = this.one("SELECT session_ids FROM nodes WHERE id=?", row.id);
         const ids2 = new Set(json(existing?.session_ids, []));
@@ -84560,7 +84767,7 @@ ${c2.text}`.toLowerCase();
         now
       );
       const nodeSource = input.sessionId && !source.sessionId ? { ...source, sessionId: input.sessionId } : source;
-      const nodeIds = this.resolveKnowledgeNodes(input.spaceId, input.knowledgeNodeIds, input.knowledgeTitles, nodeSource, aiGenerated);
+      const nodeIds = this.resolveKnowledgeNodes(input.spaceId, input.knowledgeNodeIds, input.knowledgeTitles, nodeSource, aiGenerated, opts.createdNodeIds);
       for (const nodeId of nodeIds) {
         this.run("INSERT OR IGNORE INTO question_nodes(question_id, node_id) VALUES(?, ?)", id, nodeId);
       }
@@ -84652,6 +84859,42 @@ ${c2.text}`.toLowerCase();
     const q2 = this.getQuestion(spaceId, id);
     this.run("UPDATE questions SET status=?, updated_at=? WHERE id=? AND space_id=?", q2.autoGradable ? "active" : "needs_review", nowIso(), id, spaceId);
     return this.getQuestion(spaceId, id);
+  }
+  getQuestionDeleteImpact(spaceId, id) {
+    this.getQuestion(spaceId, id);
+    const attempts = Number(this.one("SELECT COUNT(*) AS n FROM attempts WHERE question_id=?", id)?.n ?? 0);
+    const quizItems = Number(this.one("SELECT COUNT(*) AS n FROM quiz_items WHERE question_id=?", id)?.n ?? 0);
+    const childQuestions = Number(this.one("SELECT COUNT(*) AS n FROM questions WHERE parent_question_id=? AND space_id=?", id, spaceId)?.n ?? 0);
+    const nodeLinks = Number(this.one("SELECT COUNT(*) AS n FROM question_nodes WHERE question_id=?", id)?.n ?? 0);
+    const blockers = [];
+    if (attempts > 0) blockers.push(`\u8BE5\u9898\u76EE\u5DF2\u6709 ${attempts} \u6761\u4F5C\u7B54\u8BB0\u5F55\uFF0C\u4E0D\u80FD\u5220\u9664\u3002`);
+    if (quizItems > 0) blockers.push(`\u8BE5\u9898\u76EE\u5DF2\u88AB ${quizItems} \u4E2A\u6D4B\u9A8C\u5F15\u7528\uFF0C\u4E0D\u80FD\u5220\u9664\u3002`);
+    return { questionId: id, attempts, quizItems, childQuestions, nodeLinks, canDelete: blockers.length === 0, blockers };
+  }
+  deleteQuestion(spaceId, id) {
+    const affected = this.getQuestionDeleteImpact(spaceId, id);
+    if (!affected.canDelete) {
+      const reason = [affected.attempts > 0 ? `${affected.attempts} \u6761\u4F5C\u7B54\u8BB0\u5F55` : "", affected.quizItems > 0 ? `${affected.quizItems} \u4E2A\u6D4B\u9A8C\u5F15\u7528` : ""].filter(Boolean).join("\u3001");
+      throw new LearnError("QUESTION_IN_USE", `\u9898\u76EE\u5DF2\u88AB\u4F7F\u7528\uFF08${reason}\uFF09\uFF0C\u4E0D\u80FD\u5220\u9664\uFF1B\u53EF\u4EE5\u6539\u4E3A\u5F52\u6863\u3002`, { impact: affected });
+    }
+    return this.tx(() => {
+      const detachedChildren = this.run(
+        "UPDATE questions SET parent_question_id=NULL, updated_at=? WHERE parent_question_id=? AND space_id=?",
+        nowIso(),
+        id,
+        spaceId
+      );
+      this.run("DELETE FROM questions WHERE id=? AND space_id=?", id, spaceId);
+      this.recordAudit(
+        spaceId,
+        "question.delete",
+        "\u5220\u9664\u9898\u76EE",
+        { questionId: id, detachedChildren },
+        "question",
+        id
+      );
+      return { ok: true, questionId: id, detachedChildren };
+    });
   }
   linkQuestionNode(spaceId, questionId, nodeId) {
     this.getQuestion(spaceId, questionId);
@@ -84841,11 +85084,118 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     }
     return this.getNode(spaceId, nodeId);
   }
+  quizSnapshotsForSpace(spaceId) {
+    return this.all(
+      `SELECT qi.id, qi.knowledge_node_ids FROM quiz_items qi
+       JOIN quizzes z ON z.id=qi.quiz_id WHERE z.space_id=?`,
+      spaceId
+    );
+  }
+  countQuizRefsForNodes(spaceId, nodeIds) {
+    const wanted = new Set(nodeIds.filter(Boolean));
+    if (wanted.size === 0) return 0;
+    let count = 0;
+    for (const row of this.quizSnapshotsForSpace(spaceId)) {
+      const parsed = json(row.knowledge_node_ids, void 0);
+      if (Array.isArray(parsed) && parsed.some((id) => typeof id === "string" && wanted.has(id))) count += 1;
+    }
+    return count;
+  }
+  removeNodeIdsFromQuizSnapshots(spaceId, nodeIds) {
+    const wanted = new Set(nodeIds.filter(Boolean));
+    if (wanted.size === 0) return 0;
+    let changed = 0;
+    const now = nowIso();
+    for (const row of this.quizSnapshotsForSpace(spaceId)) {
+      const parsed = json(row.knowledge_node_ids, void 0);
+      if (!Array.isArray(parsed)) continue;
+      const next = parsed.filter((id) => !(typeof id === "string" && wanted.has(id)));
+      if (next.length === parsed.length) continue;
+      this.run("UPDATE quiz_items SET knowledge_node_ids=? WHERE id=?", JSON.stringify(next), row.id);
+      changed += 1;
+    }
+    const reports = this.all(
+      `SELECT r.quiz_id, r.report FROM quiz_reports r
+       JOIN quizzes z ON z.id=r.quiz_id WHERE z.space_id=?`,
+      spaceId
+    );
+    for (const row of reports) {
+      const parsed = json(row.report, void 0);
+      if (!isRecord(parsed)) continue;
+      const nextReport = { ...parsed };
+      let reportChanged = false;
+      if (Array.isArray(parsed.byKnowledge)) {
+        const next = parsed.byKnowledge.filter((item) => !(isRecord(item) && typeof item.nodeId === "string" && wanted.has(item.nodeId)));
+        if (next.length !== parsed.byKnowledge.length) {
+          nextReport.byKnowledge = next;
+          reportChanged = true;
+        }
+      }
+      if (Array.isArray(parsed.masteryDelta)) {
+        const next = parsed.masteryDelta.filter((item) => !(isRecord(item) && typeof item.nodeId === "string" && wanted.has(item.nodeId)));
+        if (next.length !== parsed.masteryDelta.length) {
+          nextReport.masteryDelta = next;
+          reportChanged = true;
+        }
+      }
+      if (!reportChanged) continue;
+      this.run(
+        "UPDATE quiz_reports SET report=?, updated_at=? WHERE quiz_id=?",
+        JSON.stringify(nextReport),
+        now,
+        row.quiz_id
+      );
+      changed += 1;
+    }
+    return changed;
+  }
+  getNodeDeleteImpact(spaceId, nodeId) {
+    const node = this.getNode(spaceId, nodeId);
+    const questionLinks = Number(this.one(
+      `SELECT COUNT(*) AS n FROM question_nodes qn
+       JOIN questions q ON q.id=qn.question_id WHERE qn.node_id=? AND q.space_id=?`,
+      nodeId,
+      spaceId
+    )?.n ?? 0);
+    const edges = Number(this.one(
+      "SELECT COUNT(*) AS n FROM edges WHERE space_id=? AND (from_node=? OR to_node=?)",
+      spaceId,
+      nodeId,
+      nodeId
+    )?.n ?? 0);
+    const children = Number(this.one(
+      "SELECT COUNT(*) AS n FROM nodes WHERE space_id=? AND parent_id=?",
+      spaceId,
+      nodeId
+    )?.n ?? 0);
+    const quizRefs = this.countQuizRefsForNodes(spaceId, [nodeId]);
+    const parent = node.parentId ? this.one("SELECT title FROM nodes WHERE id=? AND space_id=?", node.parentId, spaceId) : void 0;
+    const messages = [
+      children > 0 ? `\u5220\u9664\u540E ${children} \u4E2A\u4E0B\u7EA7\u77E5\u8BC6\u70B9\u4F1A\u6539\u4E3A\u6302\u5230${parent?.title ? `\u300C${compactLabel(parent.title)}\u300D` : "\u9876\u5C42"}\u3002` : "\u6CA1\u6709\u4E0B\u7EA7\u77E5\u8BC6\u70B9\u9700\u8981\u91CD\u65B0\u6302\u8F7D\u3002",
+      questionLinks > 0 ? `\u5C06\u89E3\u9664 ${questionLinks} \u9053\u9898\u4E0E\u8BE5\u77E5\u8BC6\u70B9\u7684\u5173\u8054\uFF08\u9898\u76EE\u4FDD\u7559\uFF09\u3002` : "\u6CA1\u6709\u9898\u76EE\u5173\u8054\u8BE5\u77E5\u8BC6\u70B9\u3002",
+      edges > 0 ? `\u5C06\u540C\u65F6\u5220\u9664 ${edges} \u6761\u76F8\u8FDE\u77E5\u8BC6\u5173\u7CFB\u3002` : "\u6CA1\u6709\u76F8\u8FDE\u7684\u77E5\u8BC6\u5173\u7CFB\u3002",
+      quizRefs > 0 ? `\u5C06\u4ECE ${quizRefs} \u4E2A\u6D4B\u9A8C\u5FEB\u7167\u4E2D\u79FB\u9664\u8BE5\u77E5\u8BC6\u70B9\u5F15\u7528\u3002` : "\u6CA1\u6709\u6D4B\u9A8C\u5FEB\u7167\u5F15\u7528\u8BE5\u77E5\u8BC6\u70B9\u3002"
+    ];
+    const impact = { nodeId, title: node.title, questionLinks, edges, children, quizRefs, messages };
+    if (parent?.title) impact.parentTitle = parent.title;
+    return impact;
+  }
   deleteNode(spaceId, nodeId) {
     const existing = this.getNode(spaceId, nodeId);
-    this.tx(() => {
-      this.run("UPDATE nodes SET parent_id=? WHERE parent_id=? AND space_id=?", existing.parentId ?? null, nodeId, spaceId);
+    return this.tx(() => {
+      const impact = this.getNodeDeleteImpact(spaceId, nodeId);
+      this.run("UPDATE nodes SET parent_id=?, updated_at=? WHERE parent_id=? AND space_id=?", existing.parentId ?? null, nowIso(), nodeId, spaceId);
+      this.removeNodeIdsFromQuizSnapshots(spaceId, [nodeId]);
       this.run("DELETE FROM nodes WHERE id=? AND space_id=?", nodeId, spaceId);
+      this.recordAudit(
+        spaceId,
+        "graph.node.delete",
+        `\u5220\u9664\u77E5\u8BC6\u70B9\u300C${compactLabel(existing.title, 80)}\u300D`,
+        { ...impact },
+        "node",
+        nodeId
+      );
+      return impact;
     });
   }
   listEdges(spaceId) {
@@ -84910,8 +85260,34 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     );
     return this.listEdges(spaceId).find((e3) => e3.id === edgeId);
   }
+  getEdgeDeleteImpact(spaceId, edgeId) {
+    const row = this.one("SELECT * FROM edges WHERE id=? AND space_id=?", edgeId, spaceId);
+    if (!row) throw new LearnError("EDGE_NOT_FOUND", "\u77E5\u8BC6\u5173\u7CFB\u4E0D\u5B58\u5728\u3002");
+    const from = this.one("SELECT title FROM nodes WHERE id=?", row.from_node);
+    const to2 = this.one("SELECT title FROM nodes WHERE id=?", row.to_node);
+    const impact = {
+      edgeId,
+      fromTitle: from?.title ?? "",
+      toTitle: to2?.title ?? "",
+      relation: String(row.relation)
+    };
+    if (row.label) impact.label = String(row.label);
+    return impact;
+  }
   deleteEdge(spaceId, edgeId) {
-    this.run("DELETE FROM edges WHERE id=? AND space_id=?", edgeId, spaceId);
+    const impact = this.getEdgeDeleteImpact(spaceId, edgeId);
+    this.tx(() => {
+      this.run("DELETE FROM edges WHERE id=? AND space_id=?", edgeId, spaceId);
+      this.recordAudit(
+        spaceId,
+        "graph.edge.delete",
+        `\u5220\u9664\u77E5\u8BC6\u5173\u7CFB\uFF1A${compactLabel(impact.fromTitle, 40)} \u2192 ${compactLabel(impact.toTitle, 40)}`,
+        { ...impact },
+        "edge",
+        edgeId
+      );
+    });
+    return impact;
   }
   /** Nodes, questions, attempts, derived wrong states and mastery in one snapshot. */
   masterySnapshot(spaceId) {
@@ -85662,6 +86038,198 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     if (!row) throw new LearnError("IMPORT_NOT_FOUND", "\u5BFC\u5165\u6279\u6B21\u4E0D\u5B58\u5728\u3002");
     return json(row.proposal, null);
   }
+  existingOwnedIds(batchId, kind) {
+    const table = { question: "questions", node: "nodes", edge: "edges", document: "knowledge_docs" }[kind];
+    return this.all(
+      `SELECT i.entity_id AS id FROM import_batch_items i
+       JOIN import_batches b ON b.id=i.batch_id
+       JOIN ${table} e ON e.id=i.entity_id AND e.space_id=b.space_id
+       WHERE i.batch_id=? AND i.entity_kind=? AND i.relation='created'
+       ORDER BY e.created_at ASC, e.id ASC`,
+      batchId,
+      kind
+    ).map((row) => String(row.id));
+  }
+  ownedImportItems(batchId) {
+    return {
+      questions: this.existingOwnedIds(batchId, "question"),
+      nodes: this.existingOwnedIds(batchId, "node"),
+      edges: this.existingOwnedIds(batchId, "edge"),
+      documents: this.existingOwnedIds(batchId, "document")
+    };
+  }
+  importLiveCounts(batchId) {
+    const owned = this.ownedImportItems(batchId);
+    return {
+      questions: owned.questions.length,
+      nodes: owned.nodes.length,
+      edges: owned.edges.length,
+      documents: owned.documents.length
+    };
+  }
+  importLiveCountsMap(batchIds) {
+    const ids = [...new Set(batchIds.filter(Boolean))];
+    const counts = /* @__PURE__ */ new Map();
+    for (const id of ids) counts.set(id, { questions: 0, nodes: 0, edges: 0, documents: 0 });
+    if (ids.length === 0) return counts;
+    const placeholders = ids.map(() => "?").join(", ");
+    for (const [kind, table, key] of [
+      ["question", "questions", "questions"],
+      ["node", "nodes", "nodes"],
+      ["edge", "edges", "edges"],
+      ["document", "knowledge_docs", "documents"]
+    ]) {
+      const rows = this.all(
+        `SELECT i.batch_id AS batch_id, COUNT(*) AS n FROM import_batch_items i
+         JOIN import_batches b ON b.id=i.batch_id
+         JOIN ${table} e ON e.id=i.entity_id AND e.space_id=b.space_id
+         WHERE i.batch_id IN (${placeholders}) AND i.entity_kind=? AND i.relation='created'
+         GROUP BY i.batch_id`,
+        ...ids,
+        kind
+      );
+      for (const row of rows) {
+        const entry = counts.get(String(row.batch_id));
+        if (entry) entry[key] = Number(row.n);
+      }
+    }
+    return counts;
+  }
+  recordImportOwnership(batchId, created) {
+    const now = nowIso();
+    const add = (kind, ids) => {
+      for (const id of ids ?? []) {
+        if (!id) continue;
+        this.run(
+          `INSERT OR IGNORE INTO import_batch_items(batch_id, entity_kind, entity_id, relation, created_at)
+           VALUES(?, ?, ?, 'created', ?)`,
+          batchId,
+          kind,
+          id,
+          now
+        );
+      }
+    };
+    add("question", created.questions);
+    add("node", created.nodes);
+    add("edge", created.edges);
+    add("document", created.documents);
+  }
+  importContentBlockers(spaceId, owned) {
+    const blockers = [];
+    const ownedQuestions = new Set(owned.questions);
+    const ownedNodes = new Set(owned.nodes);
+    const ownedEdges = new Set(owned.edges);
+    for (const questionId of owned.questions) {
+      const question = this.one("SELECT content FROM questions WHERE id=? AND space_id=?", questionId, spaceId);
+      if (!question) continue;
+      const label = compactLabel(question.content) || questionId;
+      const attempts = Number(this.one("SELECT COUNT(*) AS n FROM attempts WHERE question_id=?", questionId)?.n ?? 0);
+      if (attempts > 0) {
+        blockers.push({
+          kind: "question",
+          entityId: questionId,
+          label,
+          count: attempts,
+          message: `\u9898\u76EE\u300C${label}\u300D\u5DF2\u6709 ${attempts} \u6761\u4F5C\u7B54\u8BB0\u5F55\uFF0C\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002`
+        });
+      }
+      const quizItems = Number(this.one("SELECT COUNT(*) AS n FROM quiz_items WHERE question_id=?", questionId)?.n ?? 0);
+      if (quizItems > 0) {
+        blockers.push({
+          kind: "question",
+          entityId: questionId,
+          label,
+          count: quizItems,
+          message: `\u9898\u76EE\u300C${label}\u300D\u5DF2\u88AB ${quizItems} \u4E2A\u6D4B\u9A8C\u5F15\u7528\uFF0C\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002`
+        });
+      }
+    }
+    for (const nodeId of owned.nodes) {
+      const node = this.one("SELECT title FROM nodes WHERE id=? AND space_id=?", nodeId, spaceId);
+      if (!node) continue;
+      const label = compactLabel(node.title) || nodeId;
+      const links = this.all("SELECT question_id FROM question_nodes WHERE node_id=?", nodeId).filter((link) => !ownedQuestions.has(String(link.question_id))).length;
+      if (links > 0) {
+        blockers.push({
+          kind: "node",
+          entityId: nodeId,
+          label,
+          count: links,
+          message: `\u77E5\u8BC6\u70B9\u300C${label}\u300D\u4ECD\u88AB\u5176\u4ED6\u9898\u76EE\u5173\u8054\uFF08${links} \u6761\uFF09\uFF0C\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002`
+        });
+      }
+      const children = this.all("SELECT id FROM nodes WHERE space_id=? AND parent_id=?", spaceId, nodeId).filter((child) => !ownedNodes.has(String(child.id))).length;
+      if (children > 0) {
+        blockers.push({
+          kind: "node",
+          entityId: nodeId,
+          label,
+          count: children,
+          message: `\u77E5\u8BC6\u70B9\u300C${label}\u300D\u4ECD\u6709 ${children} \u4E2A\u5916\u90E8\u4E0B\u7EA7\u77E5\u8BC6\u70B9\uFF0C\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002`
+        });
+      }
+      const edges = this.all(
+        "SELECT id FROM edges WHERE space_id=? AND (from_node=? OR to_node=?)",
+        spaceId,
+        nodeId,
+        nodeId
+      ).filter((edge) => !ownedEdges.has(String(edge.id))).length;
+      if (edges > 0) {
+        blockers.push({
+          kind: "node",
+          entityId: nodeId,
+          label,
+          count: edges,
+          message: `\u77E5\u8BC6\u70B9\u300C${label}\u300D\u4ECD\u88AB ${edges} \u6761\u5916\u90E8\u77E5\u8BC6\u5173\u7CFB\u5F15\u7528\uFF0C\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002`
+        });
+      }
+    }
+    return blockers;
+  }
+  getImportDeleteImpact(spaceId, batchId, fileExists = false) {
+    const row = this.one("SELECT * FROM import_batches WHERE id=? AND space_id=?", batchId, spaceId);
+    if (!row) throw new LearnError("IMPORT_NOT_FOUND", "\u5BFC\u5165\u6279\u6B21\u4E0D\u5B58\u5728\u3002");
+    const status = String(row.status);
+    const owned = this.ownedImportItems(batchId);
+    const counts = {
+      questions: owned.questions.length,
+      nodes: owned.nodes.length,
+      edges: owned.edges.length,
+      documents: owned.documents.length
+    };
+    const answerRefs = this.questionIdsReferencingDocs(spaceId, owned.documents).length;
+    const aiJobs = Number(this.one("SELECT COUNT(*) AS n FROM ai_jobs WHERE batch_id=?", batchId)?.n ?? 0);
+    const blockers = this.importContentBlockers(spaceId, owned);
+    const active = IMPORT_ACTIVE_STATUSES.has(status);
+    const canDeleteContent = !active && blockers.length === 0;
+    const canUndo = status === "committed" && blockers.length === 0;
+    const canDeleteRecord = active ? false : status === "committed" ? true : blockers.length === 0;
+    const messages = [];
+    const contentTotal = counts.questions + counts.nodes + counts.edges + counts.documents;
+    messages.push(contentTotal > 0 ? `\u5C06\u6E05\u7406\u672C\u6279\u6B21\u521B\u5EFA\u4E14\u4ECD\u5B58\u5728\u7684\u5185\u5BB9\uFF1A${counts.questions} \u9053\u9898\u3001${counts.nodes} \u4E2A\u77E5\u8BC6\u70B9\u3001${counts.edges} \u6761\u77E5\u8BC6\u5173\u7CFB\u3001${counts.documents} \u4EFD\u8D44\u6599\u3002` : "\u672C\u6279\u6B21\u5F53\u524D\u6CA1\u6709\u4ECD\u5B58\u5728\u7684\u5DF2\u5BFC\u5165\u5185\u5BB9\u3002");
+    if (answerRefs > 0) messages.push(`\u5C06\u6E05\u7406 ${answerRefs} \u6761\u7B54\u6848\u51FA\u5904\u5F15\u7528\uFF08\u9898\u76EE\u548C\u7B54\u6848\u6B63\u6587\u4FDD\u7559\uFF09\u3002`);
+    if (aiJobs > 0) messages.push(`\u5C06\u9690\u85CF ${aiJobs} \u6761 AI \u5206\u6790\u4EFB\u52A1\u8BB0\u5F55\u5E76\u8131\u654F\uFF1B\u5F53\u65E5\u8C03\u7528\u989D\u5EA6\u4FDD\u6301\u4E0D\u53D8\u3002`);
+    if (fileExists) messages.push("\u539F\u59CB\u5BFC\u5165\u6587\u4EF6\u4ECD\u5B58\u5728\uFF0C\u5220\u9664\u8BB0\u5F55\u65F6\u4F1A\u4E00\u5E76\u6E05\u7406\u3002");
+    if (blockers.length > 0) messages.push("\u5B58\u5728\u5F15\u7528\u6216\u5386\u53F2\u8BB0\u5F55\u963B\u65AD\uFF0C\u5F53\u524D\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002");
+    if (active) messages.push("\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C\u6216\u5DF2\u6682\u505C\uFF0C\u8BF7\u5148\u53D6\u6D88\u5E76\u7B49\u5F85\u6536\u5C3E\u3002");
+    else if (status === "committed" && blockers.length > 0) messages.push("\u4ECD\u53EF\u4EC5\u5220\u9664\u5BFC\u5165\u8BB0\u5F55\u5E76\u4FDD\u7559\u5DF2\u5BFC\u5165\u5185\u5BB9\u3002");
+    else if (status === "undone" && blockers.length > 0) messages.push("\u5DF2\u64A4\u9500\u6279\u6B21\u4ECD\u6709\u6B8B\u7559\u5185\u5BB9\u88AB\u5F15\u7528\uFF0C\u9700\u8981\u5148\u5904\u7406\u5F15\u7528\u624D\u80FD\u5220\u9664\u8BB0\u5F55\u3002");
+    return {
+      batchId,
+      status,
+      sourceName: String(row.source_name),
+      counts,
+      answerRefs,
+      aiJobs,
+      fileExists: Boolean(fileExists),
+      canDeleteRecord,
+      canDeleteContent,
+      canUndo,
+      blockers,
+      messages
+    };
+  }
   listImportBatches(spaceId, limit = 30) {
     this.getSpace(spaceId);
     const rows = this.all("SELECT * FROM import_batches WHERE space_id=? ORDER BY created_at DESC LIMIT ?", spaceId, limit);
@@ -85709,7 +86277,12 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
   }
   importBatchesFromRows(rows) {
     const runtimes = this.importBatchRuntimes(rows);
-    return rows.map((row) => this.importBatchFromRow(row, runtimes.get(String(row.id)) ?? emptyImportRuntime()));
+    const liveCounts = this.importLiveCountsMap(rows.map((row) => String(row.id)));
+    return rows.map((row) => this.importBatchFromRow(
+      row,
+      runtimes.get(String(row.id)) ?? emptyImportRuntime(),
+      liveCounts.get(String(row.id))
+    ));
   }
   listImportBatchesPage(spaceId, options = {}) {
     this.getSpace(spaceId);
@@ -85757,7 +86330,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     }
     return { retryable: true };
   }
-  importBatchFromRow(r2, runtime = emptyImportRuntime()) {
+  importBatchFromRow(r2, runtime = emptyImportRuntime(), liveCounts) {
     const b2 = {
       id: r2.id,
       spaceId: r2.space_id,
@@ -85768,6 +86341,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       createdAt: r2.created_at,
       counts: json(r2.counts, void 0)
     };
+    b2.liveCounts = liveCounts ?? this.importLiveCounts(String(r2.id));
     if (r2.committed_at) b2.committedAt = r2.committed_at;
     const progressRaw = json(r2.progress, void 0);
     const progress = isRecord(progressRaw) ? { ...progressRaw } : void 0;
@@ -85791,7 +86365,11 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
   getImportBatch(spaceId, id) {
     const r2 = this.one("SELECT * FROM import_batches WHERE id=? AND space_id=?", id, spaceId);
     if (!r2) throw new LearnError("IMPORT_NOT_FOUND", "\u5BFC\u5165\u6279\u6B21\u4E0D\u5B58\u5728\u3002");
-    return this.importBatchFromRow(r2, this.importBatchRuntimes([r2]).get(String(r2.id)) ?? emptyImportRuntime());
+    return this.importBatchFromRow(
+      r2,
+      this.importBatchRuntimes([r2]).get(String(r2.id)) ?? emptyImportRuntime(),
+      this.importLiveCountsMap([String(r2.id)]).get(String(r2.id))
+    );
   }
   /** Create a resumable import job: full source + document plan + chunk rows (all pending). */
   createImportJob(input) {
@@ -85958,6 +86536,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     const keyToNode = /* @__PURE__ */ new Map();
     this.tx(() => {
       const pendingParents = [];
+      const implicitNodeIds = /* @__PURE__ */ new Set();
       for (const pn2 of preview.nodes) {
         if (!nSel.has(pn2.key)) continue;
         const { parentId: parentRef, ...pnRest } = pn2;
@@ -86006,9 +86585,12 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
           knowledgeTitles: titles,
           source: { ...pqSource, kind: pqSource.kind ?? "file", batchId, fileName: preview.sourceName, ...page !== void 0 ? { page } : {} }
         };
-        const q2 = this.createQuestion(input);
+        const q2 = this.createQuestion(input, { createdNodeIds: implicitNodeIds });
         if (q2.duplicate) created.duplicates += 1;
         else created.questions.push(q2.id);
+      }
+      for (const nodeId of implicitNodeIds) {
+        if (!created.nodes.includes(nodeId)) created.nodes.push(nodeId);
       }
       const docText = String(row.source_text ?? "").trim() || String(preview.transcript ?? "").trim();
       if (docText && preview.documentPlan) {
@@ -86028,6 +86610,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
           created.documents.push(doc.id);
         }
       }
+      this.recordImportOwnership(batchId, created);
       const counts = { questions: created.questions.length, nodes: created.nodes.length, edges: created.edges.length, documents: created.documents.length, duplicates: created.duplicates };
       this.run(
         "UPDATE import_batches SET status=?, summary=?, counts=?, committed_at=? WHERE id=?",
@@ -86044,44 +86627,156 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       created
     };
   }
+  deleteOwnedImportContentTx(spaceId, batchId) {
+    return this.tx(() => {
+      const row = this.one("SELECT id, status FROM import_batches WHERE id=? AND space_id=?", batchId, spaceId);
+      if (!row) throw new LearnError("IMPORT_NOT_FOUND", "\u5BFC\u5165\u6279\u6B21\u4E0D\u5B58\u5728\u3002");
+      if (IMPORT_ACTIVE_STATUSES.has(row.status)) {
+        throw new LearnError("IMPORT_BUSY", "\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C\u6216\u5DF2\u6682\u505C\uFF0C\u8BF7\u5148\u53D6\u6D88\u540E\u518D\u6E05\u7406\u5185\u5BB9\u3002", { batchId });
+      }
+      const impact = this.getImportDeleteImpact(spaceId, batchId);
+      if (impact.blockers.length > 0) {
+        const reason = impact.blockers.map((blocker) => blocker.message).join("\uFF1B");
+        throw new LearnError(
+          "IMPORT_DELETE_BLOCKED",
+          `\u672C\u6279\u6B21\u521B\u5EFA\u7684\u4ECD\u5B58\u5728\u5185\u5BB9\u4ECD\u88AB\u5F15\u7528\uFF0C\u65E0\u6CD5\u6E05\u7406\uFF1A${reason.slice(0, 600)}`,
+          { blockers: impact.blockers, impact }
+        );
+      }
+      const owned = this.ownedImportItems(batchId);
+      const counts = {
+        questions: owned.questions.length,
+        nodes: owned.nodes.length,
+        edges: owned.edges.length,
+        documents: owned.documents.length
+      };
+      const clearedAnswerRefs = this.clearAnswerRefsForDocs(spaceId, owned.documents);
+      let detachedChildren = 0;
+      if (owned.questions.length > 0) {
+        const placeholders = owned.questions.map(() => "?").join(", ");
+        const ownedQuestions = new Set(owned.questions);
+        const children = this.all(
+          `SELECT id FROM questions WHERE space_id=? AND parent_question_id IN (${placeholders})`,
+          spaceId,
+          ...owned.questions
+        );
+        detachedChildren = children.filter((child) => !ownedQuestions.has(String(child.id))).length;
+        this.run(
+          `UPDATE questions SET parent_question_id=NULL, updated_at=? WHERE space_id=? AND parent_question_id IN (${placeholders})`,
+          nowIso(),
+          spaceId,
+          ...owned.questions
+        );
+      }
+      this.removeNodeIdsFromQuizSnapshots(spaceId, owned.nodes);
+      const deleteOwned = (table, ids) => {
+        if (ids.length === 0) return;
+        const placeholders = ids.map(() => "?").join(", ");
+        this.run(`DELETE FROM ${table} WHERE space_id=? AND id IN (${placeholders})`, spaceId, ...ids);
+      };
+      deleteOwned("edges", owned.edges);
+      deleteOwned("questions", owned.questions);
+      deleteOwned("nodes", owned.nodes);
+      deleteOwned("knowledge_docs", owned.documents);
+      return { counts, clearedAnswerRefs, detachedChildren };
+    });
+  }
+  hideImportAiJobs(batchId) {
+    const rows = this.all("SELECT id, params, result FROM ai_jobs WHERE batch_id=?", batchId);
+    if (rows.length === 0) return 0;
+    const hiddenAt = nowIso();
+    const paramTextFields = ["stage", "reasoningEffort", "reasoningEffortRequested", "reasoningEffortFallback"];
+    const resultTextFields = ["code", "finishKind", "reasoningEffort", "reasoningEffortRequested", "reasoningEffortFallback"];
+    const resultNumberFields = ["maxTokens", "partialChars", "reasoningChars"];
+    for (const row of rows) {
+      const params = {};
+      const paramsRaw = json(row.params, void 0);
+      if (isRecord(paramsRaw)) {
+        for (const key of paramTextFields) {
+          const value = cleanString(paramsRaw[key]);
+          if (value !== void 0) params[key] = value;
+        }
+        const maxTokens = nonNegativeNumber(paramsRaw.maxTokens);
+        if (maxTokens !== void 0) params.maxTokens = maxTokens;
+      }
+      const result2 = {};
+      const resultRaw = row.result == null ? null : json(row.result, void 0);
+      if (isRecord(resultRaw)) {
+        if (typeof resultRaw.ok === "boolean") result2.ok = resultRaw.ok;
+        for (const key of resultTextFields) {
+          const value = cleanString(resultRaw[key]);
+          if (value !== void 0) result2[key] = value;
+        }
+        for (const key of resultNumberFields) {
+          const value = nonNegativeNumber(resultRaw[key]);
+          if (value !== void 0) result2[key] = value;
+        }
+        const usage = normalizeTokenUsage(resultRaw.usage);
+        if (usage) result2.usage = usage;
+      }
+      this.run(
+        `UPDATE ai_jobs SET hidden_at=?, batch_id=NULL, run_id=NULL, error=NULL, params=?, result=?, summary=? WHERE id=?`,
+        hiddenAt,
+        JSON.stringify(params),
+        isRecord(resultRaw) ? JSON.stringify(result2) : null,
+        "\u5BFC\u5165\u5206\u6790\u4EFB\u52A1\uFF08\u6765\u6E90\u8BB0\u5F55\u5DF2\u5220\u9664\uFF09",
+        row.id
+      );
+    }
+    return rows.length;
+  }
   undoImport(spaceId, batchId) {
     const row = this.one("SELECT * FROM import_batches WHERE id=? AND space_id=?", batchId, spaceId);
     if (!row) throw new LearnError("IMPORT_NOT_FOUND", "\u5BFC\u5165\u6279\u6B21\u4E0D\u5B58\u5728\u3002");
     if (row.status !== "committed") throw new LearnError("IMPORT_NOT_COMMITTED", "\u8BE5\u6279\u6B21\u6CA1\u6709\u53EF\u64A4\u9500\u7684\u5BFC\u5165\u3002");
-    const audit = this.one("SELECT * FROM audit WHERE space_id=? AND kind='import.commit' AND entity_id=? ORDER BY at DESC LIMIT 1", spaceId, batchId);
-    const diff = json(audit?.diff, {});
-    const created = diff.created ?? { questions: [], nodes: [], edges: [] };
-    const createdQ = new Set(created.questions ?? []);
-    const createdN = new Set(created.nodes ?? []);
-    const createdE = new Set(created.edges ?? []);
     this.tx(() => {
-      for (const qid of created.questions ?? []) {
-        const attempts = Number(this.one("SELECT COUNT(*) AS n FROM attempts WHERE question_id=?", qid)?.n ?? 0);
-        if (attempts > 0) throw new LearnError("UNDO_BLOCKED", "\u8FD9\u6279\u5BFC\u5165\u7684\u90E8\u5206\u9898\u76EE\u5DF2\u6709\u4F5C\u7B54\u8BB0\u5F55\uFF0C\u4E0D\u80FD\u6574\u6279\u64A4\u9500\uFF1B\u53EF\u4EE5\u5355\u72EC\u5F52\u6863\u9898\u76EE\u3002");
-        const inQuiz = Number(this.one("SELECT COUNT(*) AS n FROM quiz_items WHERE question_id=?", qid)?.n ?? 0);
-        if (inQuiz > 0) throw new LearnError("UNDO_BLOCKED", "\u8FD9\u6279\u5BFC\u5165\u7684\u90E8\u5206\u9898\u76EE\u5DF2\u88AB\u6D4B\u9A8C\u5F15\u7528\uFF0C\u4E0D\u80FD\u6574\u6279\u64A4\u9500\uFF1B\u53EF\u4EE5\u5355\u72EC\u5F52\u6863\u9898\u76EE\u3002");
-      }
-      for (const nid of created.nodes ?? []) {
-        const linked = this.all("SELECT DISTINCT question_id FROM question_nodes WHERE node_id=?", nid);
-        if (linked.some((l2) => !createdQ.has(l2.question_id))) {
-          throw new LearnError("UNDO_BLOCKED", "\u8FD9\u6279\u5BFC\u5165\u7684\u90E8\u5206\u77E5\u8BC6\u70B9\u5DF2\u88AB\u5176\u4ED6\u9898\u76EE\u5173\u8054\uFF0C\u4E0D\u80FD\u6574\u6279\u64A4\u9500\u3002");
-        }
-        const children = this.all("SELECT id FROM nodes WHERE parent_id=?", nid);
-        if (children.some((c2) => !createdN.has(c2.id))) {
-          throw new LearnError("UNDO_BLOCKED", "\u8FD9\u6279\u5BFC\u5165\u7684\u90E8\u5206\u77E5\u8BC6\u70B9\u5DF2\u6709\u65B0\u7684\u4E0B\u7EA7\u5185\u5BB9\uFF0C\u4E0D\u80FD\u6574\u6279\u64A4\u9500\u3002");
-        }
-        const edges = this.all("SELECT id FROM edges WHERE space_id=? AND (from_node=? OR to_node=?)", spaceId, nid, nid);
-        if (edges.some((e3) => !createdE.has(e3.id))) {
-          throw new LearnError("UNDO_BLOCKED", "\u8FD9\u6279\u5BFC\u5165\u7684\u90E8\u5206\u77E5\u8BC6\u70B9\u5DF2\u88AB\u5176\u4ED6\u77E5\u8BC6\u5173\u7CFB\u5F15\u7528\uFF0C\u4E0D\u80FD\u6574\u6279\u64A4\u9500\u3002");
-        }
-      }
-      for (const eid of created.edges ?? []) this.run("DELETE FROM edges WHERE id=? AND space_id=?", eid, spaceId);
-      for (const qid of created.questions ?? []) this.run("DELETE FROM questions WHERE id=? AND space_id=?", qid, spaceId);
-      for (const nid of created.nodes ?? []) this.run("DELETE FROM nodes WHERE id=? AND space_id=?", nid, spaceId);
-      for (const did of created.documents ?? []) this.run("DELETE FROM knowledge_docs WHERE id=? AND space_id=? AND import_batch_id=?", did, spaceId, batchId);
+      const result2 = this.deleteOwnedImportContentTx(spaceId, batchId);
       this.run("UPDATE import_batches SET status='undone' WHERE id=? AND space_id=?", batchId, spaceId);
+      const audit = this.one(
+        "SELECT id FROM audit WHERE space_id=? AND kind='import.commit' AND entity_id=? ORDER BY at DESC LIMIT 1",
+        spaceId,
+        batchId
+      );
       if (audit?.id) this.run("UPDATE audit SET undone=1 WHERE id=?", audit.id);
-      this.recordAudit(spaceId, "import.undo", `\u64A4\u9500\u5BFC\u5165\u6279\u6B21 ${batchId}`, { created }, "import", batchId);
+      this.recordAudit(spaceId, "import.undo", `\u64A4\u9500\u5BFC\u5165\u6279\u6B21 ${batchId}`, {
+        batchId,
+        deletedContent: result2.counts,
+        clearedAnswerRefs: result2.clearedAnswerRefs,
+        detachedChildren: result2.detachedChildren
+      }, "import", batchId);
+    });
+  }
+  deleteImportRecord(spaceId, batchId, removeContent) {
+    return this.tx(() => {
+      const row = this.one("SELECT * FROM import_batches WHERE id=? AND space_id=?", batchId, spaceId);
+      if (!row) throw new LearnError("IMPORT_NOT_FOUND", "\u5BFC\u5165\u6279\u6B21\u4E0D\u5B58\u5728\u3002");
+      const status = String(row.status);
+      if (IMPORT_ACTIVE_STATUSES.has(status)) {
+        throw new LearnError("IMPORT_BUSY", "\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C\u6216\u5DF2\u6682\u505C\uFF0C\u8BF7\u5148\u53D6\u6D88\u540E\u518D\u5220\u9664\u8BB0\u5F55\u3002", { batchId });
+      }
+      let deleted = {
+        counts: { questions: 0, nodes: 0, edges: 0, documents: 0 },
+        clearedAnswerRefs: 0,
+        detachedChildren: 0
+      };
+      const shouldCleanup = status === "committed" ? removeContent === true : true;
+      if (shouldCleanup) deleted = this.deleteOwnedImportContentTx(spaceId, batchId);
+      this.run("UPDATE knowledge_docs SET import_batch_id=NULL WHERE import_batch_id=? AND space_id=?", batchId, spaceId);
+      const hiddenAiJobs = this.hideImportAiJobs(batchId);
+      this.run("DELETE FROM import_batches WHERE id=? AND space_id=?", batchId, spaceId);
+      this.recordAudit(spaceId, "import.delete", `\u5220\u9664\u5BFC\u5165\u8BB0\u5F55\u300C${compactLabel(row.source_name, 80)}\u300D`, {
+        batchId,
+        removeContent: Boolean(removeContent),
+        deletedContent: deleted.counts,
+        clearedAnswerRefs: deleted.clearedAnswerRefs,
+        detachedChildren: deleted.detachedChildren,
+        hiddenAiJobs
+      }, "import", batchId);
+      return {
+        deletedContent: deleted.counts,
+        clearedAnswerRefs: deleted.clearedAnswerRefs,
+        hiddenAiJobs
+      };
     });
   }
   // ── audit, jobs, files ─────────────────────────────────────────────────────
@@ -86242,7 +86937,11 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     return Number(this.one("SELECT COUNT(*) AS n FROM ai_jobs WHERE batch_id=?", batchId)?.n ?? 0);
   }
   listAiJobs(spaceId, limit = 20) {
-    return this.all("SELECT * FROM ai_jobs WHERE space_id=? OR space_id IS NULL ORDER BY created_at DESC LIMIT ?", spaceId, limit).map((r2) => this.getAiJob(r2.id));
+    return this.all(
+      "SELECT * FROM ai_jobs WHERE hidden_at IS NULL AND (space_id=? OR space_id IS NULL) ORDER BY created_at DESC LIMIT ?",
+      spaceId,
+      limit
+    ).map((r2) => this.getAiJob(r2.id));
   }
   countAiJobsToday() {
     const start = /* @__PURE__ */ new Date();
@@ -88420,7 +89119,7 @@ function chunkSourceText(text, targetChars = 2500, overlapChars = 250) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.10.1";
+var APP_VERSION = "0.11.0";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 var SUBJECTIVE_QUESTION_TYPES = ["short", "calculation", "essay"];
@@ -90661,6 +91360,100 @@ ${q2.subject ?? ""}`);
       throw error;
     }
   }
+  importDirectoryState(batchId) {
+    const root2 = path4.resolve(this.dataDir, "imports");
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(batchId)) {
+      return { exists: false, target: "", warning: "\u6279\u6B21\u6807\u8BC6\u5305\u542B\u4E0D\u5B89\u5168\u5B57\u7B26\uFF0C\u672A\u6E05\u7406\u5BFC\u5165\u6587\u4EF6\u3002" };
+    }
+    const target = path4.resolve(root2, batchId);
+    const relative = path4.relative(root2, target);
+    if (!relative || relative.startsWith("..") || path4.isAbsolute(relative)) {
+      return { exists: false, target: "", warning: "\u5BFC\u5165\u76EE\u5F55\u4E0D\u5728\u5B89\u5168\u8303\u56F4\u5185\uFF0C\u672A\u6E05\u7406\u5BFC\u5165\u6587\u4EF6\u3002" };
+    }
+    let rootStat;
+    try {
+      rootStat = fs7.lstatSync(root2);
+    } catch (error) {
+      if (error?.code === "ENOENT") return { exists: false, target };
+      return { exists: false, target, warning: `\u65E0\u6CD5\u68C0\u67E5\u5BFC\u5165\u76EE\u5F55\uFF1A${String(error?.message ?? error).slice(0, 160)}` };
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      return { exists: false, target, warning: "\u5BFC\u5165\u6839\u76EE\u5F55\u4E0D\u662F\u666E\u901A\u76EE\u5F55\uFF0C\u5DF2\u8DF3\u8FC7\u6E05\u7406\u3002" };
+    }
+    let stat;
+    try {
+      stat = fs7.lstatSync(target);
+    } catch (error) {
+      if (error?.code === "ENOENT") return { exists: false, target };
+      return { exists: false, target, warning: `\u65E0\u6CD5\u68C0\u67E5\u5BFC\u5165\u76EE\u5F55\uFF1A${String(error?.message ?? error).slice(0, 160)}` };
+    }
+    if (stat.isSymbolicLink()) return { exists: false, target, warning: "\u5BFC\u5165\u76EE\u5F55\u662F\u7B26\u53F7\u94FE\u63A5\uFF0C\u5DF2\u8DF3\u8FC7\u6E05\u7406\u3002" };
+    if (!stat.isDirectory()) return { exists: false, target, warning: "\u5BFC\u5165\u8DEF\u5F84\u4E0D\u662F\u76EE\u5F55\uFF0C\u5DF2\u8DF3\u8FC7\u6E05\u7406\u3002" };
+    return { exists: true, target };
+  }
+  removeImportDirectoryForDeletion(batchId) {
+    const state = this.importDirectoryState(batchId);
+    const warnings = state.warning ? [state.warning] : [];
+    if (!state.exists || !state.target) return { filesRemoved: false, warnings };
+    try {
+      fs7.rmSync(state.target, { recursive: true, force: true });
+      return { filesRemoved: true, warnings };
+    } catch (error) {
+      warnings.push(`\u6E05\u7406\u5BFC\u5165\u6587\u4EF6\u5931\u8D25\uFF1A${String(error?.message ?? error).slice(0, 160)}`);
+      return { filesRemoved: false, warnings };
+    }
+  }
+  assertImportNotBusy(batchId) {
+    if (this.importJobHandles.has(batchId)) {
+      throw new LearnError("IMPORT_BUSY", "\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C\uFF0C\u8BF7\u5148\u53D6\u6D88\u5E76\u7B49\u5F85\u6536\u5C3E\u2026\u2026", { batchId });
+    }
+  }
+  getImportDeletionImpact(spaceId, batchId) {
+    const batch = this.store.getImportBatch(spaceId, batchId);
+    const files = this.importDirectoryState(batchId);
+    const impact = this.store.getImportDeleteImpact(spaceId, batchId, files.exists);
+    if (files.warning && !impact.messages.includes(files.warning)) impact.messages.push(files.warning);
+    const busy = this.importJobHandles.has(batchId) || ["queued", "analyzing", "answering", "paused"].includes(batch.status);
+    if (busy) {
+      impact.canDeleteRecord = false;
+      impact.canDeleteContent = false;
+      impact.canUndo = false;
+      const message = "\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C/\u6682\u505C\u4E2D\uFF0C\u8BF7\u5148\u53D6\u6D88\u5E76\u7B49\u5F85\u6536\u5C3E\u3002";
+      if (!impact.messages.includes(message)) impact.messages.push(message);
+    }
+    return impact;
+  }
+  deleteImportRecord(spaceId, batchId, removeContent) {
+    const batch = this.store.getImportBatch(spaceId, batchId);
+    this.assertImportNotBusy(batchId);
+    if (["queued", "analyzing", "answering", "paused"].includes(batch.status)) {
+      throw new LearnError("IMPORT_BUSY", "\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C/\u6682\u505C\u4E2D\uFF0C\u8BF7\u5148\u53D6\u6D88\u5E76\u7B49\u5F85\u6536\u5C3E\u2026\u2026", { batchId });
+    }
+    const base = this.store.deleteImportRecord(spaceId, batchId, removeContent === true);
+    const cleanup = this.removeImportDirectoryForDeletion(batchId);
+    const warnings = [.../* @__PURE__ */ new Set([...Array.isArray(base?.warnings) ? base.warnings : [], ...cleanup.warnings])];
+    if (cleanup.warnings.length > 0) {
+      try {
+        this.store.recordAudit(
+          spaceId,
+          "import.file_cleanup",
+          `\u5BFC\u5165\u8BB0\u5F55\u5DF2\u5220\u9664\uFF0C\u4F46\u5BFC\u5165\u6587\u4EF6\u6E05\u7406\u672A\u5B8C\u6210\uFF1A${batch.sourceName}`,
+          { batchId, warnings: cleanup.warnings },
+          "import",
+          batchId
+        );
+      } catch (error) {
+        console.warn(`[ds-learn] import file cleanup audit failed: ${String(error?.message ?? error).slice(0, 200)}`);
+      }
+    }
+    return {
+      ...base,
+      ok: true,
+      batchId,
+      filesRemoved: cleanup.filesRemoved,
+      warnings
+    };
+  }
   async dispatch(method, rawParams) {
     const p = rawParams && typeof rawParams === "object" ? rawParams : {};
     const requireObject = (key) => {
@@ -90694,9 +91487,11 @@ ${q2.subject ?? ""}`);
         throw new LearnError("IMPORT_CENTER_ONLY", "\u77E5\u8BC6\u5E93\u5BFC\u5165\u5DF2\u7EDF\u4E00\u5230\u5BFC\u5165\u4E2D\u5FC3\uFF1A\u8BF7\u4ECE\u5BFC\u5165\u4E2D\u5FC3\u5BFC\u5165\u8D44\u6599\u3001\u9898\u76EE\u548C\u77E5\u8BC6\u70B9\u3002");
       case "knowledge.update":
         return this.store.updateKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ""), p.patch ?? {});
+      case "knowledge.deleteImpact":
+        return this.store.getKnowledgeDocDeleteImpact(this.getSpaceId(p), String(p.id ?? ""));
       case "knowledge.delete": {
-        this.store.deleteKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ""));
-        return { ok: true };
+        const result2 = this.store.deleteKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ""));
+        return result2 && typeof result2 === "object" ? { ...result2, ok: true } : { ok: true };
       }
       case "knowledge.generateQuestions":
         throw new LearnError("IMPORT_CENTER_ONLY", "\u77E5\u8BC6\u5E93\u9898\u76EE\u751F\u6210\u5DF2\u7EDF\u4E00\u5230\u5BFC\u5165\u4E2D\u5FC3\uFF1A\u8BF7\u4ECE\u5BFC\u5165\u4E2D\u5FC3\u91CD\u65B0\u5BFC\u5165\u8D44\u6599\uFF0C\u5728\u9884\u89C8\u4E2D\u786E\u8BA4\u9898\u76EE\u548C\u77E5\u8BC6\u70B9\u540E\u518D\u63D0\u4EA4\u3002");
@@ -90755,6 +91550,12 @@ ${q2.subject ?? ""}`);
         return this.store.archiveQuestion(this.getSpaceId(p), String(p.id ?? ""));
       case "questions.restore":
         return this.store.restoreQuestion(this.getSpaceId(p), String(p.id ?? ""));
+      case "questions.deleteImpact":
+        return this.store.getQuestionDeleteImpact(this.getSpaceId(p), String(p.id ?? ""));
+      case "questions.delete": {
+        const result2 = this.store.deleteQuestion(this.getSpaceId(p), String(p.id ?? ""));
+        return result2 && typeof result2 === "object" ? { ...result2, ok: true } : { ok: true };
+      }
       case "questions.attempt": {
         const spaceId = this.getSpaceId(p);
         return this.store.recordAttempt(spaceId, p.input);
@@ -90800,17 +91601,21 @@ ${q2.subject ?? ""}`);
       }
       case "graph.updateNode":
         return this.store.updateNode(this.getSpaceId(p), String(p.nodeId ?? ""), p.patch ?? {});
+      case "graph.deleteNodeImpact":
+        return this.store.getNodeDeleteImpact(this.getSpaceId(p), String(p.nodeId ?? ""));
       case "graph.deleteNode": {
-        this.store.deleteNode(this.getSpaceId(p), String(p.nodeId ?? ""));
-        return { ok: true };
+        const result2 = this.store.deleteNode(this.getSpaceId(p), String(p.nodeId ?? ""));
+        return result2 && typeof result2 === "object" ? { ...result2, ok: true } : { ok: true };
       }
       case "graph.createEdge":
         return this.store.createEdge({ ...p.input ?? {}, spaceId: this.getSpaceId(p) });
       case "graph.updateEdge":
         return this.store.updateEdge(this.getSpaceId(p), String(p.edgeId ?? ""), p.patch ?? {});
+      case "graph.deleteEdgeImpact":
+        return this.store.getEdgeDeleteImpact(this.getSpaceId(p), String(p.edgeId ?? ""));
       case "graph.deleteEdge": {
-        this.store.deleteEdge(this.getSpaceId(p), String(p.edgeId ?? ""));
-        return { ok: true };
+        const result2 = this.store.deleteEdge(this.getSpaceId(p), String(p.edgeId ?? ""));
+        return result2 && typeof result2 === "object" ? { ...result2, ok: true } : { ok: true };
       }
       case "today.get":
         return this.store.getToday(this.getSpaceId(p));
@@ -90839,8 +91644,16 @@ ${q2.subject ?? ""}`);
       }
       case "imports.commit":
         return this.commitImportJob(this.getSpaceId(p), String(p.batchId ?? ""), p.selected, Boolean(p.allowPartial));
+      case "imports.deleteImpact":
+        return this.getImportDeletionImpact(this.getSpaceId(p), String(p.batchId ?? ""));
+      case "imports.delete":
+        return this.deleteImportRecord(this.getSpaceId(p), String(p.batchId ?? ""), p.removeContent === true);
       case "imports.undo": {
-        this.store.undoImport(this.getSpaceId(p), String(p.batchId ?? ""));
+        const spaceId = this.getSpaceId(p);
+        const batchId = String(p.batchId ?? "");
+        this.store.getImportBatch(spaceId, batchId);
+        this.assertImportNotBusy(batchId);
+        this.store.undoImport(spaceId, batchId);
         return { ok: true };
       }
       case "files.upload":

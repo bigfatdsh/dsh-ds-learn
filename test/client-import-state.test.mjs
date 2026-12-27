@@ -3,9 +3,12 @@ import assert from 'node:assert/strict'
 import {
   budgetGuidance, budgetSummary, canApplyBatchAsyncResult, canNormalConfirm, canPartialConfirm, canRetry,
   chunkFailureLocation,
-  effectiveBatchStatus, hasActiveBatches, isEffectivePartial, isTrackedImportBatch, MAX_EMPTY_IMPORT_PAGES,
-  mergeFirstPageBatches, mergeImportBatches, mergeImportPage, orderedChunkFailures, partialCoverageSummary,
-  previewCoverageInfo, shouldContinueImportPaging, statusMeta, nextBatchMutationVersion, upsertImportBatch,
+  effectiveBatchStatus, filterTombstonedImports, hasActiveBatches, importCountsHistoricalChanged,
+  importCountsTotal, importDeleteAction, importDeleteImpactNotes, importDeleteModePlan,
+  importDeleteResultNotice, importDisplayCounts, isEffectivePartial, isTrackedImportBatch,
+  MAX_EMPTY_IMPORT_PAGES, mergeFirstPageBatches, mergeImportBatches, mergeImportPage, orderedChunkFailures,
+  partialCoverageSummary, previewCoverageInfo, shouldContinueImportPaging, statusMeta,
+  nextBatchMutationVersion, upsertImportBatch,
 } from '../src/client/pages/import-state.ts'
 
 function batch(overrides = {}) {
@@ -298,4 +301,221 @@ test('async preview results are applied only when batch version, request seq and
   assert.equal(canApplyBatchAsyncResult({ ...base, currentVersion: 3 }), false)
   assert.equal(canApplyBatchAsyncResult({ ...base, currentSeq: 6 }), false)
   assert.equal(canApplyBatchAsyncResult({ ...base, currentSpaceId: 's2' }), false)
+})
+
+function deleteImpact(overrides = {}) {
+  return {
+    batchId: 'b1',
+    status: 'committed',
+    sourceName: '高数.pdf',
+    counts: { questions: 2, nodes: 1, edges: 1, documents: 1 },
+    answerRefs: 0,
+    aiJobs: 3,
+    fileExists: true,
+    canDeleteRecord: true,
+    canDeleteContent: true,
+    canUndo: false,
+    blockers: [],
+    messages: [],
+    ...overrides,
+  }
+}
+
+test('delete action shows for terminal rows and is disabled for active/paused rows', () => {
+  for (const status of ['preview', 'preview_ready', 'partial', 'blocked', 'failed', 'cancelled', 'undone', 'committed']) {
+    const action = importDeleteAction(batch({ status }))
+    assert.equal(action.visible, true, status)
+    assert.equal(action.disabled, false, status)
+    assert.equal(action.terminal, true, status)
+  }
+  for (const status of ['queued', 'analyzing', 'answering', 'paused']) {
+    const action = importDeleteAction(batch({ status }))
+    assert.equal(action.visible, true, status)
+    assert.equal(action.disabled, true, status)
+    assert.match(action.reason, /请先取消任务并等待收尾/)
+  }
+  const pausePending = importDeleteAction(batch({ status: 'analyzing', paused: true }))
+  assert.equal(pausePending.disabled, true)
+  const cancelledDone = importDeleteAction(batch({
+    status: 'cancelled',
+    progress: { totalChunks: 3, analyzedChunks: 1, failedChunks: [1, 2] },
+  }))
+  assert.equal(cancelledDone.disabled, false)
+  assert.equal(cancelledDone.terminal, true)
+})
+
+test('liveCounts wins over historical counts and snapshots remain available for 导入时', () => {
+  const historical = { questions: 4, nodes: 2, edges: 1, documents: 1 }
+  const live = { questions: 0, nodes: 0, edges: 0, documents: 0 }
+  const withLive = batch({ counts: historical, liveCounts: live })
+  assert.deepEqual(importDisplayCounts(withLive), live)
+  assert.equal(importCountsHistoricalChanged(withLive), true)
+  assert.equal(importCountsTotal(live), 0)
+
+  const onlyHistorical = batch({ counts: historical })
+  assert.deepEqual(importDisplayCounts(onlyHistorical), historical)
+  assert.equal(importCountsHistoricalChanged(onlyHistorical), false)
+  assert.equal(importCountsTotal(historical), 8)
+
+  const same = batch({ counts: historical, liveCounts: { ...historical } })
+  assert.equal(importCountsHistoricalChanged(same), false)
+  assert.deepEqual(importDisplayCounts(batch({})), { questions: 0, nodes: 0, edges: 0, documents: 0 })
+  const onlyLive = batch({ liveCounts: { questions: 1, nodes: 2, edges: 3 } })
+  assert.deepEqual(importDisplayCounts(onlyLive), { questions: 1, nodes: 2, edges: 3, documents: 0 })
+})
+
+test('committed delete offers record-only by default and disables content removal when blocked', () => {
+  const committed = batch({ status: 'committed' })
+  const impact = deleteImpact()
+  const record = importDeleteModePlan(committed, impact, 'record')
+  assert.equal(record.disabled, false)
+  assert.equal(record.removeContent, false)
+  assert.equal(record.buttonLabel, '永久删除记录')
+  const content = importDeleteModePlan(committed, impact, 'content')
+  assert.equal(content.disabled, false)
+  assert.equal(content.removeContent, true)
+  assert.equal(content.buttonLabel, '永久删除记录和内容')
+
+  const blocked = deleteImpact({
+    canDeleteContent: false,
+    blockers: [{ kind: 'question', entityId: 'q1', label: '第 1 题', count: 1, message: '该题已有作答记录' }],
+  })
+  const blockedRecord = importDeleteModePlan(committed, blocked, 'record')
+  assert.equal(blockedRecord.disabled, false)
+  const blockedContent = importDeleteModePlan(committed, blocked, 'content')
+  assert.equal(blockedContent.disabled, true)
+  assert.match(blockedContent.reason, /已有作答记录/)
+  assert.equal(importDeleteModePlan(committed, deleteImpact({ canDeleteRecord: false }), 'record').disabled, true)
+})
+
+test('non-committed records only delete the record and undone residual cleanup follows canDeleteContent', () => {
+  const partial = batch({ status: 'partial' })
+  const partialPlan = importDeleteModePlan(partial, deleteImpact({ status: 'partial' }), 'record')
+  assert.equal(partialPlan.removeContent, false)
+  assert.equal(partialPlan.disabled, false)
+  assert.equal(importDeleteModePlan(partial, deleteImpact({ status: 'partial' }), 'content').disabled, true)
+
+  const undone = batch({ status: 'undone' })
+  const withResidual = deleteImpact({ status: 'undone', counts: { questions: 2, nodes: 1, edges: 1, documents: 0 }, canDeleteContent: true })
+  const cleanup = importDeleteModePlan(undone, withResidual, 'record')
+  assert.equal(cleanup.cleanupResidual, true)
+  assert.equal(cleanup.residualCount, 4)
+  assert.equal(cleanup.removeContent, true)
+  assert.equal(cleanup.disabled, false)
+  assert.equal(cleanup.buttonLabel, '永久删除记录和内容')
+
+  const blockedResidual = deleteImpact({
+    status: 'undone',
+    counts: { questions: 2, nodes: 0, edges: 0, documents: 0 },
+    canDeleteContent: false,
+    blockers: [{ kind: 'question', entityId: 'q1', label: '第 1 题', count: 1, message: '该题已有作答记录' }],
+  })
+  const blockedCleanup = importDeleteModePlan(undone, blockedResidual, 'record')
+  assert.equal(blockedCleanup.cleanupResidual, true)
+  assert.equal(blockedCleanup.removeContent, false)
+  assert.equal(blockedCleanup.disabled, true)
+  assert.match(blockedCleanup.reason, /已有作答记录/)
+
+  const noResidual = importDeleteModePlan(undone, deleteImpact({
+    status: 'undone', counts: { questions: 0, nodes: 0, edges: 0, documents: 0 },
+  }), 'record')
+  assert.equal(noResidual.cleanupResidual, false)
+  assert.equal(noResidual.removeContent, false)
+  assert.equal(noResidual.disabled, false)
+})
+
+test('tombstone filtering hides deleted records from merged pages', () => {
+  const a = batch({ id: 'a' })
+  const b = batch({ id: 'b' })
+  const c = batch({ id: 'c' })
+  const tombstones = new Set(['b'])
+  assert.deepEqual(filterTombstonedImports([a, b, c], tombstones).map(item => item.id), ['a', 'c'])
+  assert.deepEqual(filterTombstonedImports([a, b], new Set()).map(item => item.id), ['a', 'b'])
+  assert.deepEqual(filterTombstonedImports([a, c], tombstones).map(item => item.id), ['a', 'c'])
+})
+
+test('delete impact notes follow the actual record-only/content/undone-cleanup plan', () => {
+  const committed = batch({ status: 'committed' })
+  const impact = deleteImpact({ answerRefs: 4, aiJobs: 3, fileExists: true })
+  const recordOnly = importDeleteImpactNotes(committed, impact, 'record').join('\n')
+  assert.match(recordOnly, /仅删除导入记录/)
+  assert.match(recordOnly, /保留.*答案出处引用/)
+  assert.doesNotMatch(recordOnly, /答案出处引用将被清理/)
+  assert.match(recordOnly, /将隐藏 3 个 AI 任务记录；已用额度不退回/)
+  assert.match(recordOnly, /将同时清理原始导入文件/)
+
+  const content = importDeleteImpactNotes(committed, impact, 'content').join('\n')
+  assert.match(content, /将同时删除本次导入现存内容/)
+  assert.match(content, /4 道题的答案出处引用将被清理/)
+  assert.match(content, /将隐藏 3 个 AI 任务记录；已用额度不退回/)
+  assert.match(content, /将同时清理原始导入文件/)
+
+  const noFile = importDeleteImpactNotes(committed, deleteImpact({ ...impact, fileExists: false }), 'record').join('\n')
+  assert.doesNotMatch(noFile, /原始导入文件/)
+
+  const undone = batch({ status: 'undone' })
+  const residual = deleteImpact({ status: 'undone', counts: { questions: 2, nodes: 1, edges: 1, documents: 0 }, answerRefs: 2, fileExists: true })
+  const cleanup = importDeleteImpactNotes(undone, residual, 'record').join('\n')
+  assert.match(cleanup, /将清理 4 项残留内容并删除导入记录/)
+  assert.doesNotMatch(cleanup, /仅删除导入记录/)
+  assert.match(cleanup, /2 道题的答案出处引用将被清理/)
+  assert.match(cleanup, /将同时清理原始导入文件/)
+
+  const blockedResidual = deleteImpact({
+    status: 'undone',
+    counts: { questions: 2, nodes: 1, edges: 1, documents: 0 },
+    canDeleteContent: false,
+    blockers: [{ kind: 'question', entityId: 'q1', label: '第 1 题', count: 1, message: '该题已有作答记录' }],
+  })
+  const blockedCleanup = importDeleteImpactNotes(undone, blockedResidual, 'record').join('\n')
+  assert.match(blockedCleanup, /需先解除引用阻断/)
+  assert.doesNotMatch(blockedCleanup, /将清理 4 项残留内容并删除导入记录/)
+
+  const partialNotes = importDeleteImpactNotes(batch({ status: 'partial' }), deleteImpact({
+    status: 'partial', counts: { questions: 0, nodes: 0, edges: 0, documents: 0 }, aiJobs: 0, fileExists: false,
+  }), 'record').join('\n')
+  assert.match(partialNotes, /仅删除导入记录/)
+  assert.match(partialNotes, /将隐藏 0 个 AI 任务记录；已用额度不退回/)
+})
+
+test('delete result notice surfaces warnings, missing file removal and cleared answer references', () => {
+  const base = {
+    deletedContent: { questions: 0, nodes: 0, edges: 0, documents: 0 },
+    clearedAnswerRefs: 0,
+    hiddenAiJobs: 2,
+    filesRemoved: true,
+    warnings: [],
+  }
+  const clean = importDeleteResultNotice(base, { fileWasExpected: true })
+  assert.equal(clean.warning, false)
+  assert.equal(clean.title, '导入记录已删除')
+  assert.deepEqual(clean.details, [])
+
+  const failedFile = importDeleteResultNotice({ ...base, filesRemoved: false }, { fileWasExpected: true })
+  assert.equal(failedFile.warning, true)
+  assert.match(failedFile.title, /清理警告/)
+  assert.match(failedFile.details[0], /记录已删除，但文件清理未完成或已跳过/)
+  assert.match(failedFile.details[0], /原始导入文件可能仍保留/)
+
+  const unexpectedMissingFile = importDeleteResultNotice({ ...base, filesRemoved: false }, { fileWasExpected: false })
+  assert.equal(unexpectedMissingFile.warning, false)
+  assert.deepEqual(unexpectedMissingFile.details, [])
+
+  const warningOnly = importDeleteResultNotice({ ...base, warnings: ['记录已删除但文件清理被跳过'] }, { fileWasExpected: true })
+  assert.equal(warningOnly.warning, true)
+  assert.match(warningOnly.details.join('\n'), /文件清理被跳过/)
+
+  const withWarningsAndRefs = importDeleteResultNotice({
+    ...base,
+    warnings: ['清理导入文件失败：EACCES', '清理导入文件失败：EACCES', '  '],
+    filesRemoved: false,
+    clearedAnswerRefs: 3,
+  }, { fileWasExpected: true })
+  assert.equal(withWarningsAndRefs.warning, true)
+  assert.equal(withWarningsAndRefs.details.filter(line => line === '清理导入文件失败：EACCES').length, 1)
+  assert.match(withWarningsAndRefs.details.join('\n'), /已清理 3 条答案出处引用/)
+
+  const refsOnly = importDeleteResultNotice({ ...base, clearedAnswerRefs: 2 })
+  assert.equal(refsOnly.warning, false)
+  assert.deepEqual(refsOnly.details, ['已清理 2 条答案出处引用。'])
 })

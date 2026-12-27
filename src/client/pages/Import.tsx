@@ -1,8 +1,8 @@
 import React from 'react'
 import { MAX_IMPORT_FILE_BYTES } from '../../shared/types.ts'
 import type {
-  AiBudgetInfo, ImportBatch, ImportCommitResult, ImportJobState, ImportPreview, ImportProposalEdge,
-  ImportProposalNode, ImportProposalQuestion,
+  AiBudgetInfo, ImportBatch, ImportCommitResult, ImportDeleteImpact, ImportJobState, ImportPreview,
+  ImportProposalEdge, ImportProposalNode, ImportProposalQuestion,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
@@ -15,9 +15,12 @@ import importCss from './import.css'
 import {
   budgetGuidance, budgetSummary, canApplyBatchAsyncResult, canNormalConfirm, canPartialConfirm, canRetry,
   chunkFailureLocation, effectiveBatchStatus, isActiveBatch, isActiveImportStatus, isTrackedImportBatch,
-  mergeFirstPageBatches, MAX_EMPTY_IMPORT_PAGES, mergeImportBatches, mergeImportPage,
-  nextBatchMutationVersion, orderedChunkFailures, partialCoverageSummary, previewCoverageInfo,
-  shouldContinueImportPaging, statusMeta, upsertImportBatch,
+  filterTombstonedImports, importCountsHistoricalChanged, importCountsTotal, importDeleteAction,
+  importDeleteImpactNotes, importDeleteModePlan, importDeleteResultNotice, importDisplayCounts,
+  type ImportDeleteMode, type ImportDeleteResultNotice, mergeFirstPageBatches,
+  MAX_EMPTY_IMPORT_PAGES, mergeImportBatches, mergeImportPage, nextBatchMutationVersion,
+  orderedChunkFailures, partialCoverageSummary, previewCoverageInfo, shouldContinueImportPaging,
+  statusMeta, upsertImportBatch,
 } from './import-state.ts'
 
 type ImportTab = 'file' | 'text' | 'link'
@@ -573,17 +576,36 @@ function EdgePick({ edge, fromTitle, toTitle, checked, onToggle }: {
   )
 }
 
-function BatchRow({ batch, budget, onUndo, onOpenReady, onControl, onOpenSettings, controlAction }: {
+function BatchRow({ batch, budget, onUndo, onDelete, onOpenReady, onControl, onOpenSettings, controlAction, busy, previewBusy, previewOpenForBatch }: {
   batch: ImportBatch; budget: AiBudgetInfo | null; onUndo: (batch: ImportBatch) => void
+  onDelete: (batch: ImportBatch) => void
   onOpenReady?: (batch: ImportBatch) => void
   onControl?: (batch: ImportBatch, action: BatchControlAction) => void
   onOpenSettings: () => void
   controlAction?: BatchControlAction | null
+  busy: boolean
+  previewBusy: boolean
+  previewOpenForBatch: boolean
 }) {
   const kind = sourceKindMeta(batch.sourceKind)
   const effectiveStatus = effectiveBatchStatus(batch)
   const status = statusMeta(effectiveStatus)
-  const counts = batch.counts
+  const displayCounts = importDisplayCounts(batch)
+  const hasCounts = batch.liveCounts !== undefined || batch.counts !== undefined
+  const historicalChanged = importCountsHistoricalChanged(batch)
+  const deleteAction = importDeleteAction(batch)
+  const controlling = controlAction !== undefined && controlAction !== null
+  const deleteBlockReason = deleteAction.disabled
+    ? deleteAction.reason
+    : busy
+      ? '当前导入任务进行中，完成或点“后台运行”后再删除。'
+      : previewBusy
+        ? '正在读取识别预览，请稍后再删除。'
+        : previewOpenForBatch
+          ? '请先关闭当前识别预览，再删除导入记录。'
+          : controlling
+            ? '当前操作进行中，请稍后。'
+            : ''
   const progress = batch.progress
   const failures = orderedChunkFailures(batch)
   const analyzedChunks = progress?.analyzedChunks ?? 0
@@ -597,7 +619,6 @@ function BatchRow({ batch, budget, onUndo, onOpenReady, onControl, onOpenSetting
   const retry = canRetry(batch, budget)
   const budgetAtZero = budget !== null && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)
   const showRetryButton = onControl !== undefined && (isAttention ? batch.retryable === true : isRunning)
-  const controlling = controlAction !== undefined && controlAction !== null
   const summaryText = batch.summary?.trim()
   const error = batch.error?.trim()
   const attentionTitle = isFailed
@@ -649,7 +670,7 @@ function BatchRow({ batch, budget, onUndo, onOpenReady, onControl, onOpenSetting
         ) : (
           <p className="dsl-import-batch-summary">{summaryText || '（没有摘要）'}</p>
         )}
-        {progress && (!counts || isAttention || isRunning) ? (
+        {progress && (!hasCounts || isAttention || isRunning) ? (
           <div className="dsl-import-batch-progress">
             {progress.message && !isAttention ? <span>{progress.message}</span> : null}
             <span>已分析 {analyzedChunks}/{totalChunks} 块</span>
@@ -667,16 +688,21 @@ function BatchRow({ batch, budget, onUndo, onOpenReady, onControl, onOpenSetting
         ) : null}
         <div className="dsl-import-batch-meta">
           <span className="dsl-import-batch-date"><Icon name="clock" size={13} /> {formatDateTime(batch.createdAt) || '时间未知'}</span>
-          {counts ? (
+          {hasCounts ? (
             <span className="dsl-import-counts">
-              <span><b>{counts.questions}</b> 题</span>
-              <span><b>{counts.nodes}</b> 个知识点</span>
-              <span><b>{counts.edges}</b> 条关系</span>
-              {counts.documents ? <span><b>{counts.documents}</b> 份资料</span> : null}
+              <span><b>{displayCounts.questions}</b> 题</span>
+              <span><b>{displayCounts.nodes}</b> 个知识点</span>
+              <span><b>{displayCounts.edges}</b> 条关系</span>
+              {displayCounts.documents ? <span><b>{displayCounts.documents}</b> 份资料</span> : null}
             </span>
           ) : (
             <span>尚未入库</span>
           )}
+          {historicalChanged && batch.counts ? (
+            <span className="dsl-import-counts-snapshot">
+              导入时：{batch.counts.questions} 题 · {batch.counts.nodes} 个知识点 · {batch.counts.edges} 条关系{batch.counts.documents ? ` · ${batch.counts.documents} 份资料` : ''}
+            </span>
+          ) : null}
         </div>
       </div>
       <div className="dsl-import-batch-action">
@@ -727,8 +753,24 @@ function BatchRow({ batch, budget, onUndo, onOpenReady, onControl, onOpenSetting
             取消
           </Button>
         ) : null}
+        {deleteAction.visible ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            icon="trash"
+            className="dsl-import-batch-delete"
+            disabled={Boolean(deleteBlockReason)}
+            title={deleteBlockReason || '删除这条导入记录'}
+            onClick={() => onDelete(batch)}
+          >
+            删除
+          </Button>
+        ) : null}
         {(isAttention || isRunning) && !retry.allowed ? (
           <p className="dsl-import-batch-reason">{retry.reason}</p>
+        ) : null}
+        {deleteBlockReason ? (
+          <p className="dsl-import-batch-reason dsl-import-batch-delete-hint">{deleteBlockReason}</p>
         ) : null}
       </div>
     </article>
@@ -779,6 +821,16 @@ export function ImportPage() {
   const [undoError, setUndoError] = React.useState<string | null>(null)
   const [undoing, setUndoing] = React.useState(false)
 
+  const [deleteTarget, setDeleteTarget] = React.useState<ImportBatch | null>(null)
+  const [deleteImpact, setDeleteImpact] = React.useState<ImportDeleteImpact | null>(null)
+  const [deleteImpactLoading, setDeleteImpactLoading] = React.useState(false)
+  const [deleteImpactError, setDeleteImpactError] = React.useState<string | null>(null)
+  const [deleteMode, setDeleteMode] = React.useState<ImportDeleteMode>('record')
+  const [deleting, setDeleting] = React.useState(false)
+  const [deleteError, setDeleteError] = React.useState<string | null>(null)
+  const [deleteNotice, setDeleteNotice] = React.useState<(ImportDeleteResultNotice & { sourceName: string }) | null>(null)
+  const [openingPreviewIds, setOpeningPreviewIds] = React.useState<Set<string>>(new Set())
+
   const [lastResult, setLastResult] = React.useState<ImportCommitResult | null>(null)
 
   const fileInputRef = React.useRef<HTMLInputElement>(null)
@@ -794,6 +846,8 @@ export function ImportPage() {
   const jobsPollSeqRef = React.useRef(0)
   const pollRunningRef = React.useRef(false)
   const batchMutationVersionRef = React.useRef<Map<string, number>>(new Map())
+  const deleteImpactSeqRef = React.useRef(0)
+  const deletedBatchIdsRef = React.useRef<Set<string>>(new Set())
   const batchesRef = React.useRef<ImportBatch[]>(batches)
   const hasMoreBatchesRef = React.useRef(hasMoreBatches)
   const nextCursorRef = React.useRef<string | undefined>(nextCursor)
@@ -816,6 +870,8 @@ export function ImportPage() {
     previewLoadLocksRef.current.clear()
     jobsPollSeqRef.current += 1
     batchMutationVersionRef.current.clear()
+    deleteImpactSeqRef.current += 1
+    deletedBatchIdsRef.current.clear()
     setDragOver(false)
     setEntryError(null)
     setEntryNotice(null)
@@ -836,6 +892,15 @@ export function ImportPage() {
     setUndoTarget(null)
     setUndoError(null)
     setUndoing(false)
+    setDeleteTarget(null)
+    setDeleteImpact(null)
+    setDeleteImpactLoading(false)
+    setDeleteImpactError(null)
+    setDeleteMode('record')
+    setDeleting(false)
+    setDeleteError(null)
+    setDeleteNotice(null)
+    setOpeningPreviewIds(new Set())
     setLastResult(null)
     setBatches([])
     setBatchesTotal(0)
@@ -881,9 +946,10 @@ export function ImportPage() {
 
   const applyLocalBatchUpdate = (batch: ImportBatch, prependNew = true) => {
     if (batch.spaceId !== spaceIdRef.current) return
+    if (deletedBatchIdsRef.current.has(batch.id)) return
     bumpBatchVersion(batch.id)
     jobsPollSeqRef.current += 1
-    const current = batchesRef.current
+    const current = filterTombstonedImports(batchesRef.current, deletedBatchIdsRef.current)
     const existed = current.some(item => item.id === batch.id)
     const next = upsertImportBatch(current, batch, prependNew)
     batchesRef.current = next
@@ -905,17 +971,18 @@ export function ImportPage() {
     try {
       const page = await api.listImportsPage(requestSpaceId, { limit: IMPORT_PAGE_SIZE })
       if (seq !== listSeqRef.current || spaceIdRef.current !== requestSpaceId) return
-      const incoming = Array.isArray(page.items) ? page.items : []
+      const incoming = filterTombstonedImports(Array.isArray(page.items) ? page.items : [], deletedBatchIdsRef.current)
       const total = Number.isFinite(page.total) ? Math.max(0, page.total) : incoming.length
-      const previous = batchesRef.current
+      const previous = filterTombstonedImports(batchesRef.current, deletedBatchIdsRef.current)
       const preserveExisting = mode === 'poll' && previous.length > 0
       const incomingIds = new Set(incoming.map(batch => batch.id))
       const preservedTracked = mode === 'poll'
         ? []
         : previous.filter(batch => isTrackedImportBatch(batch) && !incomingIds.has(batch.id))
-      const merged = preserveExisting
+      const mergedRaw = preserveExisting
         ? mergeFirstPageBatches(previous, incoming)
         : [...incoming, ...preservedTracked]
+      const merged = filterTombstonedImports(mergedRaw, deletedBatchIdsRef.current)
 
       setBatches(merged)
       batchesRef.current = merged
@@ -963,7 +1030,11 @@ export function ImportPage() {
     for (const result of results) {
       if (result.status !== 'fulfilled') continue
       const { batchId, state } = result.value
-      if (state.job?.id === batchId && state.job.spaceId === requestSpaceId) updates.push(state.job)
+      if (
+        state.job?.id === batchId
+        && state.job.spaceId === requestSpaceId
+        && !deletedBatchIdsRef.current.has(state.job.id)
+      ) updates.push(state.job)
     }
     if (updates.length === 0) return
     for (const update of updates) bumpBatchVersion(update.id)
@@ -996,7 +1067,9 @@ export function ImportPage() {
       while (cursor) {
         const page = await api.listImportsPage(requestSpaceId, { limit: IMPORT_PAGE_SIZE, cursor })
         if (seq !== moreSeqRef.current || spaceIdRef.current !== requestSpaceId) return
-        const { items: merged, added } = mergeImportPage(batchesRef.current, Array.isArray(page.items) ? page.items : [])
+        const current = filterTombstonedImports(batchesRef.current, deletedBatchIdsRef.current)
+        const incoming = filterTombstonedImports(Array.isArray(page.items) ? page.items : [], deletedBatchIdsRef.current)
+        const { items: merged, added } = mergeImportPage(current, incoming)
         batchesRef.current = merged
         setBatches(merged)
         setBatchesTotal(Number.isFinite(page.total) ? Math.max(0, page.total) : batchesTotal)
@@ -1055,35 +1128,48 @@ export function ImportPage() {
     setPreviewOpen(true)
   }
 
+  const setOpeningPreview = (batchId: string, opening: boolean) => {
+    setOpeningPreviewIds(previous => {
+      const next = new Set(previous)
+      if (opening) next.add(batchId)
+      else next.delete(batchId)
+      return next
+    })
+  }
+
   const openReadyBatch = async (batch: ImportBatch) => {
     if (busy) {
       toast('当前导入任务仍在处理，请等待完成，或先点“后台运行”。', 'info')
       return
     }
+    if (deleteTarget) return
+    if (deletedBatchIdsRef.current.has(batch.id)) return
     if (previewLoadLocksRef.current.has(batch.id) || controlLocksRef.current.has(batch.id)) return
     const requestSpaceId = spaceIdRef.current
     const seq = ++previewSeqRef.current
     const versionAtRequest = batchVersion(batch.id)
     previewLoadLocksRef.current.add(batch.id)
+    setOpeningPreview(batch.id, true)
     try {
       const state = await api.getImportJob(requestSpaceId, batch.id)
       if (!canApplyBatchAsyncResult({
         requestVersion: versionAtRequest, currentVersion: batchVersion(batch.id),
         requestSeq: seq, currentSeq: previewSeqRef.current,
         requestSpaceId, currentSpaceId: spaceIdRef.current,
-      })) return
+      }) || deletedBatchIdsRef.current.has(batch.id)) return
       applyLocalBatchUpdate(state.job, true)
       if (state.preview) openPreviewFrom(state.preview, state.job)
       else if (isActiveBatch(state.job) || state.job.paused || effectiveBatchStatus(state.job) === 'paused') toast('任务仍在进行，请稍后刷新。', 'info')
       else toast('这份记录没有可查看的识别结果；请重试可重试的失败块，或重新导入。', 'info')
     } catch (error) {
-      if (canApplyBatchAsyncResult({
+      if (!deletedBatchIdsRef.current.has(batch.id) && canApplyBatchAsyncResult({
         requestVersion: versionAtRequest, currentVersion: batchVersion(batch.id),
         requestSeq: seq, currentSeq: previewSeqRef.current,
         requestSpaceId, currentSpaceId: spaceIdRef.current,
       })) toast(errorText(error, '读取导入预览失败。'), 'error')
     } finally {
       previewLoadLocksRef.current.delete(batch.id)
+      setOpeningPreview(batch.id, false)
     }
   }
 
@@ -1559,7 +1645,7 @@ export function ImportPage() {
       setUndoError(null)
       setLastResult(prev => (prev && prev.batch.id === target.id ? null : prev))
       setBatches(prev => prev.map(item => (item.id === target.id ? { ...item, status: 'undone' as const } : item)))
-      toast('已撤销这次导入。', 'success')
+      toast('已撤销本次导入内容；导入记录仍保留在历史中。', 'success')
       invalidate()
     } catch (error) {
       if (spaceIdRef.current === requestSpaceId) {
@@ -1567,6 +1653,133 @@ export function ImportPage() {
       }
     } finally {
       if (spaceIdRef.current === requestSpaceId) setUndoing(false)
+    }
+  }
+
+  const requestDeleteImport = (batch: ImportBatch) => {
+    if (busy) {
+      toast('当前导入任务仍在处理，请等待完成或先点“后台运行”。', 'info')
+      return
+    }
+    if (previewOpenRef.current) {
+      toast('请先关闭当前识别预览，再删除导入记录。', 'info')
+      return
+    }
+    if (previewLoadLocksRef.current.has(batch.id)) {
+      toast('正在读取识别预览，请稍后再删除。', 'info')
+      return
+    }
+    const action = importDeleteAction(batch)
+    if (action.disabled) return
+    bumpBatchVersion(batch.id)
+    if (previewRef.current?.batchId === batch.id) closePreviewAfterRetry()
+    const requestSpaceId = spaceIdRef.current
+    const seq = ++deleteImpactSeqRef.current
+    setDeleteTarget(batch)
+    setDeleteImpact(null)
+    setDeleteImpactLoading(true)
+    setDeleteImpactError(null)
+    setDeleteError(null)
+    setDeleteMode('record')
+    void (async () => {
+      try {
+        const impact = await api.getImportDeleteImpact(requestSpaceId, batch.id)
+        if (
+          seq !== deleteImpactSeqRef.current
+          || spaceIdRef.current !== requestSpaceId
+          || deletedBatchIdsRef.current.has(batch.id)
+        ) return
+        setDeleteImpact(impact)
+        if (effectiveBatchStatus(batch) === 'committed' && !impact.canDeleteRecord && impact.canDeleteContent) {
+          setDeleteMode('content')
+        }
+      } catch (error) {
+        if (seq === deleteImpactSeqRef.current && spaceIdRef.current === requestSpaceId) {
+          setDeleteImpactError(errorText(error, '读取删除影响失败，请重试。'))
+        }
+      } finally {
+        if (seq === deleteImpactSeqRef.current && spaceIdRef.current === requestSpaceId) setDeleteImpactLoading(false)
+      }
+    })()
+  }
+
+  const retryDeleteImpact = () => {
+    if (!deleteTarget || deleteImpactLoading || deleting) return
+    requestDeleteImport(batchesRef.current.find(item => item.id === deleteTarget.id) ?? deleteTarget)
+  }
+
+  const closeDeleteModal = () => {
+    if (deleting) return
+    deleteImpactSeqRef.current += 1
+    setDeleteTarget(null)
+    setDeleteImpact(null)
+    setDeleteImpactLoading(false)
+    setDeleteImpactError(null)
+    setDeleteError(null)
+    setDeleteMode('record')
+  }
+
+  const confirmDeleteImport = async () => {
+    if (!deleteTarget || !deleteImpact || deleting) return
+    const target = deleteTarget
+    const impact = deleteImpact
+    const plan = importDeleteModePlan(target, impact, deleteMode)
+    if (plan.disabled) {
+      setDeleteError(plan.reason || '当前记录暂不能删除。')
+      return
+    }
+    const requestSpaceId = spaceIdRef.current
+    setDeleting(true)
+    setDeleteError(null)
+    try {
+      const result = await api.deleteImport(requestSpaceId, target.id, plan.removeContent)
+      if (spaceIdRef.current !== requestSpaceId) return
+      deleteImpactSeqRef.current += 1
+      deletedBatchIdsRef.current.add(target.id)
+      bumpBatchVersion(target.id)
+      jobsPollSeqRef.current += 1
+      const existed = batchesRef.current.some(item => item.id === target.id)
+      const remaining = filterTombstonedImports(batchesRef.current, deletedBatchIdsRef.current)
+      batchesRef.current = remaining
+      setBatches(remaining)
+      if (existed) setBatchesTotal(total => Math.max(0, total - 1))
+      setHasMoreBatches(false)
+      setNextCursor(undefined)
+      hasMoreBatchesRef.current = false
+      nextCursorRef.current = undefined
+      setLoadMoreError(null)
+      if (previewRef.current?.batchId === target.id) closePreviewAfterRetry()
+      setUndoTarget(previous => (previous && previous.id === target.id ? null : previous))
+      setLastResult(previous => (previous && previous.batch.id === target.id ? null : previous))
+      setDeleteTarget(null)
+      setDeleteImpact(null)
+      setDeleteImpactLoading(false)
+      setDeleteImpactError(null)
+      setDeleteError(null)
+      setDeleteMode('record')
+      const removedContent = importCountsTotal(result.deletedContent)
+      const resultNotice = importDeleteResultNotice(result, { fileWasExpected: impact.fileExists })
+      if (resultNotice.warning || resultNotice.details.length > 0) {
+        setDeleteNotice({ ...resultNotice, sourceName: target.sourceName })
+      }
+      const successText = plan.removeContent
+        ? `已永久删除导入记录和 ${removedContent} 项导入内容。`
+        : '已永久删除导入记录。'
+      if (resultNotice.warning) {
+        toast('导入记录已删除，但有清理警告；请查看页面提示。', 'info')
+      } else if (resultNotice.details.length > 0) {
+        toast(`${successText} ${resultNotice.details.join(' ')}`, 'success')
+      } else {
+        toast(successText, 'success')
+      }
+      void loadBatches('manual')
+      void loadBudget(true)
+    } catch (error) {
+      if (spaceIdRef.current === requestSpaceId) {
+        setDeleteError(errorText(error, '删除导入记录失败，请稍后重试。'))
+      }
+    } finally {
+      if (spaceIdRef.current === requestSpaceId) setDeleting(false)
     }
   }
 
@@ -1623,6 +1836,24 @@ export function ImportPage() {
           : ''
 
   const previewEngine = preview ? engineMeta(preview.engine) : null
+  const deleteTargetStatus = deleteTarget ? effectiveBatchStatus(deleteTarget) : null
+  const deleteTargetMeta = deleteTargetStatus ? statusMeta(deleteTargetStatus) : null
+  const deleteTargetCommitted = deleteTargetStatus === 'committed'
+  const deletePlan = deleteTarget && deleteImpact
+    ? importDeleteModePlan(deleteTarget, deleteImpact, deleteMode)
+    : null
+  const deleteRecordPlan = deleteTarget && deleteImpact
+    ? importDeleteModePlan(deleteTarget, deleteImpact, 'record')
+    : null
+  const deleteContentPlan = deleteTarget && deleteImpact
+    ? importDeleteModePlan(deleteTarget, deleteImpact, 'content')
+    : null
+  const deleteHistoricalChanged = deleteTarget && deleteImpact
+    ? importCountsHistoricalChanged({ ...deleteTarget, liveCounts: deleteImpact.counts })
+    : false
+  const deleteNotes = deleteTarget && deleteImpact
+    ? importDeleteImpactNotes(deleteTarget, deleteImpact, deleteMode)
+    : []
 
   return (
     <>
@@ -1667,6 +1898,21 @@ export function ImportPage() {
               <Button variant="secondary" size="sm" icon="settings" onClick={() => navigate('settings')}>去设置</Button>
             </div>
           </div>
+
+          {deleteNotice ? (
+            <div className="dsl-import-delete-outcome" role="status" aria-live="polite">
+              <InlineNotice
+                tone={deleteNotice.warning ? 'warn' : 'info'}
+                icon={deleteNotice.warning ? 'alert' : 'info'}
+                action={<IconButton icon="close" label="关闭删除提示" size="sm" onClick={() => setDeleteNotice(null)} />}
+              >
+                <b>{deleteNotice.title}：</b>「{deleteNotice.sourceName}」
+                <ul className="dsl-import-delete-list">
+                  {deleteNotice.details.map((detail, index) => <li key={index}>{detail}</li>)}
+                </ul>
+              </InlineNotice>
+            </div>
+          ) : null}
 
           {lastResult && lastResult.batch.spaceId === activeSpace.id ? (
             <div ref={resultRef} className="dsl-import-result" tabIndex={-1} aria-live="polite">
@@ -2018,10 +2264,14 @@ export function ImportPage() {
                     batch={batch}
                     budget={budget}
                     onUndo={requestUndo}
+                    onDelete={requestDeleteImport}
                     onOpenReady={batch => void openReadyBatch(batch)}
                     onControl={(b, action) => void controlBatchFromHistory(b, action)}
                     onOpenSettings={() => navigate('settings')}
                     controlAction={batchControlBusy[batch.id] ?? null}
+                    busy={busy !== null}
+                    previewBusy={openingPreviewIds.has(batch.id)}
+                    previewOpenForBatch={previewOpen && preview?.batchId === batch.id}
                   />
                 ))}
               </div>
@@ -2158,6 +2408,147 @@ export function ImportPage() {
           <p className="dsl-import-undo-text">
             将移除这次导入新增的题目、知识点和关系。如果其中已有作答记录或其他学习证据，系统会拒绝整批撤销并保留数据。
           </p>
+        </Modal>
+
+        <Modal
+          open={deleteTarget !== null}
+          onClose={closeDeleteModal}
+          title="删除导入记录"
+          description={deleteTarget ? `「${deleteTarget.sourceName}」` : undefined}
+          icon="trash"
+          size="md"
+          footer={deleteTarget ? (
+            <div className="dsl-import-delete-foot">
+              {deletePlan?.disabled && deleteImpact ? (
+                <p className="dsl-import-delete-footreason">{deletePlan.reason}</p>
+              ) : null}
+              <div className="dsl-import-delete-footrow">
+                <Button variant="secondary" data-autofocus disabled={deleting} onClick={closeDeleteModal}>取消</Button>
+                <Button
+                  variant="danger"
+                  icon="trash"
+                  loading={deleting}
+                  disabled={!deletePlan || deletePlan.disabled || deleteImpactLoading || !deleteImpact}
+                  onClick={() => void confirmDeleteImport()}
+                >
+                  {deletePlan ? deletePlan.buttonLabel : '永久删除记录'}
+                </Button>
+              </div>
+            </div>
+          ) : undefined}
+        >
+          {deleteTarget ? (
+            <div className="dsl-import-delete">
+              <div className="dsl-import-delete-summary">
+                <div className="dsl-import-delete-headline">
+                  <strong>{deleteTarget.sourceName || '未命名资料'}</strong>
+                  {deleteTargetMeta ? <Badge tone={deleteTargetMeta.tone} icon={deleteTargetMeta.icon}>{deleteTargetMeta.label}</Badge> : null}
+                </div>
+                <p className="dsl-import-delete-note">此操作不可撤销。删除前会核对现存内容与引用关系。</p>
+              </div>
+
+              {deleteImpactLoading ? (
+                <div className="dsl-import-delete-loading"><Spinner label="正在检查删除影响…" /></div>
+              ) : deleteImpactError ? (
+                <InlineNotice
+                  tone="error"
+                  action={<Button size="sm" variant="secondary" loading={deleteImpactLoading} onClick={retryDeleteImpact}>重试</Button>}
+                >
+                  {deleteImpactError}
+                </InlineNotice>
+              ) : deleteImpact ? (
+                <>
+                  <div className="dsl-import-delete-impact">
+                    <div className="dsl-import-delete-section">
+                      <h3 className="dsl-import-delete-heading">现存内容</h3>
+                      <div className="dsl-import-delete-counts">
+                        <span><b>{deleteImpact.counts.questions}</b> 题</span>
+                        <span><b>{deleteImpact.counts.nodes}</b> 个知识点</span>
+                        <span><b>{deleteImpact.counts.edges}</b> 条关系</span>
+                        <span><b>{deleteImpact.counts.documents}</b> 份资料</span>
+                      </div>
+                      {deleteHistoricalChanged && deleteTarget.counts ? (
+                        <span className="dsl-import-delete-counts-snapshot">
+                          导入时：{deleteTarget.counts.questions} 题 · {deleteTarget.counts.nodes} 个知识点 · {deleteTarget.counts.edges} 条关系{deleteTarget.counts.documents ? ` · ${deleteTarget.counts.documents} 份资料` : ''}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {deleteImpact.blockers.length > 0 ? (
+                    <InlineNotice tone="warn" icon="alert">
+                      <strong>部分内容暂不能删除：</strong>
+                      <ul className="dsl-import-delete-list">
+                        {deleteImpact.blockers.map((blocker, index) => (
+                          <li key={`${blocker.kind}-${blocker.entityId}-${index}`}>
+                            <b>{blocker.count}</b> 项{blocker.label ? `（${blocker.label}）` : ''}：{blocker.message}
+                          </li>
+                        ))}
+                      </ul>
+                    </InlineNotice>
+                  ) : null}
+                  {deleteTargetCommitted ? (
+                    <div className="dsl-import-delete-modes" role="radiogroup" aria-label="删除方式">
+                      <label className={cx('dsl-import-delete-option', deleteMode === 'record' && 'is-selected', deleteRecordPlan?.disabled && 'is-disabled')}>
+                        <input
+                          type="radio"
+                          name="dsl-import-delete-mode"
+                          value="record"
+                          checked={deleteMode === 'record'}
+                          disabled={deleting || !deleteRecordPlan || deleteRecordPlan.disabled}
+                          onChange={() => { setDeleteMode('record'); setDeleteError(null) }}
+                        />
+                        <span className="dsl-import-delete-option-body">
+                          <span className="dsl-import-delete-option-head">
+                            <strong>仅删除记录，保留已导入内容</strong>
+                            <Badge tone="success">推荐</Badge>
+                          </span>
+                          <span className="dsl-import-delete-option-desc">删除这条导入历史，不删除题库、知识树和知识库中的现有内容。</span>
+                          {deleteRecordPlan?.disabled ? <span className="dsl-import-delete-option-reason">{deleteRecordPlan.reason}</span> : null}
+                        </span>
+                      </label>
+                      <label className={cx('dsl-import-delete-option', deleteMode === 'content' && 'is-selected', deleteContentPlan?.disabled && 'is-disabled')}>
+                        <input
+                          type="radio"
+                          name="dsl-import-delete-mode"
+                          value="content"
+                          checked={deleteMode === 'content'}
+                          disabled={deleting || !deleteContentPlan || deleteContentPlan.disabled}
+                          onChange={() => { setDeleteMode('content'); setDeleteError(null) }}
+                        />
+                        <span className="dsl-import-delete-option-body">
+                          <span className="dsl-import-delete-option-head">
+                            <strong>同时删除导入内容</strong>
+                          </span>
+                          <span className="dsl-import-delete-option-desc">永久移除这次导入创建且仍存在的内容；若内容被作答、测验或其他内容引用占用，此选项会被禁用并列出原因。</span>
+                          {deleteContentPlan?.disabled ? <span className="dsl-import-delete-option-reason">{deleteContentPlan.reason}</span> : null}
+                        </span>
+                      </label>
+                    </div>
+                  ) : (
+                    <div className="dsl-import-delete-recordonly">
+                      <p>此记录不支持选择保留已导入内容，具体清理范围见下方方案。</p>
+                      {deletePlan?.disabled ? (
+                        <InlineNotice tone="warn" icon="alert">{deletePlan.reason}</InlineNotice>
+                      ) : null}
+                    </div>
+                  )}
+                  <InlineNotice tone="info" icon="info">
+                    <strong>本次删除方案：</strong>
+                    <ul className="dsl-import-delete-list">
+                      {deleteNotes.map((note, index) => <li key={index}>{note}</li>)}
+                    </ul>
+                  </InlineNotice>
+                </>
+              ) : (
+                <InlineNotice tone="error" action={<Button size="sm" variant="secondary" onClick={retryDeleteImpact}>重试</Button>}>
+                  未能读取删除影响，请重试。
+                </InlineNotice>
+              )}
+
+              {deleteError ? <InlineNotice tone="error">{deleteError}</InlineNotice> : null}
+            </div>
+          ) : null}
         </Modal>
       </div>
     </>

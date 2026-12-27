@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.11.0 — 2026-12-27
+
+导入内容/导入记录可删除性全面补完：导入记录删除（保留内容或同时删内容）、题目/知识库资料/知识树节点与关系永久删除、归档恢复、DB v9 归属账本与安全清理。**离线与副本演练通过；真实用户库仅迁移与只读核对，未执行真实删除。**
+
+### 数据与归属（DB v9）
+
+- 新增 `import_batch_items` 归属账本（`batch_id` / `entity_kind` / `entity_id` / `relation='created'` / `created_at` + 索引），迁移从 `knowledge_docs.import_batch_id`、`questions/nodes` 的 `source.batchId`、`audit import.commit` 的 created 清单按批回填；`ai_jobs` 新增 `hidden_at`；v9 迁移同时回填无 `batch_id` 的 legacy AI 任务（唯一时间窗 + 文件名，27/30 可归属，余 3 条保留为全局任务）。
+- 修复 `createQuestion → resolveKnowledgeNodes` 隐式新建 concept 节点未计入 created 的漏账；`commitImport` 记录本批全部 created 内容（含隐式节点）；`ImportBatch.liveCounts`（当前仍存在）与历史 `counts`（导入时）分离。
+
+### 导入记录删除
+
+- 新增 `imports.deleteImpact` + `imports.delete`：终态（非 active/paused 且无 job handle）可删；运行中/暂停中/有 handle → `IMPORT_BUSY`。`committed` 支持「仅删除记录，保留已导入内容」（清 `knowledge_docs.import_batch_id`、隐藏+脱敏该批 AI 任务；不删题库/知识树/作答）或「同时删除内容」（先做引用预检）；`undone` 删除记录时强制安全清理残留；`deleteImpact` 给出状态、计数、`answerRefs`、`aiJobs`、文件存在、`blockers`、可删性。
+- 阻断：题目有 `attempts` / `quiz_items` 引用、节点有外部题目关联/外部子节点、外部边等 `blockers` 时，内容清理整批零删除；`committed` 仍可仅删记录保留内容。
+- AI 任务：不物理删除（`countAiJobsToday` 仍计入额度），改为 `hidden_at` 标记 + 白名单脱敏（清 `inputPreview` / `partialText` / `error` 等，保留用量/状态等安全字段）；`ai.jobs` 列表过滤 `hidden_at`。
+- 文件清理：仅清理安全 `batchId`（字符集/范围校验）对应的 `dataDir/imports/<batchId>`，`lstat` 拒绝符号链接/非目录；失败或跳过加入 `warnings` 并写 `import.file_cleanup` 审计，DB 不回滚；目录缺失按幂等处理；目前没有单独的重试清理入口。
+- UI：终态显示删除按钮（active 禁用）；按 `removeContent` 模式切换确认 Modal 文案，展示 blockers/影响数/AI 额度提示；成功 tombstone 防轮询复活并更新 total/cursor；`warnings` / `clearedAnswerRefs` 持久提示；忙态/旧预览竞态修复；优先显示 `liveCounts` 并保留“导入时 …”历史 `counts`。
+
+### 单条永久删除与归档
+
+- 题库 `questions.deleteImpact` / `questions.delete`：`attempts` 或 `quiz_items` 引用阻断；否则删除题目、子变题 `parent_question_id` 置 NULL（保留子题）、写 `question.delete` 审计；Bank 新增「已归档」页签可恢复，卡片菜单/详情均可永久删除并展示 nodeLinks/子变题影响。
+- 知识库 `knowledge.deleteImpact` / `knowledge.delete`：展示分块数与 `answerRefs`；删除不影响题目/知识树/作答，仅清理可确定的答案出处引用/evidence，写 `knowledge.delete` 审计。
+- 知识树 `graph.deleteNodeImpact` / `graph.deleteNode` / `graph.deleteEdgeImpact` / `graph.deleteEdge`：展示题目关联/边/子节点（删除后上移）/quizRefs；删除节点清 `quiz_items.knowledge_node_ids` 与 `quiz_reports.byKnowledge` / `masteryDelta`，保留题目与作答，写审计；关系删除有 UI 入口、影响模态与审计。
+- Bank / Knowledge / Graph 的确认 Modal 含加载/失败/重试、旧响应丢弃、防重复提交；Knowledge 的提交锁在成功时立即释放。
+
+### 验证与演练
+
+- 已执行（2026-12-27，macOS，Node v24.22.3）：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **209/209** 通过（0 fail/skip/cancel/todo，约 22.1s）；`node scripts/build.mjs` 成功；`node scripts/check.mjs` **45/45** 通过。新增 `test/deletion-store.test.mjs`、`test/service-deletion.test.mjs`、`test/client-deletion-content.test.mjs`、`test/client-graph-deletion.test.mjs` 及导入页状态/迁移回归。
+- 真实库只读核对（**未执行删除**）：`user_version=9`、`integrity_check=ok`、`foreign_key_check=0`；`import_batch_items` 159 行；36 条 `ai_jobs` 中 33 条有 `batch_id`，3 条 legacy `import.*` 未归属；6 批次 / 18 chunks / 5 nodes 仍在（没有执行真实删除）。
+- 副本演练：v8→v9 旧表行数/哈希无损、FK check=0、回填 159；删除 `undone` 批次 `ea92…` 清掉 3 个残留节点，`99f1…` 仍有 2 个残留节点；删除 `preview_ready` 批次 `imp_9714…` 记录时隐藏 6 条 AI jobs、清 6 chunks、不删题库/其他批次，`countAiJobsToday` 保持 36；清掉该批文件目录而其他目录保留。
+- 安装：v0.11.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.11.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+
+### 已知边界
+
+- 旧 AI 任务无 `batch_id`：迁移按唯一时间窗 + 文件名回填 27/30；剩余 3 条无法唯一归属，保留为全局任务记录（仍计额度，删除旧批次不会隐藏它们）。
+- 旧 `answerRef` 等弱引用清理只清可确定字段，不猜测无法确定的引用。
+- 文件清理在 DB 提交后单独执行，失败不回滚 DB，只给 `warnings` + `import.file_cleanup` 审计；当前没有单独重试清理入口。
+- 真实删除尚未在真实用户库执行（仅副本演练）；真实删除结果与文件清理尚待实际用户操作验收。
+
 ## 0.10.1 — 2026-12-27
 
 修复导入题目数学公式不渲染（真实 B1 批次 71 题全部没有 `$` 包裹）；已存批次无需数据迁移。**离线验证通过；未重新调用真实 provider 做 v0.10.1 整批验收；v0.10.1 已安装（application:"applied"），页面需刷新。**

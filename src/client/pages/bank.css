@@ -1419,6 +1419,25 @@
   }
 }
 
+/* ── Permanent question deletion confirmation */
+.dsl-bank-delete { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.dsl-bank-delete-question { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; border: 1px solid var(--dsl-border); border-radius: 10px; background: var(--dsl-surface-2); }
+.dsl-bank-delete-label { font-size: 11.5px; font-weight: 650; color: var(--dsl-muted); }
+.dsl-bank-delete-stem { margin: 0; color: var(--dsl-ink); font-size: 13.5px; line-height: 1.7; overflow-wrap: anywhere; word-break: break-word; }
+.dsl-bank-delete-loading { padding: 4px 0; }
+.dsl-bank-delete-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.dsl-bank-delete-stat { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 9px 10px; border: 1px solid var(--dsl-border); border-radius: 10px; background: var(--dsl-surface); }
+.dsl-bank-delete-stat span { font-size: 11.5px; line-height: 1.45; color: var(--dsl-muted); overflow-wrap: anywhere; }
+.dsl-bank-delete-stat strong { font-size: 19px; line-height: 1.25; color: var(--dsl-ink); font-variant-numeric: tabular-nums; }
+.dsl-bank-delete-blockers { min-width: 0; }
+.dsl-bank-delete-blockers > strong { display: block; }
+.dsl-bank-delete-blockers ul { margin: 5px 0 0; padding-left: 1.15em; display: flex; flex-direction: column; gap: 3px; overflow-wrap: anywhere; }
+.dsl-bank-delete-hint { margin: 0; color: var(--dsl-muted); font-size: 12.5px; line-height: 1.7; overflow-wrap: anywhere; }
+
+@media (max-width: 520px) {
+  .dsl-bank-delete-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 @media (max-width: 420px) {
   .dsl-bank-numeric-grid {
     grid-template-columns: 1fr;

@@ -574,6 +574,8 @@ export interface ImportBatch {
   createdAt: ISODate
   committedAt?: ISODate
   counts?: { questions: number; nodes: number; edges: number; documents?: number }
+  /** Current existing imported content; `counts` remains the historical commit snapshot. */
+  liveCounts?: { questions: number; nodes: number; edges: number; documents?: number }
   progress?: ImportJobProgress
   paused?: boolean
   error?: string
@@ -614,6 +616,92 @@ export interface ImportJobState {
 export interface ImportCommitResult {
   batch: ImportBatch
   created: { questions: string[]; nodes: string[]; edges: string[]; documents?: string[]; duplicates: number }
+}
+
+export interface ImportDeleteBlocker {
+  kind: 'question' | 'node' | 'document'
+  entityId: string
+  label?: string
+  count: number
+  message: string
+}
+
+export interface ImportDeleteImpact {
+  batchId: string
+  status: ImportBatchStatus
+  sourceName: string
+  counts: { questions: number; nodes: number; edges: number; documents: number }
+  /** Number of question answers that reference documents owned by this batch. */
+  answerRefs: number
+  /** AI job rows that will be hidden/scubbed (quota accounting stays intact). */
+  aiJobs: number
+  fileExists: boolean
+  /** True only when the record can be removed without breaking referenced content. */
+  canDeleteRecord: boolean
+  canDeleteContent: boolean
+  canUndo: boolean
+  blockers: ImportDeleteBlocker[]
+  messages: string[]
+}
+
+export interface ImportDeleteResult {
+  ok: true
+  batchId: string
+  deletedContent: { questions: number; nodes: number; edges: number; documents: number }
+  clearedAnswerRefs: number
+  hiddenAiJobs: number
+  filesRemoved: boolean
+  warnings: string[]
+}
+
+export interface QuestionDeleteImpact {
+  questionId: string
+  attempts: number
+  quizItems: number
+  childQuestions: number
+  nodeLinks: number
+  canDelete: boolean
+  blockers: string[]
+}
+
+export interface QuestionDeleteResult {
+  ok: true
+  questionId: string
+  detachedChildren: number
+}
+
+export interface KnowledgeDeleteImpact {
+  docId: string
+  title: string
+  chunks: number
+  answerRefs: number
+  canDelete: boolean
+  messages: string[]
+}
+
+export interface KnowledgeDeleteResult {
+  ok: true
+  clearedAnswerRefs: number
+  deletedChunks: number
+}
+
+export interface GraphNodeDeleteImpact {
+  nodeId: string
+  title: string
+  questionLinks: number
+  edges: number
+  children: number
+  quizRefs: number
+  parentTitle?: string
+  messages: string[]
+}
+
+export interface GraphEdgeDeleteImpact {
+  edgeId: string
+  fromTitle: string
+  toTitle: string
+  relation: string
+  label?: string
 }
 
 export interface FileInfo {

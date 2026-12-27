@@ -1,6 +1,6 @@
 import React from 'react'
 import type {
-  AnswerSpec, Question, QuestionInput, QuestionOption, QuestionType, SourceRef,
+  AnswerSpec, Question, QuestionDeleteImpact, QuestionInput, QuestionOption, QuestionType, SourceRef,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
@@ -12,6 +12,10 @@ import {
 } from '../ui.tsx'
 // @ts-ignore -- esbuild loads .css through its text loader.
 import css from './bank.css'
+import {
+  QUESTION_DELETE_ARCHIVE_HINT, questionDeleteConsequenceNotes, questionDeleteDecision, questionDeleteMetrics,
+  questionDeleteSuccessToast,
+} from './delete-state.ts'
 
 const TYPE_OPTIONS: Array<{ value: QuestionType; label: string }> = [
   { value: 'single', label: '单选' },
@@ -33,6 +37,7 @@ const BANK_TABS = [
   { value: 'all', label: '全部' },
   { value: 'needs_review', label: '待确认' },
   { value: 'ai', label: 'AI 生成' },
+  { value: 'archived', label: '已归档' },
 ] as const
 type BankTab = (typeof BANK_TABS)[number]['value']
 
@@ -801,10 +806,11 @@ interface CardProps {
   onOpen: (question: Question) => void
   onEdit: (question: Question) => void
   onToggleArchive: (question: Question) => void
+  onDelete: (question: Question) => void
 }
 
 function QuestionCard({
-  question, nodeTitles, wrongMode, menuOpen, archiveBusy, onToggleMenu, onCloseMenu, onOpen, onEdit, onToggleArchive,
+  question, nodeTitles, wrongMode, menuOpen, archiveBusy, onToggleMenu, onCloseMenu, onOpen, onEdit, onToggleArchive, onDelete,
 }: CardProps) {
   const stats = question.stats
   const wrong = stats?.wrong
@@ -829,6 +835,13 @@ function QuestionCard({
       icon: (question.status === 'archived' ? 'undo' : 'flag') as IconName,
       onClick: () => onToggleArchive(question),
       disabled: archiveBusy,
+      divider: true,
+    },
+    {
+      label: '永久删除题目',
+      icon: 'trash' as IconName,
+      onClick: () => onDelete(question),
+      danger: true,
       divider: true,
     },
   ]
@@ -935,10 +948,11 @@ interface DetailProps {
   onEdit: (question: Question) => void
   onToggleArchive: (question: Question) => void
   onConfirm: (question: Question) => void
+  onDelete: (question: Question) => void
 }
 
 function QuestionDetailDrawer({
-  question, nodeTitles, wrongMode, busy, error, onClose, onEdit, onToggleArchive, onConfirm,
+  question, nodeTitles, wrongMode, busy, error, onClose, onEdit, onToggleArchive, onConfirm, onDelete,
 }: DetailProps) {
   const isChoice = question.type === 'single' || question.type === 'multiple'
   const isSubjective = question.type === 'short' || question.type === 'calculation' || question.type === 'essay'
@@ -989,6 +1003,9 @@ function QuestionDetailDrawer({
             onClick={() => onToggleArchive(question)}
           >
             {archived ? '恢复' : '归档'}
+          </Button>
+          <Button variant="danger" icon="trash" disabled={busy} onClick={() => onDelete(question)}>
+            永久删除题目
           </Button>
           <Button variant="secondary" onClick={onClose} disabled={busy}>关闭</Button>
           <Button variant="primary" icon="edit" onClick={() => onEdit(question)} disabled={busy}>编辑</Button>
@@ -1205,6 +1222,105 @@ function QuestionDetailDrawer({
   )
 }
 
+interface QuestionDeleteState {
+  question: Question
+  impact: QuestionDeleteImpact | null
+  loading: boolean
+  error: string | null
+  deleting: boolean
+  restoreDetail: boolean
+}
+
+function QuestionDeleteModal({ state, onClose, onRetryImpact, onConfirm }: {
+  state: QuestionDeleteState
+  onClose: () => void
+  onRetryImpact: () => void
+  onConfirm: () => void
+}) {
+  const impact = state.impact
+  const decision = impact ? questionDeleteDecision(impact) : null
+  const metrics = impact ? questionDeleteMetrics(impact) : []
+  const consequenceNotes = impact ? questionDeleteConsequenceNotes(impact) : []
+  const archived = state.question.status === 'archived'
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="永久删除题目？"
+      description="永久删除后无法恢复。请先确认这道题的影响范围。"
+      icon="trash"
+      size="md"
+      footer={(
+        <>
+          <Button variant="secondary" data-autofocus disabled={state.deleting} onClick={onClose}>取消</Button>
+          {!impact && !state.loading ? (
+            <Button variant="secondary" icon="refresh" disabled={state.deleting} onClick={onRetryImpact}>重试检查</Button>
+          ) : null}
+          {impact ? (
+            <Button
+              variant="danger"
+              icon="trash"
+              loading={state.deleting}
+              disabled={!decision?.allowed || state.deleting}
+              title={!decision?.allowed ? decision?.blockers[0] : undefined}
+              onClick={onConfirm}
+            >
+              {state.error ? '重试删除' : '确认永久删除'}
+            </Button>
+          ) : null}
+        </>
+      )}
+    >
+      <div className="dsl-bank-delete">
+        <div className="dsl-bank-delete-question">
+          <span className="dsl-bank-delete-label">题目</span>
+          <p className="dsl-bank-delete-stem">{plainPreview(state.question.content, 180) || '（无题干）'}</p>
+        </div>
+        {state.loading ? (
+          <div className="dsl-bank-delete-loading"><Spinner label="正在检查题目关联…" /></div>
+        ) : null}
+        {state.error ? <InlineNotice tone="error" icon="alert">{state.error}</InlineNotice> : null}
+        {impact && decision ? (
+          <>
+            <div className="dsl-bank-delete-stats" aria-label="删除影响">
+              {metrics.map(item => (
+                <div key={item.key} className="dsl-bank-delete-stat">
+                  <span>{item.label}</span>
+                  <strong>{item.value}</strong>
+                </div>
+              ))}
+            </div>
+            {!decision.allowed ? (
+              <>
+                <InlineNotice tone="warn" icon="alert">
+                  <div className="dsl-bank-delete-blockers">
+                    <strong>当前不能永久删除：</strong>
+                    <ul>
+                      {decision.blockers.map((blocker, index) => <li key={index}>{blocker}</li>)}
+                    </ul>
+                  </div>
+                </InlineNotice>
+                <p className="dsl-bank-delete-hint">
+                  {archived
+                    ? '这道题已归档；上述记录需要保留，不能永久删除。归档状态已保留学习历史。'
+                    : QUESTION_DELETE_ARCHIVE_HINT}
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="dsl-bank-delete-hint">删除后题目本身无法恢复。</p>
+                {consequenceNotes.map((note, index) => (
+                  <p key={`${index}-${note}`} className="dsl-bank-delete-hint">{note}</p>
+                ))}
+              </>
+            )}
+          </>
+        ) : null}
+      </div>
+    </Modal>
+  )
+}
+
 function BankSkeleton() {
   return (
     <div className="dsl-bank-loading">
@@ -1254,7 +1370,15 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
   const [detailError, setDetailError] = React.useState<string | null>(null)
   const [editor, setEditor] = React.useState<{ key: string; question: Question | null } | null>(null)
   const [archiveBusyId, setArchiveBusyId] = React.useState<string | null>(null)
+  const [questionDelete, setQuestionDelete] = React.useState<QuestionDeleteState | null>(null)
   const graphSequence = React.useRef(0)
+  const questionDeleteSeqRef = React.useRef(0)
+  const questionDeleteLockRef = React.useRef(false)
+
+  React.useEffect(() => () => {
+    questionDeleteSeqRef.current += 1
+    questionDeleteLockRef.current = false
+  }, [spaceId])
 
   React.useEffect(() => {
     const next = searchInput.trim()
@@ -1430,6 +1554,94 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
     } finally { setDetailBusy(false) }
   }, [detailBusy, invalidate, rememberSubjects, spaceId, toast])
 
+  const loadQuestionDeleteImpact = React.useCallback((question: Question, restoreDetail: boolean) => {
+    const seq = ++questionDeleteSeqRef.current
+    const requestSpaceId = spaceId
+    setQuestionDelete({ question, impact: null, loading: true, error: null, deleting: false, restoreDetail })
+    api.getQuestionDeleteImpact(requestSpaceId, question.id).then(impact => {
+      if (seq !== questionDeleteSeqRef.current) return
+      if (!impact || impact.questionId !== question.id) {
+        setQuestionDelete(prev => prev && prev.question.id === question.id
+          ? { ...prev, loading: false, error: '删除影响数据与当前题目不一致，请重试检查。' }
+          : prev)
+        return
+      }
+      setQuestionDelete(prev => prev && prev.question.id === question.id
+        ? { ...prev, impact, loading: false, error: null }
+        : prev)
+    }).catch(err => {
+      if (seq !== questionDeleteSeqRef.current) return
+      setQuestionDelete(prev => prev && prev.question.id === question.id
+        ? { ...prev, loading: false, error: errorMessage(err, '读取题目删除影响失败，请重试。') }
+        : prev)
+    })
+  }, [spaceId])
+
+  const openQuestionDelete = React.useCallback((question: Question, restoreDetail: boolean) => {
+    if (questionDeleteLockRef.current) return
+    setOpenMenuId(null)
+    if (restoreDetail) {
+      setDetail(null)
+      setDetailError(null)
+      setDetailBusy(false)
+    }
+    loadQuestionDeleteImpact(question, restoreDetail)
+  }, [loadQuestionDeleteImpact])
+
+  const retryQuestionDeleteImpact = React.useCallback(() => {
+    if (!questionDelete || questionDelete.loading || questionDelete.deleting || questionDeleteLockRef.current) return
+    loadQuestionDeleteImpact(questionDelete.question, questionDelete.restoreDetail)
+  }, [loadQuestionDeleteImpact, questionDelete])
+
+  const closeQuestionDelete = React.useCallback(() => {
+    if (questionDelete?.deleting || questionDeleteLockRef.current) return
+    const restore = questionDelete?.restoreDetail ? questionDelete.question : null
+    questionDeleteSeqRef.current += 1
+    setQuestionDelete(null)
+    if (restore) {
+      setDetail(restore)
+      setDetailError(null)
+      setDetailBusy(false)
+    }
+  }, [questionDelete])
+
+  const confirmQuestionDelete = React.useCallback(async () => {
+    const target = questionDelete
+    if (!target || !target.impact || target.loading || target.deleting || questionDeleteLockRef.current) return
+    if (!questionDeleteDecision(target.impact).allowed) return
+    const seq = questionDeleteSeqRef.current
+    const requestSpaceId = spaceId
+    questionDeleteLockRef.current = true
+    setQuestionDelete(prev => prev && prev.question.id === target.question.id
+      ? { ...prev, deleting: true, error: null }
+      : prev)
+    try {
+      const result = await api.deleteQuestion(requestSpaceId, target.question.id)
+      if (seq !== questionDeleteSeqRef.current) return
+      if (!result || result.ok !== true || result.questionId !== target.question.id) {
+        throw new Error('删除结果异常，题目可能尚未删除；请关闭后刷新确认。')
+      }
+      questionDeleteSeqRef.current += 1
+      setQuestionDelete(null)
+      setDetail(prev => prev && prev.id === target.question.id ? null : prev)
+      setDetailError(null)
+      setDetailBusy(false)
+      setOpenMenuId(prev => prev === target.question.id ? null : prev)
+      const wasListed = items.some(item => item.id === target.question.id)
+      setItems(prev => prev.filter(item => item.id !== target.question.id))
+      if (wasListed) setTotal(prev => Math.max(0, prev - 1))
+      invalidate()
+      toast(questionDeleteSuccessToast(result), 'success')
+    } catch (err) {
+      if (seq !== questionDeleteSeqRef.current) return
+      setQuestionDelete(prev => prev && prev.question.id === target.question.id
+        ? { ...prev, deleting: false, error: errorMessage(err, '删除题目失败，请稍后重试。') }
+        : prev)
+    } finally {
+      questionDeleteLockRef.current = false
+    }
+  }, [invalidate, items, questionDelete, spaceId, toast])
+
   const subjects = React.useMemo(() => {
     const out: string[] = []
     const seen = new Set<string>()
@@ -1512,6 +1724,19 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
         <EmptyState icon="search" title="没有找到匹配的题目" description="换个关键词，或清除当前筛选再试试。">
           <div className="dsl-bank-empty-actions">
             <Button variant="primary" icon="refresh" onClick={clearFilters}>清除筛选</Button>
+            <Button variant="secondary" icon="plus" onClick={openCreate}>新建题目</Button>
+          </div>
+        </EmptyState>
+      )
+    } else if (bankTab === 'archived') {
+      emptyBody = (
+        <EmptyState
+          icon="layers"
+          title="还没有已归档的题目"
+          description="归档不会删除作答记录；归档的题目会保留在这里，可随时恢复。"
+        >
+          <div className="dsl-bank-empty-actions">
+            <Button variant="primary" icon="list" onClick={() => { setBankTab('all'); setOpenMenuId(null) }}>查看全部</Button>
             <Button variant="secondary" icon="plus" onClick={openCreate}>新建题目</Button>
           </div>
         </EmptyState>
@@ -1762,6 +1987,7 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
                 onOpen={openDetail}
                 onEdit={openEdit}
                 onToggleArchive={toggleArchiveFromCard}
+                onDelete={question => openQuestionDelete(question, false)}
               />
             ))}
           </div>
@@ -1779,6 +2005,16 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
           onEdit={openEdit}
           onToggleArchive={toggleArchiveFromDetail}
           onConfirm={confirmFromDetail}
+          onDelete={question => openQuestionDelete(question, true)}
+        />
+      ) : null}
+
+      {questionDelete ? (
+        <QuestionDeleteModal
+          state={questionDelete}
+          onClose={closeQuestionDelete}
+          onRetryImpact={retryQuestionDeleteImpact}
+          onConfirm={() => void confirmQuestionDelete()}
         />
       ) : null}
 
