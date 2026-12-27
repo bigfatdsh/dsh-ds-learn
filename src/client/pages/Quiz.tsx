@@ -11,7 +11,7 @@ import { Icon, type IconName } from '../icons.tsx'
 import { MathText, plainPreview } from '../math.tsx'
 import { formatMs } from '../../shared/util.ts'
 import quizCss from './quiz.css'
-import { groupQuestionsByType } from './quiz-sheet.ts'
+import { groupQuestionsByType, orderChoiceKeys } from './quiz-sheet.ts'
 
 type Difficulty = NonNullable<QuizConfig['difficulty']>
 type QuestionOrigin = NonNullable<QuizConfig['questionOrigin']>
@@ -1832,7 +1832,8 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
     const next = existing.some(item => keyEquals(item, key))
       ? existing.filter(item => !keyEquals(item, key))
       : [...existing, key]
-    commitAnswer(qid, { ...current, choice: next })
+    const question = questions.find(item => item.id === qid)
+    commitAnswer(qid, { ...current, choice: orderChoiceKeys(next, question?.options ?? []) })
   }
 
   const handleUploadFiles = React.useCallback((qid: string, inputFiles: File[]) => {
@@ -3143,10 +3144,11 @@ function ReferenceAnswerView({ item }: { item: QuizResultItem }) {
 }
 
 function ChoiceAnswerView({ keys, options }: { keys: string[]; options: QuestionOption[] }) {
-  if (keys.length === 0) return <span className="dsl-quiz-answer-empty">未作答</span>
+  const orderedKeys = orderChoiceKeys(keys, options)
+  if (orderedKeys.length === 0) return <span className="dsl-quiz-answer-empty">未作答</span>
   return (
     <div className="dsl-quiz-choice-answer">
-      {keys.map((key, index) => {
+      {orderedKeys.map((key, index) => {
         const optionIndex = options.findIndex((option, i) => keyEquals(optionKey(option, i), key))
         const option = optionIndex >= 0 ? options[optionIndex] : undefined
         return (

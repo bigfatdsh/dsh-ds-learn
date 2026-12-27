@@ -51,3 +51,33 @@ export function groupQuestionsByType<T extends { type: QuestionType }>(
     rows: buckets.get(type) ?? [],
   }))
 }
+
+/**
+ * Normalize a multiple-choice answer to option order for display and storage.
+ * Legacy click-ordered answers (e.g. B,A,C) render as A,B,C; unknown keys fall
+ * back to a stable alphabetical order after known option keys.
+ */
+export function orderChoiceKeys(
+  keys: readonly string[],
+  options: ReadonlyArray<{ key?: string }>,
+): string[] {
+  const unique = new Map<string, string>()
+  for (const raw of keys) {
+    const key = String(raw ?? '').trim().toUpperCase()
+    if (key && !unique.has(key)) unique.set(key, key)
+  }
+  const order = new Map<string, number>()
+  options.forEach((option, index) => {
+    const declared = String(option?.key ?? '').trim().toUpperCase()
+    const key = declared || String.fromCharCode(65 + Math.min(index, 25))
+    if (!order.has(key)) order.set(key, index)
+  })
+  return [...unique.values()].sort((a, b) => {
+    const ai = order.get(a)
+    const bi = order.get(b)
+    if (ai !== undefined && bi !== undefined) return ai - bi
+    if (ai !== undefined) return -1
+    if (bi !== undefined) return 1
+    return a.localeCompare(b)
+  })
+}

@@ -1,6 +1,33 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.18.0）**：当前版本是「会话标签全局管理」（`package.json` / `APP_VERSION` = 0.18.0），离线 **490/490** 通过；新增 `tags.usage` / `tags.rename` / `tags.delete` 与「管理标签」UI（重命名/合并/删除所有内容引用及未提交 import proposals/chunks）。**本轮只做只读 probe，未写真实标签数据**：真实库 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；activeTag=`数学`，tags=`[数学, 政治经济学]`；usage 数学 1 session / 114 questions / 1 doc / 10 nodes / 1 quiz，政治经济学 1 / 454 / 1 / 5 / 3 quizzes。runtime probe version=0.18.0（plugin manager 显示 restart-required，但 runtime 已加载 0.18.0），页面刷新后生效；本文件旧章节保留。
+> **当前状态指引（2026-12-28，v0.19.0）**：当前版本是「导入时可选 AI 相似题 + 多选显示按选项顺序」（`package.json` / `APP_VERSION` = 0.19.0），离线 **496/496** 通过；`imports.commit` 新增 `generateAiSimilar`（默认 true→1；false→0 仅跳过 similar）；多选答案按选项声明顺序显示（BAC→ABC），判分不变。**本轮未写真实数据、未提交真实导入**：新一天 AI usedToday=0 / estimatedCost=0；真实库仍 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；runtime probe 0.19.0，页面刷新后生效；本文件旧章节保留。
+
+## v0.19.0 — 2026-12-28（导入时可选 AI 相似题 + 多选显示按选项顺序；`package.json` / `APP_VERSION` = 0.19.0）
+
+**结论先行**：离线 **496/496** 通过；导入预览 footer 可取消 AI 相似题（默认勾选；false 时 `perQuestion=0`、done 且不生成相似子题，分类/缺答补全照常）；多选答案按选项声明顺序显示（BAC → ABC），判分不变、历史 attempt 显示层归一。**本轮未写真实数据、未提交任何真实导入**：新一天 AI usedToday=0 / estimatedCost=0；真实库仍 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；runtime probe 0.19.0。
+
+### 已执行离线证据（2026-12-28 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **496/496** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 23.0s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 496 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，0 次真实 provider 调用）。新增 `test/import-similar-choice.test.mjs`（3：false/per0/done/no similar child；默认 true=1、显式 false=0、非布尔 BAD_REQUEST）、`test/client-import-similar-option.test.mjs`（2：checkbox 文案/默认/提交时仅取消才传 flag/重置）并更新 `test/client-quiz-sheet-types.test.mjs`（BAC/lower/duplicate/unknown/custom option order + source wiring）。
+- 独立 UI 审查 P1 已修：从其它入口打开预览重置 checkbox；无补全 toast 也显示未生成相似题。
+
+### 行为摘要
+
+- `imports.commit` `generateAiSimilar?: boolean` 默认 true → 内部 `similarPerQuestion=1`；false → 0；非布尔 `BAD_REQUEST`；shared/rpc + client api `commitImport` 第 5 参默认 true、仅 false 才传。Import 预览 footer checkbox「同时生成 AI 相似题」默认勾选、提交/控制中禁用；打开预览（含从解析恢复/查看结果/继续核对）与成功后重置 true；成功 toast 在 `enrichmentStarted` 与无补全两分支都标 `（未生成 AI 相似题）`。
+- false 仅跳过 similar phase：分类/缺答案补全仍正常（enrichment done、`perQuestion`/`requested=0`）；手动补全 0–3 不变；默认 true 保持旧行为；旧数据/已有相似题不回溯。
+- `orderChoiceKeys(keys, options)` 按选项 key 声明顺序（trim/大写/去重；未知末尾稳定 localeCompare；无声明 A/B… fallback）用于 `handleChoiceChange` 保存前和 `ChoiceAnswerView` 渲染（用户答案与正确答案共用）；历史 BAC 自动显示 ABC、无需数据迁移；判分逻辑不变。
+
+### 真实只读 probe 与边界
+
+- 新一天真实库：AI usedToday=0 / estimatedCost=0；未提交任何真实导入、未改历史答案/相似题；仍为 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs（截至上次真实快照）；本轮未写真实数据；runtime probe 0.19.0（页面刷新后生效）。
+- 边界：导入选项仅控制本次相似题，不影响分类/补答；AI 不可用/失败照旧失败；多选排序不改变判分；历史 attempt 展示修复但原始 stored click-order 不迁移（显示层归一）；v0.18 及更早历史保留。
 
 ## v0.18.0 — 2026-12-27（会话标签全局管理；`package.json` / `APP_VERSION` = 0.18.0）
 

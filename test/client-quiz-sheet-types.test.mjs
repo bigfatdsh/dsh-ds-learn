@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { QUIZ_TYPE_LABEL, groupQuestionsByType } from '../src/client/pages/quiz-sheet.ts'
+import { QUIZ_TYPE_LABEL, groupQuestionsByType, orderChoiceKeys } from '../src/client/pages/quiz-sheet.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const quizSource = fs.readFileSync(path.join(here, '..', 'src', 'client', 'pages', 'Quiz.tsx'), 'utf8')
@@ -33,7 +33,7 @@ test('all question types have readable Chinese labels and unknown groups are abs
 })
 
 test('Quiz answer sheet renders grouped sections with typed accessibility labels', () => {
-  assert.match(quizSource, /import \{ groupQuestionsByType \} from '\.\/quiz-sheet\.ts'/)
+  assert.match(quizSource, /import \{ groupQuestionsByType, orderChoiceKeys \} from '\.\/quiz-sheet\.ts'/)
   assert.match(quizSource, /dsl-quiz-sheet-sections/)
   assert.match(quizSource, /dsl-quiz-sheet-section/)
   assert.match(quizSource, /aria-label=\{`\$\{group\.label\} 第 \$\{index \+ 1\} 题/)
@@ -41,4 +41,15 @@ test('Quiz answer sheet renders grouped sections with typed accessibility labels
   assert.match(quizSource, /\{group\.rows\.length\} 题/)
   assert.match(quizSource, /已答 \{groupAnswered\} \/ 未答 \{groupUnanswered\}/)
   assert.doesNotMatch(quizSource, /className="dsl-quiz-sheet-grid" role="group" aria-label="题号导航"/)
+})
+
+test('multiple-choice keys render in option order and legacy click order is normalized', () => {
+  const options = [{ key: 'A' }, { key: 'B' }, { key: 'C' }, { key: 'D' }]
+  assert.deepEqual(orderChoiceKeys(['B', 'A', 'C'], options), ['A', 'B', 'C'])
+  assert.deepEqual(orderChoiceKeys(['c', 'C', ' a '], options), ['A', 'C'])
+  assert.deepEqual(orderChoiceKeys(['X', 'B', 'A'], options), ['A', 'B', 'X'])
+  assert.deepEqual(orderChoiceKeys(['B', 'A'], [{ key: 'B' }, { key: 'A' }]), ['B', 'A'])
+  assert.match(quizSource, /import \{ groupQuestionsByType, orderChoiceKeys \} from '\.\/quiz-sheet\.ts'/)
+  assert.match(quizSource, /choice: orderChoiceKeys\(next, question\?\.options \?\? \[\]\)/)
+  assert.match(quizSource, /const orderedKeys = orderChoiceKeys\(keys, options\)/)
 })

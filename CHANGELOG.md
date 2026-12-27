@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.19.0 — 2026-12-28
+
+导入时可选 AI 相似题 + 多选显示按选项顺序：预览 footer 新增默认勾选的相似题开关；多选答案按选项声明顺序显示（BAC → ABC），判分不变。**离线 496/496；本轮未写真实数据、未提交真实导入。**
+
+### 导入时可选 AI 相似题
+
+- `imports.commit` 新参 `generateAiSimilar?: boolean`（默认 `true` → 内部 `similarPerQuestion=1`；`false` → 0；非布尔 `BAD_REQUEST`）；shared/rpc 与 client api `commitImport` 第 5 参默认 true，仅 false 才传。
+- Import 预览 footer checkbox「同时生成 AI 相似题」默认勾选、提交/控制中禁用；文案“每道原题最多生成 1 道…不勾选时只做分类与缺答案 AI 补全，不生成相似题”；确认提交传 `wantsAiSimilar`；打开预览（含从解析恢复/查看结果/继续核对）重置 true，成功也重置 true；成功 toast 在 `enrichmentStarted` 与无补全两个分支都标 `（未生成 AI 相似题）`。
+- 后端 false 时 enrichment `perQuestion` / `requested=0`，done 且不产生相似子题；分类/缺答案补全仍正常（per=0 仅跳过 similar phase）；已完成后手动 AI 补全 0–3 不变；默认 true 保持旧行为；旧数据/已有相似题不回溯。
+- 独立 UI 审查 P1 已修：从其它入口打开预览重置 checkbox、无补全 toast 也显示未生成相似题。
+
+### 多选显示按选项顺序
+
+- 根因：`handleChoiceChange` 按点击顺序追加 choice（BAC）；判分 `normalizeChoice` 排序+Set 仍正确；`YourAnswerView` 的 `ChoiceAnswerView` 按原数组顺序渲染。
+- 新增 `orderChoiceKeys(keys, options)`：按选项 key 声明顺序（trim/大写/去重；未知键末尾稳定 `localeCompare`；无声明的选项按 A/B… fallback）；用于 `handleChoiceChange` 保存前与 `ChoiceAnswerView` 渲染（用户答案和正确答案共用）；历史 BAC 自动显示 ABC，无需数据迁移；判分逻辑不变。
+- `test/client-quiz-sheet-types.test.mjs` 覆盖 BAC / lower / duplicate / unknown / custom option order + source wiring。
+
+### 验证
+
+- 已执行：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **496/496** 通过（0 fail/skip/cancel/todo，约 23.0s）；build 成功；check **45/45**。新增 `test/import-similar-choice.test.mjs`（3：false/per0/done/no similar child；默认 true=1、显式 false=0、非布尔 BAD_REQUEST）、`test/client-import-similar-option.test.mjs`（2）并更新 client quiz tests。
+- 真实库只读 probe（新一天）：AI usedToday=0 / estimatedCost=0；未提交任何真实导入，未改历史答案/相似题；当前数据仍 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；runtime probe 0.19.0（本轮未写真实数据）。
+
+### 已知边界
+
+- 导入选项仅控制本次相似题，不影响分类/补答；AI 不可用/失败照旧失败。
+- 多选排序不改变判分；历史 attempt 展示修复但原始 stored click-order 不迁移（显示层归一）。
+- v0.18 及更早历史边界保留。
+
 ## 0.18.0 — 2026-12-27
 
 会话标签全局管理：顶栏会话标签内新增「管理标签」，可查看 usage、重命名/合并、删除当前学习区所有引用（会话/Docs/题目/知识点/测验/activeTag 与未提交 import previews）；解决“会话标签无法删除、改会话标签内容不继承”。**离线 490/490；本轮只读 probe，未写真实标签数据。**

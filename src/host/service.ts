@@ -37,7 +37,7 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.18.0'
+export const APP_VERSION = '0.19.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -4312,10 +4312,13 @@ export class LearnService {
       case 'imports.commit': {
         const spaceId = this.getSpaceId(p)
         const batchId = String(p.batchId ?? '')
+        if (p.generateAiSimilar !== undefined && typeof p.generateAiSimilar !== 'boolean') {
+          throw new LearnError('BAD_REQUEST', 'generateAiSimilar 必须是布尔值。')
+        }
         const result = await this.commitImportJob(spaceId, batchId, p.selected, Boolean(p.allowPartial))
         if (result.batch.status === 'committed') {
           try {
-            result.batch = this.maybeStartImportEnrichment(spaceId, batchId, 1, false)
+            result.batch = this.maybeStartImportEnrichment(spaceId, batchId, p.generateAiSimilar === false ? 0 : 1, false)
           } catch (error: any) {
             this.noteAiWarning(spaceId, 'import.enrich', `导入已提交，但 AI 补全启动失败：${importErrorMessage(error).slice(0, 200)}`, { batchId }, 'import', batchId)
           }

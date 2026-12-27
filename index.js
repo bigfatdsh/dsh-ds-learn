@@ -65358,7 +65358,7 @@ function chunkSourceText(text, targetChars = 2500, overlapChars = 250) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.18.0";
+var APP_VERSION = "0.19.0";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 var SUBJECTIVE_QUESTION_TYPES = ["short", "calculation", "essay"];
@@ -70008,10 +70008,13 @@ ${lines.join("\n")}
       case "imports.commit": {
         const spaceId = this.getSpaceId(p);
         const batchId = String(p.batchId ?? "");
+        if (p.generateAiSimilar !== void 0 && typeof p.generateAiSimilar !== "boolean") {
+          throw new LearnError("BAD_REQUEST", "generateAiSimilar \u5FC5\u987B\u662F\u5E03\u5C14\u503C\u3002");
+        }
         const result = await this.commitImportJob(spaceId, batchId, p.selected, Boolean(p.allowPartial));
         if (result.batch.status === "committed") {
           try {
-            result.batch = this.maybeStartImportEnrichment(spaceId, batchId, 1, false);
+            result.batch = this.maybeStartImportEnrichment(spaceId, batchId, p.generateAiSimilar === false ? 0 : 1, false);
           } catch (error) {
             this.noteAiWarning(spaceId, "import.enrich", `\u5BFC\u5165\u5DF2\u63D0\u4EA4\uFF0C\u4F46 AI \u8865\u5168\u542F\u52A8\u5931\u8D25\uFF1A${importErrorMessage(error).slice(0, 200)}`, { batchId }, "import", batchId);
           }

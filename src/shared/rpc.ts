@@ -88,7 +88,7 @@ export interface LearnRpc {
   'imports.list': { params: { spaceId: string }; result: ImportBatch[] }
   'imports.listPage': { params: { spaceId: string; limit?: number; cursor?: string }; result: ImportBatchPage }
   'imports.preview': { params: { spaceId: string; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }; result: ImportPreview }
-  'imports.commit': { params: { spaceId: string; batchId: string; selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }; allowPartial?: boolean }; result: ImportCommitResult }
+  'imports.commit': { params: { spaceId: string; batchId: string; selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }; allowPartial?: boolean; generateAiSimilar?: boolean }; result: ImportCommitResult }
   'imports.enrich': { params: { spaceId: string; batchId: string; similarPerQuestion?: number }; result: ImportBatch }
   'imports.retryConflicts': { params: { spaceId: string; batchId: string; questionIds?: string[] }; result: ImportBatch }
   'imports.undo': { params: { spaceId: string; batchId: string }; result: { ok: true } }

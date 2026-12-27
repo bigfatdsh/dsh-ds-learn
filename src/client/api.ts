@@ -122,7 +122,12 @@ export const api = {
     batchId: string,
     selected?: { questions?: string[]; nodes?: string[]; edges?: string[] },
     allowPartial = false,
-  ) => rpc('imports.commit', { spaceId, batchId, selected, ...(allowPartial ? { allowPartial: true } : {}) }),
+    generateAiSimilar = true,
+  ) => rpc('imports.commit', {
+    spaceId, batchId, selected,
+    ...(allowPartial ? { allowPartial: true } : {}),
+    ...(generateAiSimilar ? {} : { generateAiSimilar: false }),
+  }),
   enrichImport: (spaceId: string, batchId: string, similarPerQuestion = 1) => (
     rpc('imports.enrich', { spaceId, batchId, similarPerQuestion })
   ),

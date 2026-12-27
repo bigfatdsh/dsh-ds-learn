@@ -897,6 +897,7 @@ export function ImportPage() {
   } | null>(null)
   const [selection, setSelection] = React.useState<PreviewSelection>(() => emptySelection())
   const [allowPartialImport, setAllowPartialImport] = React.useState(false)
+  const [generateAiSimilar, setGenerateAiSimilar] = React.useState(true)
   const [committing, setCommitting] = React.useState(false)
   const [commitError, setCommitError] = React.useState<string | null>(null)
 
@@ -1310,6 +1311,7 @@ export function ImportPage() {
     setPreviewBatch(sourceBatch)
     setSelection(selectionFromPreview(next))
     setAllowPartialImport(false)
+    setGenerateAiSimilar(true)
     setCommitError(null)
     setPreviewOpen(true)
   }
@@ -1748,6 +1750,7 @@ export function ImportPage() {
     const currentPreview = previewRef.current
     if (!request?.restorePreviewBatchId || !currentPreview || currentPreview.batchId !== request.restorePreviewBatchId) return
     if (committing || batchControlBusy[currentPreview.batchId]) return
+    setGenerateAiSimilar(true)
     setPreviewOpen(true)
   }
 
@@ -1773,6 +1776,7 @@ export function ImportPage() {
     const requestSpaceId = spaceIdRef.current
     const sourceKind = preview.sourceKind
     const batchId = preview.batchId
+    const wantsAiSimilar = generateAiSimilar
     setCommitting(true)
     setCommitError(null)
     try {
@@ -1780,7 +1784,7 @@ export function ImportPage() {
         questions: effective.questionKeys,
         nodes: effective.nodeKeys,
         edges: effective.edgeKeys,
-      }, partialConfirm)
+      }, partialConfirm, wantsAiSimilar)
       if (spaceIdRef.current !== requestSpaceId) return
       bumpBatchVersion(batchId)
       const created = result.created ?? { questions: [], nodes: [], edges: [], duplicates: 0 }
@@ -1790,15 +1794,17 @@ export function ImportPage() {
       setPreviewBatch(null)
       setSelection(emptySelection())
       setAllowPartialImport(false)
+      setGenerateAiSimilar(true)
       setLastResult(result)
       if (sourceKind === 'file') setFile(null)
       else if (sourceKind === 'share') setLink('')
       else setText('')
       const enrichmentStarted = isEnrichmentActive(result.batch.enrichment)
+      const similarNote = wantsAiSimilar ? '' : '（未生成 AI 相似题）'
       toast(
         enrichmentStarted
-          ? `导入成功：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系、${created.documents?.length ?? 0} 份知识库资料，${duplicateText}；AI 自动补全已开始，正在后台进行，可在列表查看进度。`
-          : `已导入：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系、${created.documents?.length ?? 0} 份知识库资料，${duplicateText}。`,
+          ? `导入成功：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系、${created.documents?.length ?? 0} 份知识库资料，${duplicateText}；AI 自动补全已开始${similarNote}，正在后台进行，可在列表查看进度。`
+          : `已导入：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系、${created.documents?.length ?? 0} 份知识库资料，${duplicateText}${similarNote}。`,
         'success',
       )
       applyLocalBatchUpdate(result.batch, true)
@@ -2222,7 +2228,7 @@ export function ImportPage() {
                   icon="alert"
                   action={(
                     <div className="dsl-import-pending-actions">
-                      <Button size="sm" variant="secondary" icon="eye" disabled={busy !== null || previewControlBusy} onClick={() => setPreviewOpen(true)}>查看结果</Button>
+                    <Button size="sm" variant="secondary" icon="eye" disabled={busy !== null || previewControlBusy} onClick={() => { setGenerateAiSimilar(true); setPreviewOpen(true) }}>查看结果</Button>
                       {pendingShowRetry && pendingRetry ? (
                         <Button
                           size="sm"
@@ -2249,7 +2255,7 @@ export function ImportPage() {
                 <InlineNotice
                   tone={pendingPartialConfirm ? 'warn' : 'info'}
                   icon={pendingPartialConfirm ? 'alert' : 'file'}
-                  action={<Button size="sm" variant="primary" icon="eye" disabled={busy !== null} onClick={() => setPreviewOpen(true)}>继续核对</Button>}
+                  action={<Button size="sm" variant="primary" icon="eye" disabled={busy !== null} onClick={() => { setGenerateAiSimilar(true); setPreviewOpen(true) }}>继续核对</Button>}
                 >
                   <b>{pendingPartialConfirm ? '还有一份不完整的识别结果等你核对：' : '还有一份识别结果等你确认：'}</b>「{pendingPreview.sourceName}」· {pendingPreview.questions.length} 题 · {pendingPreview.nodes.length} 个知识点 · {pendingPreview.edges.length} 条关系。
                   未确认前不会写入题库；该批次会以「{previewStatusMeta?.label ?? '预览 · 待确认'}」保留在“最近导入”里。
@@ -2592,6 +2598,18 @@ export function ImportPage() {
           footer={preview ? (
             <div className="dsl-import-preview-foot">
               {commitError ? <InlineNotice tone="error">{commitError}</InlineNotice> : null}
+              <label className="dsl-import-partial-consent dsl-import-preview-ai-similar">
+                <input
+                  type="checkbox"
+                  checked={generateAiSimilar}
+                  disabled={committing || previewControlBusy}
+                  onChange={event => setGenerateAiSimilar(event.target.checked)}
+                />
+                <span>
+                  <strong>同时生成 AI 相似题：</strong>
+                  每道原题最多生成 1 道 AI 相似题；不勾选时只做分类与缺答案 AI 补全，不生成相似题。
+                </span>
+              </label>
               {previewPartialConfirm ? (
                 <label className="dsl-import-partial-consent">
                   <input
