@@ -83627,6 +83627,12 @@ var MIGRATIONS = [
   ALTER TABLE questions ADD COLUMN answer_verified_at TEXT;
   ALTER TABLE questions ADD COLUMN answer_reasoning TEXT;
   ALTER TABLE questions ADD COLUMN answer_draft TEXT;
+  `,
+  `
+  -- v4: unified import center \u2014 full source draft + document link
+  ALTER TABLE import_batches ADD COLUMN source_text TEXT;
+  ALTER TABLE knowledge_docs ADD COLUMN import_batch_id TEXT;
+  CREATE INDEX IF NOT EXISTS idx_knowledge_docs_batch ON knowledge_docs(import_batch_id);
   `
 ];
 function openDatabase(file) {
@@ -83969,7 +83975,7 @@ var LearnStore = class {
   }
   // ── knowledge base documents (model reference corpus) ────────────────────
   knowledgeSummaryFromRow(r2, chunkCount) {
-    return {
+    const summary = {
       id: r2.id,
       spaceId: r2.space_id,
       title: r2.title,
@@ -83980,6 +83986,8 @@ var LearnStore = class {
       createdAt: r2.created_at,
       updatedAt: r2.updated_at
     };
+    if (r2.import_batch_id) summary.importBatchId = r2.import_batch_id;
+    return summary;
   }
   listKnowledgeDocs(spaceId, tagOverride) {
     this.getSpace(spaceId);
@@ -84003,7 +84011,7 @@ var LearnStore = class {
     const chunks = chunkKnowledgeText(text);
     this.tx(() => {
       this.run(
-        `INSERT INTO knowledge_docs(id, space_id, title, kind, tags, source, text, meta, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO knowledge_docs(id, space_id, title, kind, tags, source, text, meta, import_batch_id, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         input.spaceId,
         title,
@@ -84012,6 +84020,7 @@ var LearnStore = class {
         JSON.stringify(input.source ?? {}),
         text,
         JSON.stringify(input.meta ?? {}),
+        input.importBatchId ?? null,
         now,
         now
       );
@@ -85501,14 +85510,14 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     };
   }
   // ── imports ───────────────────────────────────────────────────────────────
-  createImportPreview(spaceId, preview) {
+  createImportPreview(spaceId, preview, sourceText) {
     this.getSpace(spaceId);
     const batchId = preview.batchId ?? `imp_${randomUUID()}`;
     const parsedAt = preview.parsedAt ?? nowIso();
     const full = { ...preview, spaceId, batchId, parsedAt };
     this.run(
-      `INSERT INTO import_batches(id, space_id, source_name, source_kind, status, summary, text_preview, proposal, counts, created_at)
-       VALUES(?, ?, ?, ?, 'preview', ?, ?, ?, '{}', ?)`,
+      `INSERT INTO import_batches(id, space_id, source_name, source_kind, status, summary, text_preview, proposal, counts, source_text, created_at)
+       VALUES(?, ?, ?, ?, 'preview', ?, ?, ?, '{}', ?, ?)`,
       batchId,
       spaceId,
       preview.sourceName,
@@ -85516,6 +85525,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       preview.summary,
       preview.textPreview.slice(0, 3e3),
       JSON.stringify(full),
+      sourceText ?? null,
       parsedAt
     );
     return full;
@@ -85551,7 +85561,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     const qSel = selected?.questions ? new Set(selected.questions) : new Set(preview.questions.filter((q2) => q2.selected !== false).map((q2) => q2.key));
     const nSel = selected?.nodes ? new Set(selected.nodes) : new Set(preview.nodes.filter((n2) => n2.selected !== false).map((n2) => n2.key));
     const eSel = selected?.edges ? new Set(selected.edges) : new Set(preview.edges.filter((e3) => e3.selected !== false).map((e3) => e3.key));
-    const created = { questions: [], nodes: [], edges: [], duplicates: 0 };
+    const created = { questions: [], nodes: [], edges: [], documents: [], duplicates: 0 };
     const keyToNode = /* @__PURE__ */ new Map();
     this.tx(() => {
       const pendingParents = [];
@@ -85605,7 +85615,24 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         if (q2.duplicate) created.duplicates += 1;
         else created.questions.push(q2.id);
       }
-      const counts = { questions: created.questions.length, nodes: created.nodes.length, edges: created.edges.length, duplicates: created.duplicates };
+      if (row.source_text && preview.documentPlan) {
+        const already = this.one("SELECT id FROM knowledge_docs WHERE import_batch_id=? AND space_id=?", batchId, spaceId);
+        if (!already) {
+          const plan = preview.documentPlan;
+          const doc = this.createKnowledgeDoc({
+            spaceId,
+            title: plan.title || preview.sourceName,
+            kind: plan.kind,
+            tags: plan.tags,
+            text: row.source_text,
+            importBatchId: batchId,
+            source: { kind: preview.sourceKind, fileName: preview.sourceName, importBatchId: batchId, batchId },
+            meta: { importBatchId: batchId, sourceName: preview.sourceName, chunkCount: plan.chunkCount }
+          });
+          created.documents.push(doc.id);
+        }
+      }
+      const counts = { questions: created.questions.length, nodes: created.nodes.length, edges: created.edges.length, documents: created.documents.length, duplicates: created.duplicates };
       this.run(
         "UPDATE import_batches SET status=?, summary=?, counts=?, committed_at=? WHERE id=?",
         "committed",
@@ -85655,6 +85682,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       for (const eid of created.edges ?? []) this.run("DELETE FROM edges WHERE id=? AND space_id=?", eid, spaceId);
       for (const qid of created.questions ?? []) this.run("DELETE FROM questions WHERE id=? AND space_id=?", qid, spaceId);
       for (const nid of created.nodes ?? []) this.run("DELETE FROM nodes WHERE id=? AND space_id=?", nid, spaceId);
+      for (const did of created.documents ?? []) this.run("DELETE FROM knowledge_docs WHERE id=? AND space_id=? AND import_batch_id=?", did, spaceId, batchId);
       this.run("UPDATE import_batches SET status='undone' WHERE id=? AND space_id=?", batchId, spaceId);
       if (audit?.id) this.run("UPDATE audit SET undone=1 WHERE id=?", audit.id);
       this.recordAudit(spaceId, "import.undo", `\u64A4\u9500\u5BFC\u5165\u6279\u6B21 ${batchId}`, { created }, "import", batchId);
@@ -86725,7 +86753,7 @@ function chunkSourceText(text, targetChars = 2500, overlapChars = 250) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.4.0";
+var APP_VERSION = "0.5.0";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 var SUBJECTIVE_QUESTION_TYPES = ["short", "calculation", "essay"];
@@ -87211,9 +87239,16 @@ var LearnService = class {
       warnings: [.../* @__PURE__ */ new Set([...src.warnings, ...analysis.warnings])],
       parsedAt: nowIso(),
       engine: analysis.coverage.analyzedChunks > 0 ? "ai" : "pending",
-      coverage: analysis.coverage
+      coverage: analysis.coverage,
+      documentPlan: {
+        title: src.name || "\u5BFC\u5165\u8D44\u6599",
+        kind: src.kind,
+        tags: activeTag ? [activeTag] : [],
+        chunkCount: analysis.coverage.totalChunks,
+        charCount: src.text.length
+      }
     };
-    return this.store.createImportPreview(spaceId, preview);
+    return this.store.createImportPreview(spaceId, preview, src.text);
   }
   async uploadFile(spaceId, params) {
     this.store.getSpace(spaceId);

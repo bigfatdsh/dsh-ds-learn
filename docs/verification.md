@@ -131,3 +131,13 @@
 - UI：Import 预览 badge 「材料答案 / AI 补答 · 已校验 / AI 补答 · 冲突 / 缺答案 / 人工答案」+ AI 推导；Bank 详情显示同样来源 badge。
 - 测试：import-ai 双解一致验证 → ai_verified/active；双解冲突 → ai_conflict、不写答案、answerDraft；SQLite 持久化 + 人工编辑 → manual；allowIncomplete 源题/严格生成题；tsc 0；47/47 通过；build 与 44 项门禁通过。
 - 未做/边界：补答是同步执行（未做后台可暂停队列）；真实模型补答准确率、两次一致率与主观题裁判效果需真实账号验收；依赖图形/公式保真仍受限；verified 主观题仍为 AI 参考答案、建议人工复核。0.3.1 的 PDF 文本重排、提示词全量提取（无答案也提取）保留。
+
+## 0.5.0 统一导入中心（阶段 1）（2026-12-27）
+
+- 现状核实：导入中心 `previewImport`→`commitImport` 原先只保存 1800 字预览/提案，不建 knowledge_docs；知识库 `importKnowledge` 直接建 doc + 自动写 pending 题目/节点，删除文档不删题；两个入口各自独立。
+- 迁移 v4：`import_batches.source_text` 保存完整原文；`knowledge_docs.import_batch_id` + 索引；`createImportPreview(spaceId, preview, sourceText)`；`createKnowledgeDoc` 增加 importBatchId。
+- `previewImport` 新增 `documentPlan`（title/kind/tags/chunkCount/charCount），预览弹窗展示「提交时同时保存到知识库」信息；preview 阶段不写入知识库。
+- `commitImport` 在同一事务内用 source_text+documentPlan 创建知识文档（importBatchId=batchId，带来源与标签），连同题目/节点/边一起提交；`created.documents` 返回；counts 增加 documents；提示/历史显示资料数。`undoImport` 按 audit.created.documents 删除对应文档，级联 chunks；旧批次无 documents 安全跳过。
+- `Knowledge.tsx` 重写为 browse-only：移除导入表单、regenerate 按钮、upload/fileReader 等；仅查看/生成讲义/下载/删除；所有导入按钮跳转 `dsl.navigate('import')`，说明「导入中心是唯一导入入口」。旧的 knowledge.import / generateQuestions RPC 保留兼容但无 UI 调用。
+- 测试：新增契约（知识库页不含 import RPC/file input、跳转到 import；Import 预览含 documentPlan）；service mock 导入测试断言 preview 后知识库为空 → commit 后 1 份文档（importBatchId、tags、完整原文、chunks）→ undo 后文档与题目均删除；tsc 0；48/48 通过；build 与 44 项门禁通过。
+- 未完成：后台任务队列（暂停/续跑/块缓存）、文档级模型分类 pass、答案区跨块匹配、import_jobs/import_chunks/import_items 归一化表、重复文件 hash 复用。旧 knowledge.import 仍在服务器保留兼容。

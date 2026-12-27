@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0 — 2026-12-27
+
+统一导入中心（阶段 1）：知识库、题库、知识树共用一次导入生命周期。
+
+- **导入中心成为唯一导入入口**：知识库页面移除文件/文本/DeepSeek 链接的独立导入表单、自动出题/重新分类按钮；改为只读管理（查看、标签筛选、搜索、生成讲义、下载、删除）并提供「去导入中心导入资料」跳转（`Knowledge.tsx` 不再调用 `knowledge.import`/`knowledge.generateQuestions`）。
+- **一次导入同时生成三库**：`imports.preview` 新增 `documentPlan`（标题、来源类型、标签、块数、字数）；预览弹窗显示「提交时同时保存到知识库」及完整资料信息。`createImportPreview` 在 `import_batches.source_text` 保存完整原文（不仅 1800 字预览），源文本不再丢失。
+- **一次提交原子写入**：`commitImport` 在同一事务里保存：完整知识库文档（`knowledge_docs.import_batch_id` 关联批次，生成 chunks、标签、来源）、所选题目、知识点、关系；`created.documents` 返回文档 id；`ImportBatch.counts` 增加 `documents`。只有实际 commit 才写入知识库，preview 不污染资料库。
+- **一次撤销覆盖三库**：`undoImport` 根据 audit.created 删除该批次创建的文档（同时级联 chunks）、题目、节点、边；原有题目作答/测验/外部引用等安全拦截保持不变。导入历史/成功提示显示资料数。
+- **DB 迁移 v4**：import_batches.source_text；knowledge_docs.import_batch_id + 索引。向后兼容旧批次（无 source_text/documentPlan → 不自动建文档；无 documents → undo 跳过）。
+- **测试**：新增契约断言知识库页无独立导入/自动出题、跳到导入中心；service 导入 mock 测试断言 preview 不写知识库 → commit 创建 1 份带同批次 id/标签/完整原文的文档 → undo 同时删除文档与题目；tsc 0；48/48 通过；build 与 44 项门禁通过。
+- **未完成（后续阶段）**：后台任务队列/断点续跑/块级缓存、独立 document-level 分类 pass（文档类型/段落角色 answer_key 关联）、跨块答案区匹配、归一化 import_jobs/import_chunks/import_items 表、重复资料 hash 复用与跨库去重。旧 `knowledge.import` / `knowledge.generateQuestions` RPC 暂时保留仅兼容，不再有 UI 入口。
+
 ## 0.4.0 — 2026-12-27
 
 导入缺答案题目的 AI 双解补答与校验。

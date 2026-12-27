@@ -262,6 +262,12 @@ const MIGRATIONS: string[] = [
   ALTER TABLE questions ADD COLUMN answer_reasoning TEXT;
   ALTER TABLE questions ADD COLUMN answer_draft TEXT;
   `,
+  `
+  -- v4: unified import center — full source draft + document link
+  ALTER TABLE import_batches ADD COLUMN source_text TEXT;
+  ALTER TABLE knowledge_docs ADD COLUMN import_batch_id TEXT;
+  CREATE INDEX IF NOT EXISTS idx_knowledge_docs_batch ON knowledge_docs(import_batch_id);
+  `,
 ]
 
 export function openDatabase(file: string): Db {

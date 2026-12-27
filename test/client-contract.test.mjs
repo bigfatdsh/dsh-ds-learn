@@ -97,3 +97,14 @@ test('tag manager, knowledge and typed-quiz styles use real theme tokens and hav
   assert.match(base, /@media \(max-width: 600px\)/)
   assert.match(base, /\.dsl-session-row-edit \{ flex-wrap: wrap; \}/)
 })
+
+test('knowledge base is browse-only and delegates every import to Import Center', () => {
+  const knowledge = page('Knowledge.tsx')
+  const importer = page('Import.tsx')
+  assert.doesNotMatch(knowledge, /api\.importKnowledge|api\.generateKnowledgeQuestions|readUploadParts|type="file"/)
+  assert.match(knowledge, /dsl\.navigate\('import'\)/)
+  assert.match(knowledge, /去导入中心导入资料/)
+  assert.match(knowledge, /统一导入/)
+  assert.match(importer, /preview\.documentPlan/)
+  assert.match(importer, /提交时同时保存到知识库/)
+})

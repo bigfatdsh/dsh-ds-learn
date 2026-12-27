@@ -516,6 +516,8 @@ export interface ImportPreview {
   engine: 'local' | 'ai' | 'mixed' | 'pending'
   /** Chunk-level model coverage for the AI-only import pipeline. */
   coverage?: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }
+  /** Full source will be saved to the knowledge base when this preview is committed. */
+  documentPlan?: { title: string; kind: 'file' | 'share' | 'text'; tags: string[]; chunkCount: number; charCount?: number }
 }
 
 export interface ImportBatch {
@@ -527,12 +529,12 @@ export interface ImportBatch {
   summary: string
   createdAt: ISODate
   committedAt?: ISODate
-  counts?: { questions: number; nodes: number; edges: number }
+  counts?: { questions: number; nodes: number; edges: number; documents?: number }
 }
 
 export interface ImportCommitResult {
   batch: ImportBatch
-  created: { questions: string[]; nodes: string[]; edges: string[]; duplicates: number }
+  created: { questions: string[]; nodes: string[]; edges: string[]; documents?: string[]; duplicates: number }
 }
 
 export interface FileInfo {
@@ -578,6 +580,7 @@ export interface KnowledgeDocSummary {
   kind: 'file' | 'share' | 'text' | 'handout'
   tags: string[]
   source: Record<string, unknown>
+  importBatchId?: string
   chunkCount: number
   createdAt: ISODate
   updatedAt: ISODate

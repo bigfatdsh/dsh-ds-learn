@@ -227,11 +227,24 @@ function PreviewBody({ preview, selection, onChange }: {
             </Badge>
           ) : null}
         </div>
+        {preview.documentPlan ? (
+          <div className="dsl-import-docplan">
+            <Icon name="book" size={16} />
+            <span>
+              提交时同时保存到知识库：<strong>{preview.documentPlan.title}</strong>
+              <span className="dsl-import-docplan-meta">
+                {preview.documentPlan.kind === 'file' ? '文件' : preview.documentPlan.kind === 'share' ? 'DeepSeek 会话' : '粘贴文本'} · {preview.documentPlan.chunkCount} 块
+                {preview.documentPlan.charCount ? ` · ${preview.documentPlan.charCount.toLocaleString('zh-CN')} 字` : ''}
+                {preview.documentPlan.tags.length > 0 ? ` · 标签：${preview.documentPlan.tags.join('、')}` : ''}
+              </span>
+            </span>
+          </div>
+        ) : null}
         <p className="dsl-import-preview-summary-text">
           {preview.summary || `识别 ${qTotal} 道题、${nTotal} 个知识点、${eTotal} 条关系。`}
         </p>
         <p className="dsl-import-preview-tip">
-          核对下面的识别结果，取消勾选不想导入的条目。确认前不会写入题库；关闭弹窗后可用页面上的「继续核对」回来。
+          核对下面的识别结果，取消勾选不想导入的条目。确认前不会写入题库或知识库；确认时会原子保存完整资料、所选题目、知识点和关系；关闭弹窗后可用页面上的「继续核对」回来。
         </p>
       </div>
 
@@ -496,6 +509,7 @@ function BatchRow({ batch, onUndo }: { batch: ImportBatch; onUndo: (batch: Impor
               <span><b>{counts.questions}</b> 题</span>
               <span><b>{counts.nodes}</b> 个知识点</span>
               <span><b>{counts.edges}</b> 条关系</span>
+              {counts.documents ? <span><b>{counts.documents}</b> 份资料</span> : null}
             </span>
           ) : (
             <span>尚未入库</span>
@@ -823,7 +837,7 @@ export function ImportPage() {
       else if (sourceKind === 'share') setLink('')
       else setText('')
       toast(
-        `已导入：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系，${duplicateText}。`,
+        `已导入：新增 ${created.questions.length} 题、${created.nodes.length} 个知识点、${created.edges.length} 条关系、${created.documents?.length ?? 0} 份知识库资料，${duplicateText}。`,
         'success',
       )
       setBatches(prev => (
@@ -920,7 +934,7 @@ export function ImportPage() {
                   </div>
                 )}
               >
-                <b>导入完成。</b>新增 {lastResult.created.questions.length} 题、{lastResult.created.nodes.length} 个知识点、{lastResult.created.edges.length} 条关系；
+                <b>导入完成。</b>新增 {lastResult.created.questions.length} 题、{lastResult.created.nodes.length} 个知识点、{lastResult.created.edges.length} 条关系、{lastResult.created.documents?.length ?? 0} 份知识库资料；
                 {lastResult.created.duplicates > 0 ? `跳过 ${lastResult.created.duplicates} 项重复。` : '没有重复项。'}
               </InlineNotice>
             </div>

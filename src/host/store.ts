@@ -366,10 +366,12 @@ export class LearnStore {
   // ── knowledge base documents (model reference corpus) ────────────────────
 
   private knowledgeSummaryFromRow(r: Row, chunkCount: number): KnowledgeDocSummary {
-    return {
+    const summary: KnowledgeDocSummary = {
       id: r.id, spaceId: r.space_id, title: r.title, kind: r.kind, tags: json<string[]>(r.tags, []),
       source: json<Record<string, unknown>>(r.source, {}), chunkCount, createdAt: r.created_at, updatedAt: r.updated_at,
     }
+    if (r.import_batch_id) summary.importBatchId = r.import_batch_id
+    return summary
   }
 
   listKnowledgeDocs(spaceId: string, tagOverride?: string): KnowledgeDocSummary[] {
@@ -386,7 +388,7 @@ export class LearnStore {
     return { ...this.knowledgeSummaryFromRow(r, Number(r.chunk_count) || 0), text: r.text, meta: json<Record<string, unknown>>(r.meta, {}) }
   }
 
-  createKnowledgeDoc(input: { spaceId: string; title: string; kind: KnowledgeDoc['kind']; tags?: unknown; source?: unknown; text: string; meta?: unknown }): KnowledgeDoc {
+  createKnowledgeDoc(input: { spaceId: string; title: string; kind: KnowledgeDoc['kind']; tags?: unknown; source?: unknown; text: string; meta?: unknown; importBatchId?: string }): KnowledgeDoc {
     this.getSpace(input.spaceId)
     const title = String(input.title ?? '').trim() || '未命名资料'
     const text = String(input.text ?? '')
@@ -396,8 +398,8 @@ export class LearnStore {
     const chunks = chunkKnowledgeText(text)
     this.tx(() => {
       this.run(
-        `INSERT INTO knowledge_docs(id, space_id, title, kind, tags, source, text, meta, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        id, input.spaceId, title, input.kind, JSON.stringify(normalizeTags(input.tags)), JSON.stringify(input.source ?? {}), text, JSON.stringify(input.meta ?? {}), now, now,
+        `INSERT INTO knowledge_docs(id, space_id, title, kind, tags, source, text, meta, import_batch_id, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, input.spaceId, title, input.kind, JSON.stringify(normalizeTags(input.tags)), JSON.stringify(input.source ?? {}), text, JSON.stringify(input.meta ?? {}), input.importBatchId ?? null, now, now,
       )
       chunks.forEach((c, i) => this.run('INSERT INTO knowledge_chunks(id, doc_id, ordinal, heading, text) VALUES(?, ?, ?, ?, ?)', `kc_${randomUUID()}`, id, i, c.heading, c.text))
     })
@@ -1697,16 +1699,16 @@ export class LearnStore {
 
   // ── imports ───────────────────────────────────────────────────────────────
 
-  createImportPreview(spaceId: string, preview: Omit<ImportPreview, 'parsedAt' | 'batchId'> & { batchId?: string; parsedAt?: string }): ImportPreview {
+  createImportPreview(spaceId: string, preview: Omit<ImportPreview, 'parsedAt' | 'batchId'> & { batchId?: string; parsedAt?: string }, sourceText?: string): ImportPreview {
     this.getSpace(spaceId)
     const batchId = preview.batchId ?? `imp_${randomUUID()}`
     const parsedAt = preview.parsedAt ?? nowIso()
     const full: ImportPreview = { ...preview, spaceId, batchId, parsedAt }
     this.run(
-      `INSERT INTO import_batches(id, space_id, source_name, source_kind, status, summary, text_preview, proposal, counts, created_at)
-       VALUES(?, ?, ?, ?, 'preview', ?, ?, ?, '{}', ?)`,
+      `INSERT INTO import_batches(id, space_id, source_name, source_kind, status, summary, text_preview, proposal, counts, source_text, created_at)
+       VALUES(?, ?, ?, ?, 'preview', ?, ?, ?, '{}', ?, ?)`,
       batchId, spaceId, preview.sourceName, preview.sourceKind, preview.summary,
-      preview.textPreview.slice(0, 3000), JSON.stringify(full), parsedAt,
+      preview.textPreview.slice(0, 3000), JSON.stringify(full), sourceText ?? null, parsedAt,
     )
     return full
   }
@@ -1729,7 +1731,7 @@ export class LearnStore {
     })
   }
 
-  commitImport(spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }): { batch: ImportBatch; created: { questions: string[]; nodes: string[]; edges: string[]; duplicates: number } } {
+  commitImport(spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }): { batch: ImportBatch; created: { questions: string[]; nodes: string[]; edges: string[]; documents?: string[]; duplicates: number } } {
     const row = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
     if (!row) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
     if (row.status !== 'preview') throw new LearnError('IMPORT_NOT_PREVIEW', '该导入批次已经处理过。')
@@ -1738,7 +1740,7 @@ export class LearnStore {
     const qSel = selected?.questions ? new Set(selected.questions) : new Set(preview.questions.filter(q => q.selected !== false).map(q => q.key))
     const nSel = selected?.nodes ? new Set(selected.nodes) : new Set(preview.nodes.filter(n => n.selected !== false).map(n => n.key))
     const eSel = selected?.edges ? new Set(selected.edges) : new Set(preview.edges.filter(e => e.selected !== false).map(e => e.key))
-    const created = { questions: [] as string[], nodes: [] as string[], edges: [] as string[], duplicates: 0 }
+    const created = { questions: [] as string[], nodes: [] as string[], edges: [] as string[], documents: [] as string[], duplicates: 0 }
     const keyToNode = new Map<string, string>()
     this.tx(() => {
       const pendingParents: Array<{ nodeId: string; parentRef: string }> = []
@@ -1788,7 +1790,22 @@ export class LearnStore {
         if (q.duplicate) created.duplicates += 1
         else created.questions.push(q.id)
       }
-      const counts = { questions: created.questions.length, nodes: created.nodes.length, edges: created.edges.length, duplicates: created.duplicates }
+      // The unified import center saves the FULL source as a knowledge-base document
+      // in the same transaction as the selected questions/nodes/edges.
+      if (row.source_text && preview.documentPlan) {
+        const already = this.one<Row>('SELECT id FROM knowledge_docs WHERE import_batch_id=? AND space_id=?', batchId, spaceId)
+        if (!already) {
+          const plan = preview.documentPlan
+          const doc = this.createKnowledgeDoc({
+            spaceId, title: plan.title || preview.sourceName, kind: plan.kind, tags: plan.tags,
+            text: row.source_text, importBatchId: batchId,
+            source: { kind: preview.sourceKind, fileName: preview.sourceName, importBatchId: batchId, batchId },
+            meta: { importBatchId: batchId, sourceName: preview.sourceName, chunkCount: plan.chunkCount },
+          })
+          created.documents.push(doc.id)
+        }
+      }
+      const counts = { questions: created.questions.length, nodes: created.nodes.length, edges: created.edges.length, documents: created.documents.length, duplicates: created.duplicates }
       this.run('UPDATE import_batches SET status=?, summary=?, counts=?, committed_at=? WHERE id=?',
         'committed', preview.summary, JSON.stringify(counts), nowIso(), batchId)
       this.recordAudit(spaceId, 'import.commit', `导入「${preview.sourceName}」`, { created, batchId }, 'import', batchId)
@@ -1833,6 +1850,7 @@ export class LearnStore {
       for (const eid of created.edges ?? []) this.run('DELETE FROM edges WHERE id=? AND space_id=?', eid, spaceId)
       for (const qid of created.questions ?? []) this.run('DELETE FROM questions WHERE id=? AND space_id=?', qid, spaceId)
       for (const nid of created.nodes ?? []) this.run('DELETE FROM nodes WHERE id=? AND space_id=?', nid, spaceId)
+      for (const did of created.documents ?? []) this.run('DELETE FROM knowledge_docs WHERE id=? AND space_id=? AND import_batch_id=?', did, spaceId, batchId)
       this.run("UPDATE import_batches SET status='undone' WHERE id=? AND space_id=?", batchId, spaceId)
       if (audit?.id) this.run('UPDATE audit SET undone=1 WHERE id=?', audit.id)
       this.recordAudit(spaceId, 'import.undo', `撤销导入批次 ${batchId}`, { created }, 'import', batchId)

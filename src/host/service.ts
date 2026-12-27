@@ -19,7 +19,7 @@ export interface WorkspaceBridge {
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.4.0'
+export const APP_VERSION = '0.5.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -494,8 +494,12 @@ export class LearnService {
       questions, nodes, edges: analysis.edges,
       warnings: [...new Set([...src.warnings, ...analysis.warnings])],
       parsedAt: nowIso(), engine: analysis.coverage.analyzedChunks > 0 ? 'ai' : 'pending', coverage: analysis.coverage,
+      documentPlan: {
+        title: src.name || '导入资料', kind: src.kind,
+        tags: activeTag ? [activeTag] : [], chunkCount: analysis.coverage.totalChunks, charCount: src.text.length,
+      },
     }
-    return this.store.createImportPreview(spaceId, preview)
+    return this.store.createImportPreview(spaceId, preview, src.text)
   }
 
   private async uploadFile(spaceId: string, params: any): Promise<FileInfo> {

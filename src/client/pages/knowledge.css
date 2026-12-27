@@ -6,6 +6,7 @@
 .dsl-kn-title { margin: 4px 0 6px; font-family: var(--dsl-font-serif); font-size: clamp(26px, 3vw, 36px); line-height: 1.15; color: var(--dsl-ink); }
 .dsl-kn-lead { margin: 0; color: var(--dsl-muted); line-height: 1.75; max-width: 780px; }
 .dsl-kn-head-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
+.dsl-kn-head-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .dsl-kn-scope { display: inline-flex; align-items: center; gap: 6px; color: var(--dsl-muted); font-size: 13px; }
 .dsl-kn-card { background: var(--dsl-surface); border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-lg); padding: 20px; display: flex; flex-direction: column; gap: 16px; box-shadow: var(--dsl-shadow-sm); }
 .dsl-kn-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
@@ -44,6 +45,7 @@
 .dsl-kn-detail-body p { margin: 0 0 .8em; }
 @media (max-width: 720px) {
   .dsl-kn-head-actions { align-items: flex-start; }
+  .dsl-kn-head-buttons { justify-content: flex-start; }
   .dsl-kn-row { align-items: flex-start; }
   .dsl-kn-card { padding: 15px; }
 }

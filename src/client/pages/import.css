@@ -88,6 +88,9 @@
 .dsl-import-preview-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
 .dsl-import-preview-summary-text { font-size: 14px; font-weight: 650; line-height: 1.55; color: var(--dsl-ink); overflow-wrap: anywhere; }
 .dsl-import-preview-tip { margin-top: 3px; font-size: 12px; line-height: 1.6; color: var(--dsl-muted); }
+.dsl-import-docplan { display: flex; align-items: flex-start; gap: 7px; margin: 6px 0 8px; padding: 8px 10px; border: 1px solid var(--dsl-accent-line); border-radius: 9px; background: var(--dsl-accent-soft); color: var(--dsl-ink); font-size: 12.5px; line-height: 1.55; }
+.dsl-import-docplan > svg { flex: none; margin-top: 2px; color: var(--dsl-accent); }
+.dsl-import-docplan-meta { display: block; margin-top: 2px; color: var(--dsl-muted); font-size: 11.5px; }
 .dsl-import-warn-list { margin: 0; padding-left: 1.1em; display: flex; flex-direction: column; gap: 3px; }
 .dsl-import-origin { border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-md); background: var(--dsl-surface); }
 .dsl-import-origin > summary { padding: 9px 12px; cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--dsl-ink-2); }
