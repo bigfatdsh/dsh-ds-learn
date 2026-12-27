@@ -6,7 +6,7 @@ import { Icon, type IconName } from '../icons.tsx'
 import { Badge, Button, Card, EmptyState, Field, InlineNotice, PageHeader, Segmented, Spinner, cx } from '../ui.tsx'
 import settingsCss from './settings.css'
 
-const APP_VERSION = '0.2.1'
+const APP_VERSION = '0.2.2'
 const MAX_TAGS = 8
 
 type BadgeTone = NonNullable<React.ComponentProps<typeof Badge>['tone']>

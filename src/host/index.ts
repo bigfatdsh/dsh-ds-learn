@@ -47,6 +47,71 @@ function makeWorkspaceBridge(ctx: any, dataDir: string): WorkspaceBridge | undef
   }
 }
 
+/**
+ * One-off, gated cleanup for sessions that belonged to the old per-subject learning
+ * workspaces. DSH has no public session-delete API, so detach them from the live
+ * workspace registry first (updating workspace.json), then remove their session logs
+ * and projection cache. The queue is stored in our settings and only contains
+ * explicitly selected legacy session ids; once cleared this is a no-op forever.
+ */
+async function runPendingLegacySessionCleanup(ctx: any, store: LearnStore, dataDir: string): Promise<void> {
+  let pending = store.pendingLegacySessionCleanup()
+  if (pending.length === 0) return
+  const pc = (() => { try { return ctx.get?.('profileContext') } catch { return undefined } })()
+  const dshHome = process.env.DSH_HOME || (typeof pc?.home === 'string' ? pc.home : path.join(os.homedir(), '.dsh'))
+  const registry = (() => { try { return ctx.get?.('workspaceRegistry') } catch { return undefined } })()
+  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+  for (let attempt = 0; attempt < 8 && pending.length > 0; attempt++) {
+    if (typeof registry?.list !== 'function') { await wait(400); continue }
+    try {
+      const workspaces = registry.list() as any[]
+      const learnWorkspaces = workspaces.filter(ws => String(ws?.path ?? '').includes(`${path.sep}ds-learn${path.sep}`))
+      const remaining = new Set<string>()
+      for (const sid of pending) {
+        try {
+          for (const ws of learnWorkspaces) {
+            if (Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sid)) {
+              await ws.detachSession(sid)
+            }
+          }
+        } catch (error: any) {
+          remaining.add(sid)
+          try { ctx.logger?.warn?.(`[ds-learn] legacy session detach failed for ${sid}: ${error?.message ?? error}`) } catch { /* ignore */ }
+          continue
+        }
+        try {
+          const sessionsRoot = path.join(dshHome, 'sessions')
+          if (fs.existsSync(sessionsRoot)) {
+            for (const dir of fs.readdirSync(sessionsRoot)) {
+              if (!dir.includes('ds-learn')) continue
+              const target = path.join(sessionsRoot, dir, sid)
+              if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true })
+            }
+          }
+          const cache = path.join(dshHome, 'storages', 'session_projcache', 'sessions', `${sid}.json`)
+          if (fs.existsSync(cache)) fs.rmSync(cache, { force: true })
+        } catch (error: any) {
+          remaining.add(sid)
+          try { ctx.logger?.warn?.(`[ds-learn] legacy session file cleanup failed for ${sid}: ${error?.message ?? error}`) } catch { /* ignore */ }
+        }
+      }
+      pending = [...remaining]
+      store.setPendingLegacySessionCleanup(pending)
+      if (pending.length === 0) {
+        try { ctx.logger?.info?.('[ds-learn] legacy learning-workspace sessions cleaned up') } catch { /* ignore */ }
+        return
+      }
+      await wait(500)
+    } catch (error: any) {
+      try { ctx.logger?.warn?.(`[ds-learn] legacy session cleanup retry: ${error?.message ?? error}`) } catch { /* ignore */ }
+      await wait(500)
+    }
+  }
+  if (pending.length > 0) {
+    try { ctx.logger?.warn?.(`[ds-learn] legacy session cleanup still pending: ${pending.length}`) } catch { /* ignore */ }
+  }
+}
+
 function errorResponse(error: unknown): Response {
   if (error instanceof LearnError) {
     const status = /NOT_FOUND|NOT_PREVIEW|NOT_COMMITTED/.test(error.code) ? 404
@@ -201,6 +266,7 @@ export async function apply(ctx: any, config?: any): Promise<void> {
   const bridge = makeWorkspaceBridge(ctx, dataDir)
   const service = new LearnService(ctx, store, dataDir, bridge)
   ;(globalThis as any).__dsLearnService = service
+  void runPendingLegacySessionCleanup(ctx, store, dataDir).catch(() => { /* retried next startup */ })
 
   const route = ctx.connection.fetch.register({
     path: '/api/ds-learn/rpc',

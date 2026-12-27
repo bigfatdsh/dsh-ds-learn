@@ -99,3 +99,10 @@
 - 根因：会话标签弹窗（以及同批新增的 Knowledge / Quiz 题型配额样式）引用了未在 base.css 定义的变量（如 `--dsl-card`、`--dsl-line`、`--dsl-focus-ring`），深色主题下回退到硬编码浅色（白底卡片）导致文字与背景对比异常；同时会话行是「标题 + 裸输入框」的横向布局，窄屏下不够清晰。
 - 修复：全部改用真实主题 token（`--dsl-surface`、`--dsl-border`、`--dsl-ink`、`--dsl-surface-2`、`--dsl-accent-line`、`--dsl-error-soft`、`--dsl-warning-soft` 等）；会话标签编辑器改为 chip 标签（可单独移除）、已有标签快捷添加、输入后 Enter 或点保存提交；桌面/移动端响应式（≤600px 输入与保存按钮全宽、隐藏会话长 ID、行高/间距收敛）。
 - 验证：tsc 0；41/41 测试通过（新增 CSS 变量定义完整性 + 标签编辑器/响应式规则契约测试）；build 成功；scripts/check.mjs 44 项通过；plugin_manager 重新安装（version 0.2.1，restart-required/unmanaged-plugin）。本轮未操作前台 GUI；真实页面刷新后由用户验收。
+
+## 0.2.2 会话友好名称 + 旧学习工作区会话清理（2026-12-27）
+
+- 会话名称：会话标签弹窗不再显示原始 `session-*` 编号，也不再以「会话 + id 前缀」回退；`sessionDisplayName()` 依次使用 DSH 原生标题、已存元数据标题，最后使用「首个标签 · 学习会话 · 最近更新时间」；新会话标题改为「首个标签/学习 · 导师对话 日期」，保存标签时写回友好标题。
+- 旧会话清理：先在 `~/.dsh/backups/ds-learn-legacy-sessions-20261227-114514/` 备份 workspace.json、learn.sqlite、相关会话目录与 projection cache；把 6 个旧会话 ID 写入 learn.sqlite settings 的 `pendingLegacySessionCleanup` 队列（只含旧学习工作区中不在 session_meta 的会话；保留新模型会话 `session-16e9899b…`）。Host 重启/重载时 `runPendingLegacySessionCleanup()` 通过活跃 workspaceRegistry 逐个 `detachSession`，再删除 `~/.dsh/sessions/*ds-learn*/<sid>` 与 projection cache，成功后清空队列。
+- 实际执行验证：安装 v0.2.2 后 Host 重载触发清理；`~/.dsh/sessions/*ds-learn*` 只剩新会话 `session-16e9899b-b0fc-4d13-a2ec-bd8072fa33d5`（1 个），DSH workspace.json 中 `DS Learn · 我的学习区` 的 sessionIds 也只剩该会话；旧 6 个 projection cache 文件已不存在，`pendingLegacySessionCleanup` 设置行已清空；learn.sqlite 中 questions/nodes 仍为 0，session_meta 保持原记录。空目录 `...sp_3e0706...` 会话父目录已无会话（仅留空目录）。
+- 验证：tsc 0；41/41 测试通过；build 成功（client 1228 KiB / index 5136 KiB / tools 22 KiB）；scripts/check.mjs 44 项通过；安装 0.2.2（restart-required/unmanaged-plugin）。本轮未操作前台 GUI；标签弹窗的真实显示需刷新/重启 DSH 后验收。

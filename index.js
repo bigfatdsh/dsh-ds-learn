@@ -83905,6 +83905,17 @@ var LearnStore = class {
     this.run("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", "activeTag", JSON.stringify(clean));
     return clean;
   }
+  /** One-off maintenance queue for obsolete session logs (not user data; consumed by host startup). */
+  pendingLegacySessionCleanup() {
+    const row = this.one("SELECT value FROM settings WHERE key=?", "pendingLegacySessionCleanup");
+    const ids = row ? json(row.value, []) : [];
+    return Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id.startsWith("session-")) : [];
+  }
+  setPendingLegacySessionCleanup(ids) {
+    const clean = [...new Set(ids.filter((id) => typeof id === "string" && id.startsWith("session-")))];
+    if (clean.length === 0) this.run("DELETE FROM settings WHERE key=?", "pendingLegacySessionCleanup");
+    else this.run("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", "pendingLegacySessionCleanup", JSON.stringify(clean));
+  }
   listAllTags(spaceId) {
     const out = /* @__PURE__ */ new Set();
     for (const r2 of this.all("SELECT tags FROM session_meta WHERE space_id=?", spaceId)) for (const t5 of json(r2.tags, [])) out.add(t5);
@@ -86710,7 +86721,7 @@ async function resolveInputText(input) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.2.1";
+var APP_VERSION = "0.2.2";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 function typeLabel(t5) {
@@ -87447,6 +87458,93 @@ function makeWorkspaceBridge(ctx, dataDir) {
     }
   };
 }
+async function runPendingLegacySessionCleanup(ctx, store, dataDir) {
+  let pending = store.pendingLegacySessionCleanup();
+  if (pending.length === 0) return;
+  const pc = (() => {
+    try {
+      return ctx.get?.("profileContext");
+    } catch {
+      return void 0;
+    }
+  })();
+  const dshHome = process.env.DSH_HOME || (typeof pc?.home === "string" ? pc.home : path4.join(os2.homedir(), ".dsh"));
+  const registry = (() => {
+    try {
+      return ctx.get?.("workspaceRegistry");
+    } catch {
+      return void 0;
+    }
+  })();
+  const wait = (ms2) => new Promise((resolve) => setTimeout(resolve, ms2));
+  for (let attempt = 0; attempt < 8 && pending.length > 0; attempt++) {
+    if (typeof registry?.list !== "function") {
+      await wait(400);
+      continue;
+    }
+    try {
+      const workspaces = registry.list();
+      const learnWorkspaces = workspaces.filter((ws) => String(ws?.path ?? "").includes(`${path4.sep}ds-learn${path4.sep}`));
+      const remaining = /* @__PURE__ */ new Set();
+      for (const sid of pending) {
+        try {
+          for (const ws of learnWorkspaces) {
+            if (Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sid)) {
+              await ws.detachSession(sid);
+            }
+          }
+        } catch (error) {
+          remaining.add(sid);
+          try {
+            ctx.logger?.warn?.(`[ds-learn] legacy session detach failed for ${sid}: ${error?.message ?? error}`);
+          } catch {
+          }
+          continue;
+        }
+        try {
+          const sessionsRoot = path4.join(dshHome, "sessions");
+          if (fs7.existsSync(sessionsRoot)) {
+            for (const dir of fs7.readdirSync(sessionsRoot)) {
+              if (!dir.includes("ds-learn")) continue;
+              const target = path4.join(sessionsRoot, dir, sid);
+              if (fs7.existsSync(target)) fs7.rmSync(target, { recursive: true, force: true });
+            }
+          }
+          const cache = path4.join(dshHome, "storages", "session_projcache", "sessions", `${sid}.json`);
+          if (fs7.existsSync(cache)) fs7.rmSync(cache, { force: true });
+        } catch (error) {
+          remaining.add(sid);
+          try {
+            ctx.logger?.warn?.(`[ds-learn] legacy session file cleanup failed for ${sid}: ${error?.message ?? error}`);
+          } catch {
+          }
+        }
+      }
+      pending = [...remaining];
+      store.setPendingLegacySessionCleanup(pending);
+      if (pending.length === 0) {
+        try {
+          ctx.logger?.info?.("[ds-learn] legacy learning-workspace sessions cleaned up");
+        } catch {
+        }
+        return;
+      }
+      await wait(500);
+    } catch (error) {
+      try {
+        ctx.logger?.warn?.(`[ds-learn] legacy session cleanup retry: ${error?.message ?? error}`);
+      } catch {
+      }
+      await wait(500);
+    }
+  }
+  if (pending.length > 0) {
+    try {
+      ctx.logger?.warn?.(`[ds-learn] legacy session cleanup still pending: ${pending.length}`);
+    } catch {
+    }
+  }
+}
 function errorResponse(error) {
   if (error instanceof LearnError) {
     const status = /NOT_FOUND|NOT_PREVIEW|NOT_COMMITTED/.test(error.code) ? 404 : /CONFLICT|ALREADY|BLOCKED/.test(error.code) ? 409 : /BUDGET|DISABLED/.test(error.code) ? 429 : /AI_FAILED|AI_UNAVAILABLE|AI_NO_MODEL/.test(error.code) ? 502 : 400;
@@ -87654,6 +87752,8 @@ async function apply(ctx, config) {
   const bridge = makeWorkspaceBridge(ctx, dataDir);
   const service = new LearnService(ctx, store, dataDir, bridge);
   globalThis.__dsLearnService = service;
+  void runPendingLegacySessionCleanup(ctx, store, dataDir).catch(() => {
+  });
   const route = ctx.connection.fetch.register({
     path: "/api/ds-learn/rpc",
     methods: ["POST"],

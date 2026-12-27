@@ -72,6 +72,29 @@ function sameTagList(a: string[], b: string[]): boolean {
   const set = new Set(a)
   return b.every(tag => set.has(tag))
 }
+function sessionTimeValue(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  const parsed = Date.parse(String(value ?? ''))
+  return Number.isFinite(parsed) ? parsed : 0
+}
+function sessionTimeText(value: unknown): string {
+  const time = sessionTimeValue(value)
+  if (!time) return ''
+  const d = new Date(time)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`
+}
+/** Human-readable conversation name: native title, stored title, then a dated tag-based fallback. Never an id. */
+function sessionDisplayName(row: any, meta?: SessionMeta): string {
+  const direct = String(row?.title ?? row?.displayTitle ?? row?.name ?? '').trim()
+  if (direct) return direct
+  const saved = String(meta?.title ?? '').trim()
+  if (saved) return saved
+  const when = sessionTimeText(row?.updatedAt ?? row?.createdAt ?? meta?.updatedAt)
+  const tag = meta?.tags?.[0]
+  return `${tag ? `${tag} · ` : ''}学习会话${when ? ` · ${when}` : ''}`
+}
 function loadTutorSessionIds(): string[] {
   try {
     const raw = window.localStorage.getItem(TUTOR_SESSIONS_KEY)
@@ -249,7 +272,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
     const id = String(row.id ?? '')
     if (!id || savingTagId) return
     const tags = parseTagDraft(tagDrafts[id])
-    const title = String(row.title ?? row.displayTitle ?? sessionMetaMap[id]?.title ?? '')
+    const title = sessionDisplayName(row, sessionMetaMap[id])
     setSavingTagId(id)
     try {
       const meta = await api.tagSession(dslRef.current.activeSpace.id, id, tags, title)
@@ -340,8 +363,8 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
         chatSessionIdRef.current = target
         rememberTutorSession(activeAtStart, target)
         markTutorSession(target)
-        const title = `${cur.activeSpace.name} · 导师对话 ${new Date().toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })}`
         const tags = intent.tags && intent.tags.length > 0 ? [...new Set(intent.tags)] : (cur.activeTag ? [cur.activeTag] : [])
+        const title = `${tags[0] || '学习'} · 导师对话 ${new Date().toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })}`
         void api.tagSession(activeAtStart, target, tags, title).catch(() => { /* tagging is best-effort; session still opens */ })
         uiWorkspace.openSession(target)
         try {
@@ -528,7 +551,8 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
               {managerSessions.map(row => {
                 const id = String(row.id)
                 const meta = sessionMetaMap[id]
-                const title = String(row.title ?? row.displayTitle ?? meta?.title ?? `会话 ${id.slice(0, 8)}`)
+                const title = sessionDisplayName(row, meta)
+                const updatedLabel = sessionTimeText(row.updatedAt ?? row.createdAt ?? meta?.updatedAt)
                 const currentTags = parseTagDraft(tagDrafts[id])
                 const savedTags = meta?.tags ?? []
                 const dirty = !sameTagList(currentTags, savedTags)
@@ -549,7 +573,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
                     <div className="dsl-session-row-head">
                       <div className="dsl-session-row-main">
                         <div className="dsl-session-row-title" title={title}>{title}</div>
-                        <div className="dsl-session-row-id">{id}</div>
+                        <div className="dsl-session-row-sub">{updatedLabel ? `最近更新 ${updatedLabel}` : '导师会话'}</div>
                       </div>
                       <span className="dsl-session-row-count">{currentTags.length > 0 ? `${currentTags.length} 个标签` : '未分类'}</span>
                     </div>

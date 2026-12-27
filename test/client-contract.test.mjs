@@ -87,6 +87,9 @@ test('tag manager, knowledge and typed-quiz styles use real theme tokens and hav
     assert.deepEqual(missing, [], `${file} references undefined DS Learn CSS variables`)
   }
   assert.match(src, /parseTagDraft/)
+  assert.match(src, /sessionDisplayName/)
+  assert.doesNotMatch(src, /会话 \$\{id\.slice\(0, 8\)\}/)
+  assert.doesNotMatch(src, /dsl-session-row-id/)
   assert.match(src, /dsl-session-tag-chip/)
   assert.match(src, /dsl-session-tag-suggest-btn/)
   assert.match(src, /移除标签/)

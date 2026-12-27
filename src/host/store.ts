@@ -302,6 +302,19 @@ export class LearnStore {
     return clean
   }
 
+  /** One-off maintenance queue for obsolete session logs (not user data; consumed by host startup). */
+  pendingLegacySessionCleanup(): string[] {
+    const row = this.one<Row>('SELECT value FROM settings WHERE key=?', 'pendingLegacySessionCleanup')
+    const ids = row ? json<string[]>(row.value, []) : []
+    return Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && id.startsWith('session-')) : []
+  }
+
+  setPendingLegacySessionCleanup(ids: string[]): void {
+    const clean = [...new Set(ids.filter(id => typeof id === 'string' && id.startsWith('session-')))]
+    if (clean.length === 0) this.run('DELETE FROM settings WHERE key=?', 'pendingLegacySessionCleanup')
+    else this.run("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", 'pendingLegacySessionCleanup', JSON.stringify(clean))
+  }
+
   listAllTags(spaceId: string): string[] {
     const out = new Set<string>()
     for (const r of this.all<Row>('SELECT tags FROM session_meta WHERE space_id=?', spaceId)) for (const t of json<string[]>(r.tags, [])) out.add(t)

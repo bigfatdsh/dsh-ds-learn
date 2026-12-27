@@ -556,7 +556,7 @@ button.dsl-tag:hover { color: var(--dsl-accent); border-color: var(--dsl-accent-
 .dsl-session-row-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .dsl-session-row-main { min-width: 0; flex: 1 1 auto; }
 .dsl-session-row-title { font-weight: 600; color: var(--dsl-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dsl-session-row-id { margin-top: 4px; color: var(--dsl-muted); font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsl-session-row-sub { margin-top: 4px; color: var(--dsl-muted); font-size: 11.5px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dsl-session-row-count { flex: none; padding: 2px 8px; border-radius: 999px; background: var(--dsl-accent-soft); color: var(--dsl-accent); font-size: 11.5px; line-height: 1.5; white-space: nowrap; }
 .dsl-session-taglist { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 24px; }
 .dsl-empty-quiet { padding: 18px 6px; color: var(--dsl-muted); font-size: 13px; line-height: 1.65; text-align: center; }
@@ -576,7 +576,7 @@ button.dsl-tag:hover { color: var(--dsl-accent); border-color: var(--dsl-accent-
 @media (max-width: 600px) {
   .dsl-session-manager { max-height: 60vh; padding-right: 0; }
   .dsl-session-row { gap: 8px; padding: 11px 12px; }
-  .dsl-session-row-id { display: none; }
+  .dsl-session-row-sub { display: none; }
   .dsl-session-row-edit { flex-wrap: wrap; }
   .dsl-session-row-edit .dsl-input { flex: 1 1 100%; }
   .dsl-session-row-edit .dsl-btn { flex: 1 1 100%; }
