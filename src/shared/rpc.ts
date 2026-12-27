@@ -1,6 +1,6 @@
 import type {
-  AIJob, Attempt, AttemptAnswer, AttemptInput, BootstrapPayload, FileInfo, GraphPayload, ImportBatch,
-  ImportCommitResult, ImportPreview, KnowledgeEdge, KnowledgeEdgeInput, KnowledgeNode, KnowledgeNodeInput,
+  AIJob, AiBudgetInfo, Attempt, AttemptAnswer, AttemptInput, BootstrapPayload, FileInfo, GraphPayload, ImportBatch,
+  ImportBatchPage, ImportCommitResult, ImportPreview, KnowledgeEdge, KnowledgeEdgeInput, KnowledgeNode, KnowledgeNodeInput,
   LlmStatus, NodeDetail, Question, QuestionInput, QuestionListResult, Quiz, QuizConfig, QuizSubmission,
   ReportPayload, Settings, Space, TodayPayload, SessionMeta, KnowledgeDoc, KnowledgeDocSummary,
   KnowledgeImportResult, KnowledgeSearchHit, ImportJobState,
@@ -52,11 +52,13 @@ export interface LearnRpc {
   'report.get': { params: { spaceId: string }; result: ReportPayload }
   'settings.update': { params: { patch: Partial<Settings> }; result: Settings }
   'imports.list': { params: { spaceId: string }; result: ImportBatch[] }
+  'imports.listPage': { params: { spaceId: string; limit?: number; cursor?: string }; result: ImportBatchPage }
   'imports.preview': { params: { spaceId: string; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }; result: ImportPreview }
-  'imports.commit': { params: { spaceId: string; batchId: string; selected?: { questions?: string[]; nodes?: string[]; edges?: string[] } }; result: ImportCommitResult }
+  'imports.commit': { params: { spaceId: string; batchId: string; selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }; allowPartial?: boolean }; result: ImportCommitResult }
   'imports.undo': { params: { spaceId: string; batchId: string }; result: { ok: true } }
   'files.upload': { params: { spaceId: string; name: string; mime: string; base64: string; kind?: string }; result: FileInfo }
   'ai.status': { params: Record<string, never>; result: LlmStatus }
+  'ai.budget': { params: Record<string, never>; result: AiBudgetInfo }
   'ai.jobs': { params: { spaceId: string }; result: AIJob[] }
   'backup.export': { params: { spaceId: string }; result: unknown }
 }

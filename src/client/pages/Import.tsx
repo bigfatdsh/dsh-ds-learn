@@ -1,7 +1,8 @@
 import React from 'react'
 import { MAX_IMPORT_FILE_BYTES } from '../../shared/types.ts'
 import type {
-  ImportBatch, ImportCommitResult, ImportJobState, ImportPreview, ImportProposalEdge, ImportProposalNode, ImportProposalQuestion,
+  AiBudgetInfo, ImportBatch, ImportCommitResult, ImportJobState, ImportPreview, ImportProposalEdge,
+  ImportProposalNode, ImportProposalQuestion,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
@@ -11,6 +12,13 @@ import {
   Badge, Button, Card, EmptyState, IconButton, InlineNotice, Modal, PageHeader, SectionHeader, Spinner, cx,
 } from '../ui.tsx'
 import importCss from './import.css'
+import {
+  budgetGuidance, budgetSummary, canApplyBatchAsyncResult, canNormalConfirm, canPartialConfirm, canRetry,
+  chunkFailureLocation, effectiveBatchStatus, isActiveBatch, isActiveImportStatus, isTrackedImportBatch,
+  mergeFirstPageBatches, MAX_EMPTY_IMPORT_PAGES, mergeImportBatches, mergeImportPage,
+  nextBatchMutationVersion, orderedChunkFailures, partialCoverageSummary, previewCoverageInfo,
+  shouldContinueImportPaging, statusMeta, upsertImportBatch,
+} from './import-state.ts'
 
 type ImportTab = 'file' | 'text' | 'link'
 type BadgeTone = NonNullable<React.ComponentProps<typeof Badge>['tone']>
@@ -64,28 +72,19 @@ const SOURCE_KIND_META: Record<string, { label: string; icon: IconName }> = {
   text: { label: '粘贴文本', icon: 'edit' },
 }
 
-const BATCH_STATUS_META: Record<string, { label: string; tone: BadgeTone; icon: IconName }> = {
-  queued: { label: '排队中', tone: 'info', icon: 'clock' },
-  analyzing: { label: 'AI 分析中', tone: 'ai', icon: 'sparkles' },
-  answering: { label: 'AI 补答校验中', tone: 'ai', icon: 'sparkles' },
-  preview_ready: { label: '预览 · 未确认', tone: 'warning', icon: 'clock' },
-  paused: { label: '已暂停', tone: 'warning', icon: 'clock' },
-  cancelled: { label: '已取消', tone: 'neutral', icon: 'close' },
-  preview: { label: '预览 · 未确认', tone: 'warning', icon: 'clock' },
-  committed: { label: '已导入', tone: 'success', icon: 'check' },
-  undone: { label: '已撤销', tone: 'neutral', icon: 'undo' },
-  failed: { label: '解析失败', tone: 'error', icon: 'alert' },
-}
-
-type BatchControlAction = 'pause' | 'resume' | 'retry'
-
-function previewHasNoAnalyzedChunks(preview: ImportPreview): boolean {
-  return preview.coverage?.analyzedChunks === 0
-}
+type BatchControlAction = 'pause' | 'resume' | 'retry' | 'cancel'
+type LoadBatchesMode = 'initial' | 'manual' | 'poll'
+const IMPORT_PAGE_SIZE = 20
 
 function errorText(error: unknown, fallback: string): string {
   const message = (error as { message?: unknown } | null | undefined)?.message
   return typeof message === 'string' && message.trim() ? message : fallback
+}
+
+function importControlErrorText(error: unknown, fallback: string): string {
+  const code = (error as { code?: unknown } | null | undefined)?.code
+  if (code === 'IMPORT_BUSY') return '上一轮任务仍在收尾，请稍后重试；已刷新任务状态。'
+  return errorText(error, fallback)
 }
 
 function formatBytes(bytes: number): string {
@@ -156,7 +155,7 @@ function answerSourceMeta(source: ImportProposalQuestion['answerSource']): { lab
   if (source === 'ai_conflict') return { label: 'AI 补答 · 冲突', tone: 'error', icon: 'alert', title: '两次独立 AI 解答不一致；没有写入答案，不用于自动判分，请人工复核。' }
   if (source === 'material_matched') return { label: '文件答案区 · 已匹配', tone: 'success', icon: 'link', title: '按题号/章节自动匹配同一份文件答案区的条目，并已通过题型格式校验。' }
   if (source === 'knowledge_matched') return { label: '知识库匹配', tone: 'success', icon: 'book', title: '从已有知识库检索并确认是同一道题的答案，附原文出处。' }
-  if (source === 'missing') return { label: '缺答案', tone: 'warning', icon: 'edit', title: '材料没有提供答案，等待 AI 补答或人工补充。' }
+  if (source === 'missing') return { label: '缺答案', tone: 'warning', icon: 'edit', title: '材料没有提供答案。当前题目优先关键路径不会自动双解补答，可人工补充或后续再处理。' }
   if (source === 'material') return { label: '材料答案', tone: 'neutral', icon: 'file', title: '答案来自导入材料原文，AI 不会覆盖它。' }
   if (source === 'manual') return { label: '人工答案', tone: 'neutral', icon: 'edit', title: '答案由人工编辑填写。' }
   return null
@@ -182,6 +181,18 @@ function selectionFromPreview(preview: ImportPreview): PreviewSelection {
     nodes: new Set(preview.nodes.filter(item => item.selected !== false).map(item => item.key)),
     edges: new Set(preview.edges.filter(item => item.selected !== false).map(item => item.key)),
   }
+}
+
+function effectiveSelectionFromPreview(preview: ImportPreview, selection: PreviewSelection): {
+  questionKeys: string[]; nodeKeys: string[]; edgeKeys: string[]
+} {
+  const questionKeys = preview.questions.filter(item => selection.questions.has(item.key)).map(item => item.key)
+  const nodeKeys = preview.nodes.filter(item => selection.nodes.has(item.key)).map(item => item.key)
+  const selectedNodeKeys = new Set(nodeKeys)
+  const edgeKeys = preview.edges
+    .filter(item => selection.edges.has(item.key) && selectedNodeKeys.has(item.fromKey) && selectedNodeKeys.has(item.toKey))
+    .map(item => item.key)
+  return { questionKeys, nodeKeys, edgeKeys }
 }
 
 function SelectAllCheck({ total, selected, label, onChange }: {
@@ -212,19 +223,23 @@ function PrefixBadge({ children, tone = 'info' }: { children: React.ReactNode; t
   return <Badge tone={tone}>{children}</Badge>
 }
 
-function PreviewBody({ preview, selection, onChange }: {
+function PreviewBody({ preview, selection, onChange, batch }: {
   preview: ImportPreview
   selection: PreviewSelection
   onChange: (next: PreviewSelection) => void
+  batch?: ImportBatch | null
 }) {
   const engine = engineMeta(preview.engine)
   const kind = sourceKindMeta(preview.sourceKind)
   const qTotal = preview.questions.length
   const nTotal = preview.nodes.length
   const eTotal = preview.edges.length
-  const coverage = preview.coverage
-  const failedChunks = coverage?.failedChunks?.length ?? 0
-  const noAnalyzedChunks = previewHasNoAnalyzedChunks(preview)
+  const effectiveStatus = batch ? effectiveBatchStatus(batch) : null
+  const stateMeta = effectiveStatus ? statusMeta(effectiveStatus) : null
+  const coverage = previewCoverageInfo(preview, batch)
+  const normalConfirm = canNormalConfirm(preview, batch)
+  const blockedOrFailed = effectiveStatus === 'failed' || effectiveStatus === 'blocked'
+  const noAnalyzedChunks = coverage.known && coverage.analyzed === 0
   const nodeTitles = new Map<string, string>(preview.nodes.map(node => [node.key, node.title || node.key] as [string, string]))
 
   const withGroup = (group: keyof PreviewSelection, value: Set<string>): PreviewSelection => {
@@ -247,11 +262,12 @@ function PreviewBody({ preview, selection, onChange }: {
       <div className="dsl-import-preview-summary">
         <div className="dsl-import-preview-badges">
           <Badge tone="info" icon={kind.icon}>{kind.label}</Badge>
+          {stateMeta ? <Badge tone={stateMeta.tone} icon={stateMeta.icon}>{stateMeta.label}</Badge> : null}
           <Badge tone={engine.tone} icon={engine.icon} title={engine.title}>{engine.label}</Badge>
-          {coverage && coverage.totalChunks > 0 ? (
-            <Badge tone={failedChunks > 0 ? 'warning' : 'ai'} icon="layers"
+          {coverage.known ? (
+            <Badge tone={coverage.failed > 0 ? 'warning' : 'ai'} icon="layers"
               title="整份材料被分成多块后逐块交给 AI 分析；未分析块不会用本地规则猜测。">
-              已分析 {coverage.analyzedChunks}/{coverage.totalChunks} 块{failedChunks > 0 ? ` · 失败 ${failedChunks} 块` : ''}
+              已分析 {coverage.analyzed}/{coverage.total} 块{coverage.failed > 0 ? ` · 未完成 ${coverage.failed} 块` : ''}
             </Badge>
           ) : null}
         </div>
@@ -272,22 +288,36 @@ function PreviewBody({ preview, selection, onChange }: {
           {preview.summary || `识别 ${qTotal} 道题、${nTotal} 个知识点、${eTotal} 条关系。`}
         </p>
         <p className="dsl-import-preview-tip">
-          {noAnalyzedChunks
-            ? `当前没有可导入内容：0/${coverage?.totalChunks ?? 0} 个资料块完成分析，不能确认导入。${failedChunks > 0 ? '请重试失败块，待 AI 完成分析后再核对并确认。' : '请关闭后重新导入资料。'}`
-            : '核对下面的识别结果，取消勾选不想导入的条目。确认前不会写入题库或知识库；确认时会原子保存完整资料、所选题目、知识点和关系；关闭弹窗后可用页面上的「继续核对」回来。'}
+          {blockedOrFailed
+            ? '当前批次未完整完成，不能确认导入。请先按页面提示等待额度重置、重试失败块或重新导入。'
+            : noAnalyzedChunks
+              ? '当前没有已完成的分析块，不能确认导入。请关闭后重试失败块或重新导入资料。'
+              : normalConfirm
+                ? '核对下面的识别结果，取消勾选不想导入的条目。确认前不会写入题库或知识库；确认时会原子保存完整资料、所选题目、知识点和关系；关闭弹窗后可用页面上的「继续核对」回来。'
+                : coverage.known
+                  ? `当前预览不完整：${partialCoverageSummary(coverage)}。默认不能直接确认；如确需保留已完成内容，请在底部勾选“仅导入已完成部分”。未完成部分不会导入，也不会用本地规则补全。`
+                  : '当前旧记录缺少完整的资料块覆盖信息，默认不能直接确认；如确需保留现有内容，请在底部勾选“仅导入已完成部分”。'}
         </p>
       </div>
 
-      {noAnalyzedChunks ? (
+      {blockedOrFailed ? (
+        <InlineNotice tone="error" icon="alert">
+          <strong>{effectiveStatus === 'blocked' ? '导入被额度或预算阻断：' : '解析失败或未完成：'}</strong>
+          {coverage.known ? `已分析 ${coverage.analyzed}/${coverage.total} 块，未完成 ${coverage.failed} 块。` : ''}
+          当前结果不能确认导入；请查看最近导入卡片中的失败原因，并重试或重新导入。
+        </InlineNotice>
+      ) : noAnalyzedChunks ? (
         <InlineNotice tone="error" icon="alert">
           <strong>没有可导入内容：</strong>
-          {`已分析 ${coverage?.analyzedChunks ?? 0}/${coverage?.totalChunks ?? 0} 块${failedChunks > 0 ? `，失败 ${failedChunks} 块。` : '。'}`}
-          {failedChunks > 0 ? '请重试失败块，待 AI 完成分析后再确认导入。' : '请关闭后重新导入资料。'}
+          {`已分析 ${coverage.analyzed}/${coverage.total} 块${coverage.failed > 0 ? `，未完成 ${coverage.failed} 块。` : '。'}`}
+          {coverage.failed > 0 ? '请重试失败块，待 AI 完成分析后再确认导入。' : '请关闭后重新导入资料。'}
         </InlineNotice>
-      ) : failedChunks > 0 ? (
+      ) : !normalConfirm ? (
         <InlineNotice tone="warn" icon="alert">
-          <strong>部分资料块分析失败：</strong>
-          {`已分析 ${coverage?.analyzedChunks ?? 0}/${coverage?.totalChunks ?? 0} 块，失败 ${failedChunks} 块。当前预览仅包含已分析内容；未分析部分不会导入，也不会用本地规则补全。`}
+          <strong>当前识别结果不完整：</strong>
+          {coverage.known
+            ? `${partialCoverageSummary(coverage)}。当前预览仅包含已完成内容；未完成部分不会导入，也不会用本地规则补全。`
+            : '这条旧记录没有提供完整的资料块覆盖信息。当前预览只能作为部分结果核对，未完成部分不会导入，也不会用本地规则补全。'}
         </InlineNotice>
       ) : null}
 
@@ -543,27 +573,49 @@ function EdgePick({ edge, fromTitle, toTitle, checked, onToggle }: {
   )
 }
 
-function BatchRow({ batch, onUndo, onOpenReady, onControl, controlAction }: {
-  batch: ImportBatch; onUndo: (batch: ImportBatch) => void
+function BatchRow({ batch, budget, onUndo, onOpenReady, onControl, onOpenSettings, controlAction }: {
+  batch: ImportBatch; budget: AiBudgetInfo | null; onUndo: (batch: ImportBatch) => void
   onOpenReady?: (batch: ImportBatch) => void
   onControl?: (batch: ImportBatch, action: BatchControlAction) => void
+  onOpenSettings: () => void
   controlAction?: BatchControlAction | null
 }) {
   const kind = sourceKindMeta(batch.sourceKind)
-  const status = BATCH_STATUS_META[batch.status] ?? { label: batch.status || '未知状态', tone: 'neutral' as BadgeTone, icon: 'info' as IconName }
+  const effectiveStatus = effectiveBatchStatus(batch)
+  const status = statusMeta(effectiveStatus)
   const counts = batch.counts
-  const failedChunks = batch.progress?.failedChunks?.length ?? 0
-  const isFailed = batch.status === 'failed'
-  const isPartialPreview = (batch.status === 'preview_ready' || batch.status === 'preview') && failedChunks > 0
-  const canRetry = onControl !== undefined && (isFailed || isPartialPreview)
-  const retrying = controlAction === 'retry'
+  const progress = batch.progress
+  const failures = orderedChunkFailures(batch)
+  const analyzedChunks = progress?.analyzedChunks ?? 0
+  const totalChunks = progress?.totalChunks ?? 0
+  const isFailed = effectiveStatus === 'failed'
+  const isBlocked = effectiveStatus === 'blocked'
+  const isPartial = effectiveStatus === 'partial'
+  const isAttention = status.attention
+  const isRunning = isActiveImportStatus(effectiveStatus)
+  const isPaused = effectiveStatus === 'paused'
+  const retry = canRetry(batch, budget)
+  const budgetAtZero = budget !== null && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)
+  const showRetryButton = onControl !== undefined && (isAttention ? batch.retryable === true : isRunning)
   const controlling = controlAction !== undefined && controlAction !== null
   const summaryText = batch.summary?.trim()
   const error = batch.error?.trim()
-  const failureText = error || summaryText || 'AI 未能完成资料分析，未生成可确认的导入内容。'
-  const progressMessage = batch.progress?.message || (isFailed ? '分析未完成' : isPartialPreview ? '部分资料块未完成分析' : '处理中…')
+  const attentionTitle = isFailed
+    ? '需要处理：解析失败'
+    : isBlocked
+      ? '需要处理：额度或预算阻断'
+      : '需要处理：部分完成'
+  const attentionMessage = isFailed
+    ? 'AI 未能完成资料分析，当前没有可确认的导入结果。请查看原因后重试可重试的失败块，或重新导入。'
+    : isBlocked
+      ? `AI 调用额度或预算不足，分析尚未完成。${progress?.callsUsed != null && progress?.budgetLimit != null ? `本次已调用 ${progress.callsUsed}/${progress.budgetLimit} 次 AI。` : ''}${totalChunks > 0 ? `已分析 ${analyzedChunks}/${totalChunks} 块。` : ''}`
+      : totalChunks > 0
+        ? Math.max(0, totalChunks - analyzedChunks) > 0
+          ? `已分析 ${analyzedChunks}/${totalChunks} 块，仍有 ${Math.max(0, totalChunks - analyzedChunks)} 块未完成。当前仅保留已完成内容，未完成部分不会自动补全。`
+          : `已分析 ${analyzedChunks}/${totalChunks} 块，但该批次尚未完成最终确认，当前仅保留已完成内容。`
+        : '当前识别结果不完整，部分资料未完成分析；未完成部分不会自动补全。'
   return (
-    <article className={cx('dsl-import-batch', `is-${batch.status}`)}>
+    <article className={cx('dsl-import-batch', `is-${effectiveStatus}`)}>
       <span className="dsl-import-batch-icon" aria-hidden="true"><Icon name={kind.icon} size={18} /></span>
       <div className="dsl-import-batch-main">
         <div className="dsl-import-batch-titleline">
@@ -571,34 +623,46 @@ function BatchRow({ batch, onUndo, onOpenReady, onControl, controlAction }: {
           <PrefixBadge>{kind.label}</PrefixBadge>
           <Badge tone={status.tone} icon={status.icon}>{status.label}</Badge>
         </div>
-        {isFailed ? (
-          <div className="dsl-import-batch-failure" role="alert">
+        {isAttention ? (
+          <div className={cx('dsl-import-batch-attention', `is-${effectiveStatus}`)} role="alert">
             <Icon name="alert" size={15} />
-            <div className="dsl-import-batch-failure-body">
-              <strong>解析失败，没有生成可确认的导入结果</strong>
-              <p>{failureText}</p>
-              {error && summaryText && error !== summaryText ? <p className="dsl-import-batch-failure-summary">摘要：{summaryText}</p> : null}
+            <div className="dsl-import-batch-attention-body">
+              <strong>{attentionTitle}</strong>
+              <p>{attentionMessage}</p>
+              {error ? <p className="dsl-import-batch-failure-summary">{error}</p> : null}
+              {failures.length > 0 ? (
+                <details className="dsl-import-batch-failures">
+                  <summary>查看 {failures.length} 个未完成块的错误详情</summary>
+                  <ul>
+                    {failures.map(failure => (
+                      <li key={failure.index}>
+                        <span className="dsl-import-failure-location">{chunkFailureLocation(batch, failure.index)}</span>
+                        {failure.code ? <code className="dsl-import-failure-code">{failure.code}</code> : null}
+                        <span className="dsl-import-failure-message">{failure.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ) : null}
             </div>
           </div>
         ) : (
           <p className="dsl-import-batch-summary">{summaryText || '（没有摘要）'}</p>
         )}
-        {batch.progress && (!counts || isFailed || isPartialPreview) ? (
+        {progress && (!counts || isAttention || isRunning) ? (
           <div className="dsl-import-batch-progress">
-            <span>{progressMessage}</span>
-            <span>已分析 {batch.progress.analyzedChunks}/{batch.progress.totalChunks} 块</span>
-            {failedChunks > 0 || isFailed ? (
-              <span className={isFailed || isPartialPreview ? 'dsl-import-batch-progress-failed' : undefined}>失败 {failedChunks} 块</span>
+            {progress.message && !isAttention ? <span>{progress.message}</span> : null}
+            <span>已分析 {analyzedChunks}/{totalChunks} 块</span>
+            {failures.length > 0 ? (
+              <span className={isAttention ? 'dsl-import-batch-progress-failed' : undefined}>未完成 {failures.length} 块</span>
             ) : null}
-            {batch.progress.matchedFile ? <span>文件答案区匹配 {batch.progress.matchedFile} 题</span> : null}
-            {batch.progress.matchedKnowledge ? <span>知识库匹配 {batch.progress.matchedKnowledge} 题</span> : null}
-            {batch.progress.answered ? <span>AI 补答 {batch.progress.answered} 题</span> : null}
-          </div>
-        ) : null}
-        {isPartialPreview ? (
-          <div className="dsl-import-batch-warning" role="status">
-            <Icon name="alert" size={14} />
-            <span>{`当前预览仅包含已分析内容；有 ${failedChunks} 块分析失败，未分析部分不会导入，也不会用本地规则补全。可先查看预览，或重试失败块。`}</span>
+            {progress.budgetBlocked && progress.callsUsed != null && progress.budgetLimit != null ? (
+              <span>本次 AI {progress.callsUsed}/{progress.budgetLimit} 次</span>
+            ) : null}
+            {progress.retryCount ? <span>已重试 {progress.retryCount} 次</span> : null}
+            {progress.matchedFile ? <span>文件答案区匹配 {progress.matchedFile} 题</span> : null}
+            {progress.matchedKnowledge ? <span>知识库匹配 {progress.matchedKnowledge} 题</span> : null}
+            {progress.answered ? <span>AI 补答 {progress.answered} 题</span> : null}
           </div>
         ) : null}
         <div className="dsl-import-batch-meta">
@@ -616,29 +680,55 @@ function BatchRow({ batch, onUndo, onOpenReady, onControl, controlAction }: {
         </div>
       </div>
       <div className="dsl-import-batch-action">
-        {onControl && ['queued', 'analyzing', 'answering'].includes(batch.status) ? (
+        {onControl && isRunning ? (
           <Button variant="ghost" size="sm" icon="pause" loading={controlAction === 'pause'} disabled={controlling && controlAction !== 'pause'} onClick={() => onControl(batch, 'pause')}>暂停</Button>
         ) : null}
-        {onControl && batch.status === 'paused' ? (
+        {onControl && isPaused ? (
           <Button variant="ghost" size="sm" icon="play" loading={controlAction === 'resume'} disabled={controlling && controlAction !== 'resume'} onClick={() => onControl(batch, 'resume')}>继续</Button>
         ) : null}
-        {onOpenReady && (batch.status === 'preview_ready' || batch.status === 'preview') ? (
-          <Button variant="secondary" size="sm" icon="eye" disabled={controlling} onClick={() => onOpenReady(batch)}>查看预览</Button>
+        {onOpenReady && (effectiveStatus === 'preview_ready' || effectiveStatus === 'preview' || isAttention) ? (
+          <Button variant="secondary" size="sm" icon="eye" disabled={controlling} onClick={() => onOpenReady(batch)}>{isAttention ? '查看结果' : '查看预览'}</Button>
         ) : null}
-        {canRetry ? (
+        {budgetAtZero && isAttention ? (
           <Button
-            variant="primary"
+            variant={retry.allowed && showRetryButton ? 'secondary' : 'primary'}
+            size="sm"
+            icon="settings"
+            onClick={onOpenSettings}
+          >
+            去设置
+          </Button>
+        ) : null}
+        {showRetryButton ? (
+          <Button
+            variant={retry.allowed ? 'primary' : 'secondary'}
             size="sm"
             icon="refresh"
-            loading={retrying}
-            disabled={controlling && !retrying}
+            loading={controlAction === 'retry'}
+            disabled={!retry.allowed || (controlling && controlAction !== 'retry')}
+            title={!retry.allowed ? retry.reason : undefined}
             onClick={() => onControl?.(batch, 'retry')}
           >
             重试失败块
           </Button>
         ) : null}
-        {batch.status === 'committed' ? (
+        {effectiveStatus === 'committed' ? (
           <Button variant="secondary" size="sm" icon="undo" onClick={() => onUndo(batch)}>撤销</Button>
+        ) : null}
+        {onControl && (isRunning || isPaused) ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="close"
+            loading={controlAction === 'cancel'}
+            disabled={controlling && controlAction !== 'cancel'}
+            onClick={() => onControl(batch, 'cancel')}
+          >
+            取消
+          </Button>
+        ) : null}
+        {(isAttention || isRunning) && !retry.allowed ? (
+          <p className="dsl-import-batch-reason">{retry.reason}</p>
         ) : null}
       </div>
     </article>
@@ -659,19 +749,31 @@ export function ImportPage() {
   const [busy, setBusy] = React.useState<ImportTab | null>(null)
   const [busyLabel, setBusyLabel] = React.useState('')
   const [jobState, setJobState] = React.useState<ImportJobState | null>(null)
-  const [jobActionBusy, setJobActionBusy] = React.useState(false)
 
   const [preview, setPreview] = React.useState<ImportPreview | null>(null)
+  const [previewBatch, setPreviewBatch] = React.useState<ImportBatch | null>(null)
   const [previewOpen, setPreviewOpen] = React.useState(false)
   const [selection, setSelection] = React.useState<PreviewSelection>(() => emptySelection())
+  const [allowPartialImport, setAllowPartialImport] = React.useState(false)
   const [committing, setCommitting] = React.useState(false)
   const [commitError, setCommitError] = React.useState<string | null>(null)
-  const [previewRetryBusy, setPreviewRetryBusy] = React.useState(false)
 
   const [batches, setBatches] = React.useState<ImportBatch[]>([])
+  const [batchesTotal, setBatchesTotal] = React.useState(0)
+  const [hasMoreBatches, setHasMoreBatches] = React.useState(false)
+  const [nextCursor, setNextCursor] = React.useState<string | undefined>(undefined)
   const [batchesLoading, setBatchesLoading] = React.useState(true)
+  const [batchesRefreshing, setBatchesRefreshing] = React.useState(false)
+  const [loadingMore, setLoadingMore] = React.useState(false)
   const [batchesError, setBatchesError] = React.useState<string | null>(null)
-  const [batchControlBusy, setBatchControlBusy] = React.useState<{ batchId: string; action: BatchControlAction } | null>(null)
+  const [loadMoreError, setLoadMoreError] = React.useState<string | null>(null)
+  const [pollTick, setPollTick] = React.useState(0)
+  const [pollFailures, setPollFailures] = React.useState(0)
+  const [batchControlBusy, setBatchControlBusy] = React.useState<Record<string, BatchControlAction>>({})
+
+  const [budget, setBudget] = React.useState<AiBudgetInfo | null>(null)
+  const [budgetLoading, setBudgetLoading] = React.useState(true)
+  const [budgetError, setBudgetError] = React.useState<string | null>(null)
 
   const [undoTarget, setUndoTarget] = React.useState<ImportBatch | null>(null)
   const [undoError, setUndoError] = React.useState<string | null>(null)
@@ -685,12 +787,35 @@ export function ImportPage() {
   const spaceIdRef = React.useRef(activeSpace.id)
   const previewSeqRef = React.useRef(0)
   const listSeqRef = React.useRef(0)
+  const moreSeqRef = React.useRef(0)
+  const budgetSeqRef = React.useRef(0)
+  const controlLocksRef = React.useRef<Set<string>>(new Set())
+  const previewLoadLocksRef = React.useRef<Set<string>>(new Set())
+  const jobsPollSeqRef = React.useRef(0)
+  const pollRunningRef = React.useRef(false)
+  const batchMutationVersionRef = React.useRef<Map<string, number>>(new Map())
+  const batchesRef = React.useRef<ImportBatch[]>(batches)
+  const hasMoreBatchesRef = React.useRef(hasMoreBatches)
+  const nextCursorRef = React.useRef<string | undefined>(nextCursor)
+  const previewRef = React.useRef<ImportPreview | null>(preview)
+  const previewOpenRef = React.useRef(previewOpen)
   spaceIdRef.current = activeSpace.id
+  batchesRef.current = batches
+  hasMoreBatchesRef.current = hasMoreBatches
+  nextCursorRef.current = nextCursor
+  previewRef.current = preview
+  previewOpenRef.current = previewOpen
 
   // Switching learning space: drop every transient UI state so nothing from the previous space leaks in.
   React.useEffect(() => {
     previewSeqRef.current += 1
     listSeqRef.current += 1
+    moreSeqRef.current += 1
+    budgetSeqRef.current += 1
+    controlLocksRef.current.clear()
+    previewLoadLocksRef.current.clear()
+    jobsPollSeqRef.current += 1
+    batchMutationVersionRef.current.clear()
     setDragOver(false)
     setEntryError(null)
     setEntryNotice(null)
@@ -699,115 +824,357 @@ export function ImportPage() {
     setLink('')
     setBusy(null)
     setBusyLabel('')
+    setJobState(null)
     setPreview(null)
+    setPreviewBatch(null)
     setPreviewOpen(false)
     setSelection(emptySelection())
+    setAllowPartialImport(false)
     setCommitError(null)
     setCommitting(false)
-    setPreviewRetryBusy(false)
-    setBatchControlBusy(null)
+    setBatchControlBusy({})
     setUndoTarget(null)
     setUndoError(null)
     setUndoing(false)
     setLastResult(null)
     setBatches([])
+    setBatchesTotal(0)
+    setHasMoreBatches(false)
+    setNextCursor(undefined)
     setBatchesError(null)
+    setLoadMoreError(null)
     setBatchesLoading(true)
+    setBatchesRefreshing(false)
+    setLoadingMore(false)
+    setPollFailures(0)
+    setPollTick(0)
+    setBudget(null)
+    setBudgetError(null)
+    setBudgetLoading(true)
   }, [activeSpace.id])
 
-  const loadBatches = React.useCallback(async () => {
-    const seq = ++listSeqRef.current
-    setBatchesLoading(true)
-    setBatchesError(null)
+  const loadBudget = React.useCallback(async (quiet = false) => {
+    const seq = ++budgetSeqRef.current
+    if (!quiet) setBudgetLoading(true)
+    if (!quiet) setBudgetError(null)
     try {
-      const list = await api.listImports(activeSpace.id)
-      if (seq !== listSeqRef.current) return
-      setBatches(Array.isArray(list) ? list : [])
+      const next = await api.getAiBudget()
+      if (seq !== budgetSeqRef.current) return
+      setBudget(next)
+      setBudgetError(null)
     } catch (error) {
-      if (seq !== listSeqRef.current) return
-      setBatchesError(errorText(error, '加载导入记录失败，请重试。'))
+      if (seq !== budgetSeqRef.current) return
+      setBudget(null)
+      setBudgetError(errorText(error, '读取今日 AI 额度失败，请稍后重试。'))
     } finally {
-      if (seq === listSeqRef.current) setBatchesLoading(false)
+      if (seq === budgetSeqRef.current) setBudgetLoading(false)
+    }
+  }, [])
+
+  const batchVersion = (batchId: string): number => batchMutationVersionRef.current.get(batchId) ?? 0
+
+  const bumpBatchVersion = (batchId: string): number => {
+    const next = nextBatchMutationVersion(batchVersion(batchId))
+    batchMutationVersionRef.current.set(batchId, next)
+    return next
+  }
+
+  const applyLocalBatchUpdate = (batch: ImportBatch, prependNew = true) => {
+    if (batch.spaceId !== spaceIdRef.current) return
+    bumpBatchVersion(batch.id)
+    jobsPollSeqRef.current += 1
+    const current = batchesRef.current
+    const existed = current.some(item => item.id === batch.id)
+    const next = upsertImportBatch(current, batch, prependNew)
+    batchesRef.current = next
+    setBatches(next)
+    if (!existed) setBatchesTotal(total => total + 1)
+  }
+
+  const loadBatches = React.useCallback(async (mode: LoadBatchesMode = 'manual') => {
+    const requestSpaceId = activeSpace.id
+    const seq = ++listSeqRef.current
+    if (mode !== 'poll') {
+      moreSeqRef.current += 1
+      setLoadingMore(false)
+      setLoadMoreError(null)
+    }
+    if (mode === 'initial') setBatchesLoading(true)
+    setBatchesRefreshing(true)
+    if (mode !== 'poll') setBatchesError(null)
+    try {
+      const page = await api.listImportsPage(requestSpaceId, { limit: IMPORT_PAGE_SIZE })
+      if (seq !== listSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      const incoming = Array.isArray(page.items) ? page.items : []
+      const total = Number.isFinite(page.total) ? Math.max(0, page.total) : incoming.length
+      const previous = batchesRef.current
+      const preserveExisting = mode === 'poll' && previous.length > 0
+      const incomingIds = new Set(incoming.map(batch => batch.id))
+      const preservedTracked = mode === 'poll'
+        ? []
+        : previous.filter(batch => isTrackedImportBatch(batch) && !incomingIds.has(batch.id))
+      const merged = preserveExisting
+        ? mergeFirstPageBatches(previous, incoming)
+        : [...incoming, ...preservedTracked]
+
+      setBatches(merged)
+      batchesRef.current = merged
+      setBatchesTotal(Math.max(total, merged.length))
+      if (preserveExisting) {
+        const complete = merged.length >= total
+        const oldCursor = nextCursorRef.current
+        const hadMore = hasMoreBatchesRef.current && Boolean(oldCursor)
+        const canMore = !complete && (hadMore || Boolean(page.hasMore && page.nextCursor))
+        const cursor = hadMore && oldCursor ? oldCursor : page.nextCursor
+        setHasMoreBatches(canMore)
+        setNextCursor(canMore ? cursor : undefined)
+        hasMoreBatchesRef.current = canMore
+        nextCursorRef.current = canMore ? cursor : undefined
+      } else {
+        const canMore = Boolean(page.hasMore && page.nextCursor)
+        setHasMoreBatches(canMore)
+        setNextCursor(page.nextCursor)
+        hasMoreBatchesRef.current = canMore
+        nextCursorRef.current = page.nextCursor
+      }
+      setBatchesError(null)
+      setPollFailures(0)
+    } catch (error) {
+      if (seq !== listSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      setBatchesError(errorText(error, '加载导入记录失败，请重试。'))
+      setPollFailures(count => count + 1)
+    } finally {
+      if (seq === listSeqRef.current && spaceIdRef.current === requestSpaceId) {
+        setBatchesLoading(false)
+        setBatchesRefreshing(false)
+      }
     }
   }, [activeSpace.id])
 
-  React.useEffect(() => { void loadBatches() }, [loadBatches, refreshKey])
+  const refreshTrackedBatches = async (requestSpaceId: string, seq: number): Promise<void> => {
+    const targets = batchesRef.current.filter(isTrackedImportBatch)
+    if (targets.length === 0) return
+    const results = await Promise.allSettled(targets.map(async batch => ({
+      batchId: batch.id,
+      state: await api.getImportJob(requestSpaceId, batch.id),
+    })))
+    if (spaceIdRef.current !== requestSpaceId || seq !== jobsPollSeqRef.current) return
+    const updates: ImportBatch[] = []
+    for (const result of results) {
+      if (result.status !== 'fulfilled') continue
+      const { batchId, state } = result.value
+      if (state.job?.id === batchId && state.job.spaceId === requestSpaceId) updates.push(state.job)
+    }
+    if (updates.length === 0) return
+    for (const update of updates) bumpBatchVersion(update.id)
+    const merged = mergeImportBatches(batchesRef.current, updates)
+    batchesRef.current = merged
+    setBatches(merged)
+  }
+
+  const pollBatches = async (): Promise<void> => {
+    const requestSpaceId = spaceIdRef.current
+    const seqAtStart = listSeqRef.current
+    const jobsSeq = ++jobsPollSeqRef.current
+    await refreshTrackedBatches(requestSpaceId, jobsSeq)
+    if (spaceIdRef.current !== requestSpaceId) return
+    // A manual refresh or control-triggered list load took over while job polling was in flight.
+    if (listSeqRef.current !== seqAtStart) return
+    await loadBatches('poll')
+    if (spaceIdRef.current === requestSpaceId) void loadBudget(true)
+  }
+
+  const loadMoreBatches = async () => {
+    if (loadingMore || batchesLoading || !nextCursor || !hasMoreBatches) return
+    const requestSpaceId = spaceIdRef.current
+    let cursor: string | undefined = nextCursor
+    let emptyPages = 0
+    const seq = ++moreSeqRef.current
+    setLoadingMore(true)
+    setLoadMoreError(null)
+    try {
+      while (cursor) {
+        const page = await api.listImportsPage(requestSpaceId, { limit: IMPORT_PAGE_SIZE, cursor })
+        if (seq !== moreSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+        const { items: merged, added } = mergeImportPage(batchesRef.current, Array.isArray(page.items) ? page.items : [])
+        batchesRef.current = merged
+        setBatches(merged)
+        setBatchesTotal(Number.isFinite(page.total) ? Math.max(0, page.total) : batchesTotal)
+        const next = page.nextCursor
+        const canMore = Boolean(page.hasMore && next)
+        setNextCursor(next)
+        setHasMoreBatches(canMore)
+        nextCursorRef.current = next
+        hasMoreBatchesRef.current = canMore
+        if (!shouldContinueImportPaging(added, canMore, next)) break
+        emptyPages += 1
+        if (emptyPages >= MAX_EMPTY_IMPORT_PAGES) break
+        cursor = next
+      }
+    } catch (error) {
+      if (seq === moreSeqRef.current && spaceIdRef.current === requestSpaceId) {
+        setLoadMoreError(errorText(error, '加载更多导入记录失败，请重试。'))
+      }
+    } finally {
+      if (seq === moreSeqRef.current && spaceIdRef.current === requestSpaceId) setLoadingMore(false)
+    }
+  }
+
+  React.useEffect(() => { void loadBatches('initial') }, [loadBatches, refreshKey])
+  React.useEffect(() => { void loadBudget() }, [loadBudget, refreshKey, activeSpace.id])
+
+  const pollingRequired = batches.some(isTrackedImportBatch) || batchesError !== null
+  const hasRunningImports = batches.some(batch => isActiveImportStatus(batch.status) && !batch.paused)
+  const pollDelay = batchesError
+    ? Math.min(15000, 1500 * 2 ** Math.min(pollFailures, 3))
+    : hasRunningImports ? 1500 : 3000
+
+  React.useEffect(() => {
+    if (!pollingRequired || batchesLoading || batchesRefreshing || loadingMore || pollRunningRef.current) return
+    const timer = window.setTimeout(() => {
+      if (pollRunningRef.current) return
+      pollRunningRef.current = true
+      void pollBatches().finally(() => {
+        pollRunningRef.current = false
+        setPollTick(value => value + 1)
+      })
+    }, pollDelay)
+    return () => window.clearTimeout(timer)
+  }, [pollingRequired, pollDelay, batchesLoading, batchesRefreshing, loadingMore, pollTick, loadBatches, loadBudget])
 
   React.useEffect(() => {
     if (lastResult) resultRef.current?.focus({ preventScroll: true })
   }, [lastResult])
 
-  const openPreviewFrom = (next: ImportPreview) => {
+  const openPreviewFrom = (next: ImportPreview, sourceBatch: ImportBatch | null) => {
     setPreview(next)
+    setPreviewBatch(sourceBatch)
     setSelection(selectionFromPreview(next))
+    setAllowPartialImport(false)
     setCommitError(null)
     setPreviewOpen(true)
   }
 
   const openReadyBatch = async (batch: ImportBatch) => {
-    try {
-      const state = await api.getImportJob(activeSpace.id, batch.id)
-      if (state.preview) openPreviewFrom(state.preview)
-      else toast('这份预览还没有就绪，请稍后刷新。', 'info')
-    } catch (error) {
-      toast(errorText(error, '读取导入预览失败。'), 'error')
+    if (busy) {
+      toast('当前导入任务仍在处理，请等待完成，或先点“后台运行”。', 'info')
+      return
     }
+    if (previewLoadLocksRef.current.has(batch.id) || controlLocksRef.current.has(batch.id)) return
+    const requestSpaceId = spaceIdRef.current
+    const seq = ++previewSeqRef.current
+    const versionAtRequest = batchVersion(batch.id)
+    previewLoadLocksRef.current.add(batch.id)
+    try {
+      const state = await api.getImportJob(requestSpaceId, batch.id)
+      if (!canApplyBatchAsyncResult({
+        requestVersion: versionAtRequest, currentVersion: batchVersion(batch.id),
+        requestSeq: seq, currentSeq: previewSeqRef.current,
+        requestSpaceId, currentSpaceId: spaceIdRef.current,
+      })) return
+      applyLocalBatchUpdate(state.job, true)
+      if (state.preview) openPreviewFrom(state.preview, state.job)
+      else if (isActiveBatch(state.job) || state.job.paused || effectiveBatchStatus(state.job) === 'paused') toast('任务仍在进行，请稍后刷新。', 'info')
+      else toast('这份记录没有可查看的识别结果；请重试可重试的失败块，或重新导入。', 'info')
+    } catch (error) {
+      if (canApplyBatchAsyncResult({
+        requestVersion: versionAtRequest, currentVersion: batchVersion(batch.id),
+        requestSeq: seq, currentSeq: previewSeqRef.current,
+        requestSpaceId, currentSpaceId: spaceIdRef.current,
+      })) toast(errorText(error, '读取导入预览失败。'), 'error')
+    } finally {
+      previewLoadLocksRef.current.delete(batch.id)
+    }
+  }
+
+  const lockBatchControl = async (batchId: string, action: BatchControlAction, task: () => Promise<void>): Promise<void> => {
+    if (controlLocksRef.current.has(batchId)) return
+    controlLocksRef.current.add(batchId)
+    setBatchControlBusy(previous => ({ ...previous, [batchId]: action }))
+    try {
+      await task()
+    } finally {
+      controlLocksRef.current.delete(batchId)
+      setBatchControlBusy(previous => {
+        const next = { ...previous }
+        if (next[batchId] === action) delete next[batchId]
+        return next
+      })
+    }
+  }
+
+  const closePreviewAfterRetry = () => {
+    setPreviewOpen(false)
+    setPreview(null)
+    setPreviewBatch(null)
+    setSelection(emptySelection())
+    setAllowPartialImport(false)
+    setCommitError(null)
   }
 
   const controlBatchFromHistory = async (batch: ImportBatch, action: BatchControlAction) => {
-    if (batchControlBusy) return
+    if (controlLocksRef.current.has(batch.id)) return
     const requestSpaceId = spaceIdRef.current
-    setBatchControlBusy({ batchId: batch.id, action })
-    try {
-      await api.controlImportJob(requestSpaceId, batch.id, action)
-      if (spaceIdRef.current !== requestSpaceId) return
-      if (action === 'retry' && preview?.batchId === batch.id) {
-        setPreviewOpen(false)
-        setPreview(null)
-        setSelection(emptySelection())
-        setCommitError(null)
+    await lockBatchControl(batch.id, action, async () => {
+      if (action === 'retry') setLastResult(null)
+      try {
+        const next = await api.controlImportJob(requestSpaceId, batch.id, action)
+        if (spaceIdRef.current !== requestSpaceId) return
+        applyLocalBatchUpdate(next.job, false)
+        if (action === 'retry') {
+          if (!isActiveBatch(next.job)) {
+            toast(next.job.retryReason || next.job.error || '任务未接受重试，可能仍在收尾或当前不可重试。', 'info')
+          } else {
+            if (previewRef.current?.batchId === batch.id) closePreviewAfterRetry()
+            toast('已接受重试，正在重新分析资料。', 'info')
+          }
+        }
+        await loadBatches('poll')
+        void loadBudget(true)
+      } catch (error) {
+        if (spaceIdRef.current !== requestSpaceId) return
+        const fallback = action === 'retry' ? '重试失败块失败，请稍后再试。' : '操作导入任务失败。'
+        toast(importControlErrorText(error, fallback), 'error')
+        await loadBatches('poll')
+        void loadBudget(true)
       }
-      await loadBatches()
-    } catch (error) {
-      if (spaceIdRef.current === requestSpaceId) {
-        toast(errorText(error, action === 'retry' ? '重试失败块失败，请稍后再试。' : '操作导入任务失败。'), 'error')
-      }
-    } finally {
-      if (spaceIdRef.current === requestSpaceId) setBatchControlBusy(null)
-    }
+    })
   }
 
   const retryPreviewBatch = async () => {
-    if (!preview || previewRetryBusy) return
+    if (!preview || controlLocksRef.current.has(preview.batchId)) return
     const requestSpaceId = spaceIdRef.current
     const batchId = preview.batchId
-    setPreviewRetryBusy(true)
     setCommitError(null)
-    try {
-      await api.controlImportJob(requestSpaceId, batchId, 'retry')
-      if (spaceIdRef.current !== requestSpaceId) return
-      setPreviewOpen(false)
-      setPreview(null)
-      setSelection(emptySelection())
-      setCommitError(null)
-      toast('已开始重试失败块，可在“最近导入”查看进度。', 'info')
-      await loadBatches()
-    } catch (error) {
-      if (spaceIdRef.current === requestSpaceId) {
-        const message = errorText(error, '重试失败块失败，请稍后再试。')
-        if (previewOpen) setCommitError(message)
+    await lockBatchControl(batchId, 'retry', async () => {
+      setLastResult(null)
+      try {
+        const next = await api.controlImportJob(requestSpaceId, batchId, 'retry')
+        if (spaceIdRef.current !== requestSpaceId) return
+        applyLocalBatchUpdate(next.job, false)
+        const latestPreviewMatches = previewRef.current?.batchId === batchId
+        if (!isActiveBatch(next.job)) {
+          const message = next.job.retryReason || next.job.error || '任务未接受重试，可能仍在收尾或当前不可重试。'
+          if (latestPreviewMatches) setCommitError(message)
+          else toast(message, 'info')
+          await loadBatches('poll')
+          void loadBudget(true)
+          return
+        }
+        if (latestPreviewMatches) closePreviewAfterRetry()
+        toast('已接受重试，正在重新分析资料。', 'info')
+        await loadBatches('poll')
+        void loadBudget(true)
+      } catch (error) {
+        if (spaceIdRef.current !== requestSpaceId) return
+        const message = importControlErrorText(error, '重试失败块失败，请稍后再试。')
+        if (previewOpenRef.current && previewRef.current?.batchId === batchId) setCommitError(message)
         else toast(message, 'error')
+        await loadBatches('poll')
+        void loadBudget(true)
       }
-    } finally {
-      if (spaceIdRef.current === requestSpaceId) setPreviewRetryBusy(false)
-    }
+    })
   }
-
-  React.useEffect(() => {
-    if (!batches.some(b => ['queued', 'analyzing', 'answering'].includes(b.status))) return
-    const timer = window.setTimeout(() => { void loadBatches() }, 1500)
-    return () => window.clearTimeout(timer)
-  }, [batches, loadBatches])
 
   const changeTab = (next: ImportTab) => {
     if (busy && next !== tab) return
@@ -892,10 +1259,14 @@ export function ImportPage() {
 
   const applyJobState = (state: ImportJobState) => {
     setJobState(state)
+    applyLocalBatchUpdate(state.job, true)
     const p = state.job.progress
-    const fallback = state.job.status === 'paused' ? '导入已暂停，可继续'
+    const fallback = state.job.paused || state.job.status === 'paused' ? '导入已暂停，可继续'
       : state.job.status === 'analyzing' ? 'AI 正在分析资料块…'
-      : state.job.status === 'answering' ? 'AI 正在双解补答并校验…'
+      : state.job.status === 'answering' ? 'AI 正在处理导入任务…'
+      : state.job.status === 'partial' ? '部分资料块未完成分析'
+      : state.job.status === 'blocked' ? 'AI 额度或预算已阻断本次导入'
+      : state.job.status === 'failed' ? '导入任务失败'
       : state.job.status === 'queued' ? '正在排队…' : '正在处理导入任务…'
     setBusyLabel(p?.message || fallback)
   }
@@ -907,8 +1278,11 @@ export function ImportPage() {
     while (true) {
       if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return null
       const status = current.job.status
-      if (status === 'preview_ready' || status === 'preview') return current
-      if (status === 'failed' || status === 'cancelled') throw new Error(current.job.error || (status === 'cancelled' ? '导入已取消。' : '导入任务失败，请重试。'))
+      if (current.job.paused || status === 'paused') return current
+      if (status === 'preview_ready' || status === 'preview' || status === 'partial' || status === 'blocked') return current
+      if (status === 'failed' || status === 'cancelled') {
+        throw new Error(current.job.error || current.job.retryReason || (status === 'cancelled' ? '导入已取消。' : '导入任务失败，请重试。'))
+      }
       await new Promise(resolve => window.setTimeout(resolve, 700))
       try {
         const next = await api.getImportJob(requestSpaceId, current.job.id)
@@ -923,19 +1297,31 @@ export function ImportPage() {
     }
   }
 
-  const controlImportJob = async (action: 'pause' | 'resume' | 'retry') => {
-    if (!jobState || jobActionBusy) return
-    setJobActionBusy(true)
-    try {
-      const next = await api.controlImportJob(spaceIdRef.current, jobState.job.id, action)
-      applyJobState(next)
-    } catch (error) {
-      setEntryError(errorText(error, '操作导入任务失败。'))
-    } finally { setJobActionBusy(false) }
+  const controlImportJob = async (action: BatchControlAction) => {
+    if (!jobState || controlLocksRef.current.has(jobState.job.id)) return
+    const requestSpaceId = spaceIdRef.current
+    const jobId = jobState.job.id
+    await lockBatchControl(jobId, action, async () => {
+      try {
+        const next = await api.controlImportJob(requestSpaceId, jobId, action)
+        if (spaceIdRef.current !== requestSpaceId) return
+        applyJobState(next)
+        void loadBudget(true)
+      } catch (error) {
+        if (spaceIdRef.current === requestSpaceId) setEntryError(importControlErrorText(error, '操作导入任务失败。'))
+      } finally {
+        if (spaceIdRef.current === requestSpaceId) void loadBudget(true)
+      }
+    })
   }
 
   const startFilePreview = async () => {
     if (busy) return
+    setJobState(null)
+    if (budget && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)) {
+      setEntryError(budgetGuidance(budget))
+      return
+    }
     if (!file) {
       setEntryError('请先选择要导入的文件。')
       return
@@ -951,6 +1337,7 @@ export function ImportPage() {
     const requestSpaceId = spaceIdRef.current
     setEntryError(null)
     setEntryNotice(null)
+    setLastResult(null)
     setBusy('file')
     setBusyLabel('正在读取文件…')
     let base64: string
@@ -971,10 +1358,18 @@ export function ImportPage() {
       if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
       const finished = await waitForImportJob(requestSpaceId, started, seq)
       if (!finished) return
-      if (!finished.preview) throw new Error('导入任务没有返回预览结果。')
-      openPreviewFrom(finished.preview)
+      if (finished.job.paused || finished.job.status === 'paused') {
+        setEntryNotice('导入已暂停，可在“最近导入”继续任务，完成后查看结果。')
+        toast('导入已暂停，可在“最近导入”继续任务。', 'info')
+        return
+      }
+      if (!finished.preview) {
+        throw new Error(finished.job.error || finished.job.retryReason || (finished.job.status === 'blocked' ? '导入被 AI 额度或预算阻断，没有可查看的预览。' : '导入任务没有返回预览结果。'))
+      }
+      openPreviewFrom(finished.preview, finished.job)
     } catch (error) {
       if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
+        setLastResult(null)
         setEntryError(errorText(error, '文档解析失败，请重试。'))
       }
     } finally {
@@ -982,7 +1377,8 @@ export function ImportPage() {
         setBusy(null)
         setBusyLabel('')
         setJobState(null)
-        void loadBatches()
+        void loadBatches('poll')
+        void loadBudget(true)
       }
     }
   }
@@ -997,6 +1393,7 @@ export function ImportPage() {
     const requestSpaceId = spaceIdRef.current
     setEntryError(null)
     setEntryNotice(null)
+    setLastResult(null)
     setBusy(kind)
     setBusyLabel(label)
     setJobState(null)
@@ -1005,10 +1402,18 @@ export function ImportPage() {
       if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
       const finished = await waitForImportJob(requestSpaceId, started, seq)
       if (!finished) return
-      if (!finished.preview) throw new Error('导入任务没有返回预览结果。')
-      openPreviewFrom(finished.preview)
+      if (finished.job.paused || finished.job.status === 'paused') {
+        setEntryNotice('导入已暂停，可在“最近导入”继续任务，完成后查看结果。')
+        toast('导入已暂停，可在“最近导入”继续任务。', 'info')
+        return
+      }
+      if (!finished.preview) {
+        throw new Error(finished.job.error || finished.job.retryReason || (finished.job.status === 'blocked' ? '导入被 AI 额度或预算阻断，没有可查看的预览。' : '导入任务没有返回预览结果。'))
+      }
+      openPreviewFrom(finished.preview, finished.job)
     } catch (error) {
       if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
+        setLastResult(null)
         setEntryError(errorText(error, kind === 'link' ? '分享链接分析失败，请重试或改用粘贴正文。' : '解析失败，请重试。'))
       }
     } finally {
@@ -1016,13 +1421,18 @@ export function ImportPage() {
         setBusy(null)
         setBusyLabel('')
         setJobState(null)
-        void loadBatches()
+        void loadBatches('poll')
+        void loadBudget(true)
       }
     }
   }
 
   const startTextPreview = async () => {
     if (busy) return
+    if (budget && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)) {
+      setEntryError(budgetGuidance(budget))
+      return
+    }
     const value = text.trim()
     if (!value) {
       setEntryError('请先粘贴要解析的题目或笔记。')
@@ -1033,6 +1443,10 @@ export function ImportPage() {
 
   const startLinkPreview = async () => {
     if (busy) return
+    if (budget && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)) {
+      setEntryError(budgetGuidance(budget))
+      return
+    }
     const value = link.trim()
     if (!value) {
       setEntryError('请先输入分享链接。')
@@ -1049,24 +1463,29 @@ export function ImportPage() {
 
   // ── preview modal actions ─────────────────────────────────────────────────
   const closePreview = () => {
-    if (committing || previewRetryBusy) return
+    if (committing || (preview && batchControlBusy[preview.batchId])) return
     setPreviewOpen(false)
+    setAllowPartialImport(false)
     setCommitError(null)
   }
 
-  const selectedTotal = selection.questions.size + selection.nodes.size + selection.edges.size
-
   const confirmImport = async () => {
-    if (!preview || committing) return
-    if (previewHasNoAnalyzedChunks(preview)) {
-      setCommitError(`没有可导入内容：已分析 ${preview.coverage?.analyzedChunks ?? 0}/${preview.coverage?.totalChunks ?? 0} 块，不能确认导入。请关闭预览后重试失败块。`)
+    if (!preview || committing || batchControlBusy[preview.batchId]) return
+    const normalConfirm = canNormalConfirm(preview, previewBatch)
+    const partialConfirm = canPartialConfirm(preview, previewBatch)
+    if (!normalConfirm && !partialConfirm) {
+      const reason = previewBatch?.retryReason?.trim() || previewBatch?.error?.trim()
+        || '当前批次不完整或不可确认，请关闭后重试可重试的失败块或重新导入。'
+      setCommitError(`不能确认导入：${reason}`)
       return
     }
-    const questions = preview.questions.filter(item => selection.questions.has(item.key)).map(item => item.key)
-    const nodes = preview.nodes.filter(item => selection.nodes.has(item.key)).map(item => item.key)
-    const edges = preview.edges.filter(item => selection.edges.has(item.key)).map(item => item.key)
-    if (questions.length + nodes.length + edges.length === 0) {
-      setCommitError('至少选择 1 项后才能确认导入。')
+    if (partialConfirm && !allowPartialImport) {
+      setCommitError('当前识别结果不完整，请勾选“仅导入已完成部分”后再确认。')
+      return
+    }
+    const effective = effectiveSelectionFromPreview(preview, selection)
+    if (effective.questionKeys.length + effective.nodeKeys.length + effective.edgeKeys.length === 0) {
+      setCommitError('至少选择 1 项可导入内容（关系还需两端知识点都选中）后才能确认。')
       return
     }
     const requestSpaceId = spaceIdRef.current
@@ -1075,13 +1494,20 @@ export function ImportPage() {
     setCommitting(true)
     setCommitError(null)
     try {
-      const result = await api.commitImport(requestSpaceId, batchId, { questions, nodes, edges })
+      const result = await api.commitImport(requestSpaceId, batchId, {
+        questions: effective.questionKeys,
+        nodes: effective.nodeKeys,
+        edges: effective.edgeKeys,
+      }, partialConfirm)
       if (spaceIdRef.current !== requestSpaceId) return
+      bumpBatchVersion(batchId)
       const created = result.created ?? { questions: [], nodes: [], edges: [], duplicates: 0 }
       const duplicateText = created.duplicates > 0 ? `跳过 ${created.duplicates} 项重复` : '没有重复项'
       setPreviewOpen(false)
       setPreview(null)
+      setPreviewBatch(null)
       setSelection(emptySelection())
+      setAllowPartialImport(false)
       setLastResult(result)
       if (sourceKind === 'file') setFile(null)
       else if (sourceKind === 'share') setLink('')
@@ -1095,7 +1521,9 @@ export function ImportPage() {
           ? prev.map(item => (item.id === result.batch.id ? result.batch : item))
           : [result.batch, ...prev]
       ))
+      if (!batchesRef.current.some(item => item.id === result.batch.id)) setBatchesTotal(total => total + 1)
       invalidate()
+      void loadBudget(true)
     } catch (error) {
       if (spaceIdRef.current === requestSpaceId) {
         setCommitError(errorText(error, '确认导入失败，请重试。'))
@@ -1126,6 +1554,7 @@ export function ImportPage() {
     try {
       await api.undoImport(requestSpaceId, target.id)
       if (spaceIdRef.current !== requestSpaceId) return
+      bumpBatchVersion(target.id)
       setUndoTarget(null)
       setUndoError(null)
       setLastResult(prev => (prev && prev.batch.id === target.id ? null : prev))
@@ -1147,20 +1576,50 @@ export function ImportPage() {
   }
 
   const pendingPreview = preview && !previewOpen ? preview : null
-  const pendingPreviewBlocked = pendingPreview !== null && previewHasNoAnalyzedChunks(pendingPreview)
-  const pendingPreviewFailedChunks = pendingPreview?.coverage?.failedChunks?.length ?? 0
-  const previewBlocked = preview !== null && previewHasNoAnalyzedChunks(preview)
-  const previewFailedChunks = preview?.coverage?.failedChunks?.length ?? 0
+  const pendingCoverage = pendingPreview ? previewCoverageInfo(pendingPreview, previewBatch) : null
+  const pendingNormalConfirm = pendingPreview ? canNormalConfirm(pendingPreview, previewBatch) : false
+  const pendingPartialConfirm = pendingPreview ? canPartialConfirm(pendingPreview, previewBatch) : false
+  const pendingPreviewBlocked = pendingPreview !== null && !pendingNormalConfirm && !pendingPartialConfirm
+  const pendingRetry = previewBatch ? canRetry(previewBatch, budget) : null
+  const pendingShowRetry = !!pendingPreview && previewBatch?.retryable === true
+
+  const previewCoverageNow = preview ? previewCoverageInfo(preview, previewBatch) : null
+  const previewNormalConfirm = preview ? canNormalConfirm(preview, previewBatch) : false
+  const previewPartialConfirm = preview ? canPartialConfirm(preview, previewBatch) : false
+  const previewBlocked = preview !== null && !previewNormalConfirm && !previewPartialConfirm
+  const previewEffectiveStatus = previewBatch ? effectiveBatchStatus(previewBatch) : null
+  const previewStatusMeta = previewEffectiveStatus ? statusMeta(previewEffectiveStatus) : null
+  const previewRetry = previewBatch ? canRetry(previewBatch, budget) : null
+  const previewShowRetry = !!previewBatch && !!previewRetry && previewBatch.retryable === true
+    && (previewEffectiveStatus === 'partial' || previewEffectiveStatus === 'blocked' || previewEffectiveStatus === 'failed')
+  const previewControlAction = preview ? batchControlBusy[preview.batchId] ?? null : null
+  const previewControlBusy = previewControlAction !== null
+  const previewRetryBusy = previewControlAction === 'retry'
+  const jobControlAction = jobState ? batchControlBusy[jobState.job.id] ?? null : null
+  const jobActionBusy = jobControlAction !== null
+  const jobFailureCount = jobState ? orderedChunkFailures(jobState.job).length : 0
+  const effectiveSelection = preview ? effectiveSelectionFromPreview(preview, selection) : {
+    questionKeys: [] as string[], nodeKeys: [] as string[], edgeKeys: [] as string[],
+  }
+  const selectedTotal = effectiveSelection.questionKeys.length + effectiveSelection.nodeKeys.length + effectiveSelection.edgeKeys.length
+  const budgetHint = budget ? budgetGuidance(budget) : ''
+  const newImportBlocked = budget !== null && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)
   const liveText = busy
     ? busyLabel
     : preview && previewOpen
-      ? previewHasNoAnalyzedChunks(preview)
-        ? '识别结果没有可导入内容，请重试失败块或重新导入。'
-        : `识别完成，共 ${preview.questions.length} 道题、${preview.nodes.length} 个知识点、${preview.edges.length} 条关系。请在弹窗中核对。`
+      ? previewEffectiveStatus === 'blocked' || previewEffectiveStatus === 'failed'
+        ? '当前批次未完整完成，不能确认导入。请关闭后按卡片提示重试或重新导入。'
+        : previewNormalConfirm
+          ? `识别完成，共 ${preview.questions.length} 道题、${preview.nodes.length} 个知识点、${preview.edges.length} 条关系。请在弹窗中核对。`
+          : previewPartialConfirm
+            ? `当前识别结果不完整，已分析 ${previewCoverageNow?.analyzed ?? 0}/${previewCoverageNow?.total ?? 0} 块。默认不能直接确认，请在弹窗中勾选“仅导入已完成部分”或重试失败块。`
+            : '当前识别结果不能确认导入，请关闭后重试失败块或重新导入。'
       : pendingPreviewBlocked
-        ? '当前识别结果没有可导入内容，请先重试失败块或重新导入。'
+        ? '当前识别结果不能确认导入，请查看结果原因并重试或重新导入。'
         : pendingPreview
-          ? '还有一份识别结果等待确认。'
+          ? pendingPartialConfirm
+            ? '还有一份不完整的识别结果等待核对，不能直接确认导入。'
+            : '还有一份识别结果等待确认。'
           : ''
 
   const previewEngine = preview ? engineMeta(preview.engine) : null
@@ -1173,13 +1632,43 @@ export function ImportPage() {
           eyebrow="IMPORT"
           title="导入中心"
           description="支持文字版/扫描版 PDF、图片、Word、Excel、CSV、Markdown、TXT、粘贴文本与 DeepSeek 分享链接。PDF/图片/Office 直接渲染成页面图片交给视觉 AI 阅读与识别（不做本地文本抽取）；先预览、再入库，导入后仍可撤销；资料只进入当前学习区。"
-          actions={<IconButton icon="refresh" label="刷新" loading={batchesLoading} onClick={() => void loadBatches()} />}
+          actions={(
+            <IconButton
+              icon="refresh"
+              label="刷新"
+              loading={batchesLoading || batchesRefreshing}
+              onClick={() => { void loadBatches('manual'); void loadBudget() }}
+            />
+          )}
         />
 
         <div className="dsl-import-sr" role="status" aria-live="polite">{liveText}</div>
 
         <div className="dsl-import-content">
-          {lastResult ? (
+          <div className={cx('dsl-import-budget', budgetHint && 'is-exhausted')} role="status" aria-live="polite">
+            <div className="dsl-import-budget-main">
+              <span className="dsl-import-budget-icon" aria-hidden="true"><Icon name="sparkles" size={16} /></span>
+              <div className="dsl-import-budget-copy">
+                <strong>今日 AI 额度</strong>
+                {budget ? (
+                  <span>{budgetSummary(budget)}</span>
+                ) : budgetError ? (
+                  <span>读取失败：{budgetError}（暂不能重试，请刷新额度）</span>
+                ) : (
+                  <span>{budgetLoading ? '正在读取今日 AI 额度…' : '暂无今日 AI 额度信息'}</span>
+                )}
+                {budgetHint ? <span id="dsl-import-budget-guide" className="dsl-import-budget-hint">{budgetHint}</span> : null}
+              </div>
+            </div>
+            <div className="dsl-import-budget-actions">
+              {budgetError ? (
+                <Button variant="secondary" size="sm" icon="refresh" loading={budgetLoading} onClick={() => void loadBudget()}>重试查询</Button>
+              ) : null}
+              <Button variant="secondary" size="sm" icon="settings" onClick={() => navigate('settings')}>去设置</Button>
+            </div>
+          </div>
+
+          {lastResult && lastResult.batch.spaceId === activeSpace.id ? (
             <div ref={resultRef} className="dsl-import-result" tabIndex={-1} aria-live="polite">
               <InlineNotice
                 tone="success"
@@ -1204,25 +1693,47 @@ export function ImportPage() {
                 <InlineNotice
                   tone="error"
                   icon="alert"
-                  action={pendingPreviewFailedChunks > 0 ? (
-                    <Button size="sm" variant="primary" icon="refresh" loading={previewRetryBusy} disabled={busy !== null} onClick={() => void retryPreviewBatch()}>重试失败块</Button>
-                  ) : undefined}
+                  action={(
+                    <div className="dsl-import-pending-actions">
+                      <Button size="sm" variant="secondary" icon="eye" disabled={busy !== null || previewControlBusy} onClick={() => setPreviewOpen(true)}>查看结果</Button>
+                      {pendingShowRetry && pendingRetry ? (
+                        <Button
+                          size="sm"
+                          variant={pendingRetry.allowed ? 'primary' : 'secondary'}
+                          icon="refresh"
+                          loading={previewRetryBusy}
+                          disabled={busy !== null || !pendingRetry.allowed || (previewControlBusy && !previewRetryBusy)}
+                          title={!pendingRetry.allowed ? pendingRetry.reason : undefined}
+                          onClick={() => void retryPreviewBatch()}
+                        >
+                          重试失败块
+                        </Button>
+                      ) : null}
+                    </div>
+                  )}
                 >
-                  <b>这份识别结果没有可导入内容：</b>「{pendingPreview.sourceName}」
-                  {`已分析 ${pendingPreview.coverage?.analyzedChunks ?? 0}/${pendingPreview.coverage?.totalChunks ?? 0} 块${pendingPreviewFailedChunks > 0 ? `，失败 ${pendingPreviewFailedChunks} 块。请重试失败块，待 AI 完成分析后再确认导入。` : '。请关闭后重新导入这份资料。'}`}
+                  <b>这份识别结果不能直接确认：</b>「{pendingPreview.sourceName}」{previewStatusMeta ? ` · ${previewStatusMeta.label}` : ''}
+                  {pendingCoverage?.known
+                    ? `；已分析 ${pendingCoverage.analyzed}/${pendingCoverage.total} 块${pendingCoverage.failed > 0 ? `，未完成 ${pendingCoverage.failed} 块` : ''}。`
+                    : '；缺少完整的资料块覆盖信息。'}
+                  {pendingRetry && !pendingRetry.allowed ? <> <b>重试状态：</b>{pendingRetry.reason}</> : null}
                 </InlineNotice>
               ) : (
                 <InlineNotice
-                  tone={pendingPreviewFailedChunks > 0 ? 'warn' : 'info'}
-                  icon={pendingPreviewFailedChunks > 0 ? 'alert' : 'file'}
+                  tone={pendingPartialConfirm ? 'warn' : 'info'}
+                  icon={pendingPartialConfirm ? 'alert' : 'file'}
                   action={<Button size="sm" variant="primary" icon="eye" disabled={busy !== null} onClick={() => setPreviewOpen(true)}>继续核对</Button>}
                 >
-                  <b>还有一份识别结果等你确认：</b>「{pendingPreview.sourceName}」· {pendingPreview.questions.length} 题 · {pendingPreview.nodes.length} 个知识点 · {pendingPreview.edges.length} 条关系。
-                  未确认前不会写入题库；该批次会以「预览 · 未确认」保留在“最近导入”里。
-                  {pendingPreviewFailedChunks > 0 ? (
+                  <b>{pendingPartialConfirm ? '还有一份不完整的识别结果等你核对：' : '还有一份识别结果等你确认：'}</b>「{pendingPreview.sourceName}」· {pendingPreview.questions.length} 题 · {pendingPreview.nodes.length} 个知识点 · {pendingPreview.edges.length} 条关系。
+                  未确认前不会写入题库；该批次会以「{previewStatusMeta?.label ?? '预览 · 待确认'}」保留在“最近导入”里。
+                  {pendingPartialConfirm ? (
                     <>
                       <br />
-                      <b>部分资料块分析失败：</b>{`有 ${pendingPreviewFailedChunks} 块未完成分析，当前预览仅包含已分析内容；可稍后在“最近导入”重试失败块。`}
+                      <b>当前结果不完整：</b>
+                      {pendingCoverage?.known
+                        ? `${partialCoverageSummary(pendingCoverage)}；`
+                        : '这条旧记录缺少完整的资料块覆盖信息；'}
+                      不能直接确认，请在预览底部勾选“仅导入已完成部分”，或重试失败块。
                     </>
                   ) : null}
                 </InlineNotice>
@@ -1315,7 +1826,9 @@ export function ImportPage() {
                           variant="primary"
                           icon="eye"
                           loading={busy === 'file'}
-                          disabled={busy !== null}
+                          disabled={busy !== null || newImportBlocked}
+                          title={newImportBlocked ? budgetHint : undefined}
+                          aria-describedby={newImportBlocked ? 'dsl-import-budget-guide' : undefined}
                           onClick={() => void startFilePreview()}
                         >
                           解析并预览
@@ -1351,7 +1864,9 @@ export function ImportPage() {
                       variant="primary"
                       icon="eye"
                       loading={busy === 'text'}
-                      disabled={busy !== null || !text.trim()}
+                      disabled={busy !== null || !text.trim() || newImportBlocked}
+                      title={newImportBlocked ? budgetHint : undefined}
+                      aria-describedby={newImportBlocked ? 'dsl-import-budget-guide' : undefined}
                       onClick={() => void startTextPreview()}
                     >
                       解析文本
@@ -1390,7 +1905,9 @@ export function ImportPage() {
                         variant="primary"
                         icon="eye"
                         loading={busy === 'link'}
-                        disabled={busy !== null || !link.trim()}
+                        disabled={busy !== null || !link.trim() || newImportBlocked}
+                        title={newImportBlocked ? budgetHint : undefined}
+                        aria-describedby={newImportBlocked ? 'dsl-import-budget-guide' : undefined}
                       >
                         分析分享链接
                       </Button>
@@ -1409,7 +1926,7 @@ export function ImportPage() {
                     <div className="dsl-import-jobpanel">
                       <div className="dsl-import-jobmets">
                         <span>已分析 {jobState.job.progress?.analyzedChunks ?? 0}/{jobState.job.progress?.totalChunks ?? 0} 块</span>
-                        {jobState.job.progress?.failedChunks?.length ? <span>失败 {jobState.job.progress.failedChunks.length} 块</span> : null}
+                        {jobFailureCount > 0 ? <span>未完成 {jobFailureCount} 块</span> : null}
                         {jobState.job.progress?.matchedFile ? <span>文件答案区匹配 {jobState.job.progress.matchedFile} 题</span> : null}
                         {jobState.job.progress?.matchedKnowledge ? <span>知识库匹配 {jobState.job.progress.matchedKnowledge} 题</span> : null}
                         {jobState.job.progress?.answered ? <span>AI 补答 {jobState.job.progress.answered} 题</span> : null}
@@ -1418,15 +1935,24 @@ export function ImportPage() {
                       </div>
                       <div className="dsl-import-jobactions">
                         {jobState.job.paused || jobState.job.status === 'paused' ? (
-                          <Button size="sm" icon="play" loading={jobActionBusy} onClick={() => void controlImportJob('resume')}>继续</Button>
+                          <Button size="sm" icon="play" loading={jobControlAction === 'resume'} disabled={jobActionBusy && jobControlAction !== 'resume'} onClick={() => void controlImportJob('resume')}>继续</Button>
                         ) : (
-                          <Button size="sm" icon="pause" loading={jobActionBusy} onClick={() => void controlImportJob('pause')}>暂停</Button>
+                          <Button size="sm" icon="pause" loading={jobControlAction === 'pause'} disabled={jobActionBusy && jobControlAction !== 'pause'} onClick={() => void controlImportJob('pause')}>暂停</Button>
                         )}
-                        <Button size="sm" variant="ghost" onClick={() => {
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon="close"
+                          loading={jobControlAction === 'cancel'}
+                          disabled={jobActionBusy && jobControlAction !== 'cancel'}
+                          onClick={() => void controlImportJob('cancel')}
+                        >取消</Button>
+                        <Button size="sm" variant="ghost" disabled={jobActionBusy} onClick={() => {
                           previewSeqRef.current += 1
                           setBusy(null); setJobState(null); setBusyLabel('')
-                          setEntryNotice('导入任务已放到后台继续运行；可在下方导入历史查看进度，完成后点「查看预览」。')
-                          void loadBatches()
+                          setEntryNotice('导入任务已放到后台继续运行；可在下方导入历史查看进度，完成后点「查看结果」。')
+                          void loadBatches('poll')
+                          void loadBudget(true)
                         }}>后台运行</Button>
                       </div>
                     </div>
@@ -1463,12 +1989,12 @@ export function ImportPage() {
               icon="clock"
               title="最近导入"
               description="确认后的批次才会写入当前学习区；导入后可在这里撤销。"
-              action={batches.length > 0 ? <span className="dsl-import-recent-count">共 {batches.length} 批</span> : undefined}
+              action={batches.length > 0 || batchesTotal > 0 ? <span className="dsl-import-recent-count" aria-live="polite">已显示 {batches.length} / 共 {batchesTotal} 条</span> : undefined}
             />
             {batchesError ? (
               <div className="dsl-import-recent-error">
-                <InlineNotice tone="error" action={<Button size="sm" variant="secondary" onClick={() => void loadBatches()}>重试</Button>}>
-                  {batchesError}
+                <InlineNotice tone="error" action={<Button size="sm" variant="secondary" loading={batchesRefreshing} onClick={() => void loadBatches('manual')}>重试</Button>}>
+                  {batchesError} 将自动重试。
                 </InlineNotice>
               </div>
             ) : null}
@@ -1485,17 +2011,44 @@ export function ImportPage() {
               />
             ) : null}
             {batches.length > 0 ? (
-              <div className={cx('dsl-import-batches', batchesLoading && 'is-refreshing')} aria-busy={batchesLoading}>
+              <div className="dsl-import-batches" aria-busy={batchesLoading}>
                 {batches.map(batch => (
                   <BatchRow
                     key={batch.id}
                     batch={batch}
+                    budget={budget}
                     onUndo={requestUndo}
                     onOpenReady={batch => void openReadyBatch(batch)}
                     onControl={(b, action) => void controlBatchFromHistory(b, action)}
-                    controlAction={batchControlBusy?.batchId === batch.id ? batchControlBusy.action : null}
+                    onOpenSettings={() => navigate('settings')}
+                    controlAction={batchControlBusy[batch.id] ?? null}
                   />
                 ))}
+              </div>
+            ) : null}
+            {loadMoreError ? (
+              <div className="dsl-import-recent-error">
+                <InlineNotice tone="error" action={<Button size="sm" variant="secondary" loading={loadingMore} onClick={() => void loadMoreBatches()}>重试加载</Button>}>
+                  {loadMoreError}
+                </InlineNotice>
+              </div>
+            ) : null}
+            {(hasMoreBatches || (batches.length > 0 && batches.length >= batchesTotal)) ? (
+              <div className="dsl-import-recent-more">
+                {hasMoreBatches ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon="chevronDown"
+                    loading={loadingMore}
+                    disabled={loadingMore || !nextCursor}
+                    onClick={() => void loadMoreBatches()}
+                  >
+                    加载更多
+                  </Button>
+                ) : (
+                  <span className="dsl-import-recent-done">已显示全部记录</span>
+                )}
               </div>
             ) : null}
           </section>
@@ -1511,43 +2064,80 @@ export function ImportPage() {
           footer={preview ? (
             <div className="dsl-import-preview-foot">
               {commitError ? <InlineNotice tone="error">{commitError}</InlineNotice> : null}
+              {previewPartialConfirm ? (
+                <label className="dsl-import-partial-consent">
+                  <input
+                    type="checkbox"
+                    checked={allowPartialImport}
+                    disabled={committing || previewControlBusy}
+                    onChange={event => setAllowPartialImport(event.target.checked)}
+                  />
+                  <span>
+                    <strong>仅导入已完成部分：</strong>
+                    {previewCoverageNow?.known
+                      ? `${partialCoverageSummary(previewCoverageNow)}。`
+                      : '这条旧记录缺少完整的资料块覆盖信息。'}
+                    勾选后只保存当前已完成结果，未完成内容不会导入，也不会自动补全。
+                  </span>
+                </label>
+              ) : null}
+              {previewRetry && !previewRetry.allowed && (previewBlocked || previewShowRetry) ? (
+                <p className="dsl-import-preview-footreason">{previewRetry.reason}</p>
+              ) : null}
               <div className="dsl-import-preview-footrow">
                 <span className="dsl-import-preview-footinfo" aria-live="polite">
-                  {previewBlocked
-                    ? `没有可导入内容（已分析 ${preview.coverage?.analyzedChunks ?? 0}/${preview.coverage?.totalChunks ?? 0} 块）${previewFailedChunks > 0 ? '，请重试失败块' : ''}`
-                    : selectedTotal > 0
-                      ? `已选 ${selection.questions.size} 题 · ${selection.nodes.size} 个知识点 · ${selection.edges.size} 条关系${previewEngine ? ` · ${previewEngine.label}` : ''}`
-                      : '至少选择 1 项才能导入'}
+                  {previewNormalConfirm
+                    ? selectedTotal > 0
+                      ? `已选 ${effectiveSelection.questionKeys.length} 题 · ${effectiveSelection.nodeKeys.length} 个知识点 · ${effectiveSelection.edgeKeys.length} 条关系${previewEngine ? ` · ${previewEngine.label}` : ''}`
+                      : '至少选择 1 项才能导入'
+                    : previewPartialConfirm
+                      ? previewCoverageNow?.known
+                        ? `当前结果不完整：${partialCoverageSummary(previewCoverageNow)}。${selectedTotal > 0 ? `有效选择 ${selectedTotal} 项。` : '请至少选择 1 项有效内容。'}`
+                        : `这条旧记录缺少完整的分块覆盖信息。${selectedTotal > 0 ? `有效选择 ${selectedTotal} 项。` : '请至少选择 1 项有效内容。'}`
+                      : '当前批次不能确认导入；请关闭后按卡片提示处理，或重新导入。'
+                  }
                 </span>
-                <Button variant="secondary" disabled={committing || previewRetryBusy} onClick={closePreview}>{previewBlocked ? '关闭' : '稍后确认'}</Button>
-                {previewBlocked ? (
-                  previewFailedChunks > 0 ? (
-                    <Button
-                      variant="primary"
-                      icon="refresh"
-                      loading={previewRetryBusy}
-                      disabled={committing}
-                      onClick={() => void retryPreviewBatch()}
-                    >
-                      重试失败块
-                    </Button>
-                  ) : null
-                ) : (
+                <Button variant="secondary" disabled={committing || previewControlBusy} onClick={closePreview}>
+                  {previewNormalConfirm || previewPartialConfirm ? '稍后确认' : '关闭'}
+                </Button>
+                {previewShowRetry && previewRetry ? (
+                  <Button
+                    variant={previewBlocked ? 'primary' : 'secondary'}
+                    icon="refresh"
+                    loading={previewRetryBusy}
+                    disabled={!previewRetry.allowed || committing || (previewControlBusy && !previewRetryBusy)}
+                    title={!previewRetry.allowed ? previewRetry.reason : undefined}
+                    onClick={() => void retryPreviewBatch()}
+                  >
+                    重试失败块
+                  </Button>
+                ) : null}
+                {previewNormalConfirm ? (
                   <Button
                     variant="primary"
                     icon="check"
                     loading={committing}
-                    disabled={committing || selectedTotal === 0 || previewRetryBusy}
+                    disabled={committing || selectedTotal === 0 || previewControlBusy}
                     onClick={() => void confirmImport()}
                   >
                     确认导入
                   </Button>
-                )}
+                ) : previewPartialConfirm ? (
+                  <Button
+                    variant="primary"
+                    icon="check"
+                    loading={committing}
+                    disabled={committing || !allowPartialImport || selectedTotal === 0 || previewControlBusy}
+                    onClick={() => void confirmImport()}
+                  >
+                    仅导入已完成部分
+                  </Button>
+                ) : null}
               </div>
             </div>
           ) : undefined}
         >
-          {preview ? <PreviewBody preview={preview} selection={selection} onChange={setSelection} /> : null}
+          {preview ? <PreviewBody preview={preview} selection={selection} onChange={setSelection} batch={previewBatch} /> : null}
         </Modal>
 
         <Modal

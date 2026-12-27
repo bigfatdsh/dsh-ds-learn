@@ -306,6 +306,15 @@ const MIGRATIONS: string[] = [
   ALTER TABLE import_chunks ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
   ALTER TABLE import_chunks ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
   `,
+  `
+  -- v8: import-scoped AI job telemetry and stable import history paging
+  ALTER TABLE ai_jobs ADD COLUMN batch_id TEXT;
+  ALTER TABLE ai_jobs ADD COLUMN run_id TEXT;
+  ALTER TABLE ai_jobs ADD COLUMN stage TEXT;
+  CREATE INDEX IF NOT EXISTS idx_ai_jobs_batch ON ai_jobs(batch_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_ai_jobs_run ON ai_jobs(run_id);
+  CREATE INDEX IF NOT EXISTS idx_import_batches_space_cursor ON import_batches(space_id, created_at DESC, id DESC);
+  `,
 ]
 
 export function openDatabase(file: string): Db {

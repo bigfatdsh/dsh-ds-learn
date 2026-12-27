@@ -22,15 +22,26 @@ function longText() {
 
 function fakeJobAi(opts = {}) {
   const calls = []
+  const details = []
+  const counters = { classify: 0, answer: 0 }
   let failedOnce = false
   return {
     calls,
+    details,
+    counters,
     ai: {
       status: async () => ({ available: true }),
-      classifyDocument: async () => ({ jobId: 'job-classify', data: { docType: 'exam', subjectTags: ['数学'], outline: ['一、填空题'], summary: '数学复习题' } }),
+      classifyDocument: async () => {
+        counters.classify += 1
+        return { jobId: 'job-classify', data: { docType: 'exam', subjectTags: ['数学'], outline: ['一、填空题'], summary: '数学复习题' } }
+      },
       analyzeImport: async (input) => {
         const index = input.chunk.index
         calls.push(index)
+        details.push({
+          index, stage: input.stage, reasoningEffort: input.reasoningEffort,
+          batchId: input.batchId, maxTokens: input.maxTokens,
+        })
         if (opts.delayMs) await sleep(opts.delayMs)
         if (opts.failOnceIndex === index && !failedOnce) { failedOnce = true; throw new Error('simulated failed chunk') }
         return {
@@ -46,7 +57,10 @@ function fakeJobAi(opts = {}) {
           },
         }
       },
-      answerQuestions: async () => ({ jobId: 'noop', data: [] }),
+      answerQuestions: async () => {
+        counters.answer += 1
+        return { jobId: 'noop', data: [] }
+      },
     },
   }
 }
@@ -62,7 +76,7 @@ async function waitJob(service, spaceId, jobId, pred, timeoutMs = 5000) {
   throw new Error('job wait timeout: ' + JSON.stringify(last?.job?.progress))
 }
 
-test('imports.start runs in the background with classification, per-chunk progress and eventual preview', async () => {
+test('imports.start runs in the background with questions-only per-chunk progress and eventual preview', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = fakeJobAi({ delayMs: 8 })
@@ -74,13 +88,17 @@ test('imports.start runs in the background with classification, per-chunk progre
     assert.equal(started.preview, undefined)
     const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready')
     assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks)
-    assert.equal(ready.job.docType, 'exam')
-    assert.ok(ready.job.outline.includes('一、填空题'))
+    assert.equal(ready.job.docType, undefined)
+    assert.deepEqual(ready.job.outline, [])
     assert.equal(ready.job.sourceHash?.length, 64)
     assert.equal(ready.preview.engine, 'ai')
-    assert.equal(ready.preview.documentPlan.docType, 'exam')
+    assert.equal(ready.preview.documentPlan.docType, undefined)
     assert.equal(ready.preview.questions.length, ready.job.progress.totalChunks)
     assert.deepEqual(fake.calls.sort((a, b) => a - b), Array.from({ length: ready.job.progress.totalChunks }, (_, i) => i))
+    assert.ok(fake.details.every(call => call.stage === 'questions' && call.reasoningEffort === 'off'))
+    assert.ok(fake.details.every(call => call.batchId === started.job.id))
+    assert.equal(fake.counters.classify, 0, 'v0.10 questions-only import must not call classifyDocument')
+    assert.equal(fake.counters.answer, 0, 'v0.10 questions-only import must not trigger answer filling')
   } finally { cleanup() }
 })
 
@@ -109,7 +127,7 @@ test('pause mid-analysis stops before finishing chunks; resume continues from pe
   } finally { cleanup() }
 })
 
-test('a previously analyzed chunk is reused from cache when the same content is imported again', async () => {
+test('a second identical questions-only import is analyzed per chunk instead of silently reusing prior analysis', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = fakeJobAi({ delayMs: 2 })
@@ -123,13 +141,15 @@ test('a previously analyzed chunk is reused from cache when the same content is 
     const second = await service.dispatch('imports.start', { spaceId, text: longText(), fileName: 'a-copy.md' })
     assert.ok(second.job.progress?.totalChunks > 1)
     const ready = await waitJob(service, spaceId, second.job.id, s => s.job.status === 'preview_ready')
-    assert.equal(fake.calls.length, firstCalls, 'all chunks should come from the persistent chunk cache')
+    assert.equal(fake.calls.length, firstCalls * 2, 'both imports should run questions-only analysis for every chunk')
     assert.equal(ready.preview.questions.length, ready.job.progress.totalChunks)
-    assert.match(ready.preview.warnings.join(' '), /相同内容|缓存/)
+    assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks)
+    assert.ok(fake.details.slice(firstCalls).every(call => call.stage === 'questions' && call.batchId === second.job.id))
+    assert.ok(!ready.preview.warnings.some(w => /相同内容|缓存/.test(w)))
   } finally { cleanup() }
 })
 
-test('failed chunks are reported and retry re-runs only the failed chunk', async () => {
+test('failed chunks end partial and retry re-runs only the failed chunk', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = fakeJobAi({ delayMs: 2, failOnceIndex: 1 })
@@ -137,11 +157,12 @@ test('failed chunks are reported and retry re-runs only the failed chunk', async
     const boot = await service.dispatch('app.bootstrap', {})
     const spaceId = boot.spaces[0].id
     const started = await service.dispatch('imports.start', { spaceId, text: longText(), fileName: 'retry.md' })
-    const partial = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready')
+    const partial = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'partial')
+    assert.equal(partial.job.status, 'partial')
     assert.deepEqual(partial.job.progress.failedChunks, [1])
     assert.ok(partial.preview.coverage.failedChunks.includes(1))
     assert.ok(partial.preview.warnings.some(w => /未完成模型分析/.test(w)))
-    await sleep(30)
+    await sleep(60)
     await service.dispatch('imports.control', { spaceId, jobId: started.job.id, action: 'retry' })
     const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready' && (s.job.progress?.failedChunks?.length ?? 0) === 0)
     assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks)

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type {
-  AIJob, AnswerSpec, Attempt, AttemptAnswer, AttemptContext, AttemptInput, BootstrapPayload, Confidence,
+  AIJob, AiBudgetInfo, AiTokenUsage, AnswerSpec, Attempt, AttemptAnswer, AttemptContext, AttemptInput, BootstrapPayload, Confidence,
   EdgeRelation, GraphPayload, ImportBatch, ImportPreview, KnowledgeDelta, KnowledgeEdge, KnowledgeEdgeInput,
+  ImportBatchPage, ImportChunkFailure,
   KnowledgeNode, KnowledgeNodeInput, MasteryEvidence, MasteryView, NodeDetail, NodeKind, Question, QuestionInput,
   QuestionOption, QuestionStats, QuestionType, Quiz, QuizConfig, QuizMode, QuizQuestionView, QuizReport,
   QuizResultItem, QuizSubmission, QuizStatus, ReportPayload, Settings, SourceRef, Space, TodayPayload, WrongState,
@@ -30,6 +31,106 @@ export class LearnError extends Error {
 
 type Row = Record<string, any>
 const QUESTION_TYPE_ORDER: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
+const MAX_IMPORT_CHUNK_FAILURES = 20
+const IMPORT_BATCH_PRIORITY_SQL = `CASE
+  WHEN status IN ('queued', 'analyzing', 'answering') THEN 0
+  WHEN status IN ('failed', 'partial', 'blocked') THEN 1
+  WHEN status = 'cancelled' AND json_valid(progress) = 1
+    AND COALESCE(json_extract(progress, '$.analyzedChunks'), 0) > 0 THEN 1
+  WHEN status = 'preview_ready' AND json_valid(progress) = 1 AND (
+    (json_type(progress, '$.failedChunks') = 'array' AND json_array_length(progress, '$.failedChunks') > 0)
+    OR (json_type(progress, '$.blockedChunks') = 'array' AND json_array_length(progress, '$.blockedChunks') > 0)
+    OR json_extract(progress, '$.budgetBlocked') = 1
+    OR json_extract(progress, '$.budgetBlocked') = 'true'
+  ) THEN 1
+  WHEN status IN ('preview_ready', 'preview') THEN 2
+  ELSE 3 END`
+
+interface LightImportChunk {
+  index: number
+  status: string
+  error: string | null
+  attachments: string[]
+}
+
+interface ImportBatchRuntime {
+  totalChunks: number
+  doneChunks: number
+  failedChunks: number
+  blockedChunks: number
+  pendingChunks: number
+  failures: ImportChunkFailure[]
+  retryAttachments: boolean
+}
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function nonNegativeNumber(value: unknown): number | undefined {
+  const number = finiteNumber(value)
+  return number !== undefined && number >= 0 ? number : undefined
+}
+
+function cleanString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  return text ? text : undefined
+}
+
+function numberArray(value: unknown): number[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.filter((item): item is number => typeof item === 'number' && Number.isInteger(item) && item >= 0))]
+}
+
+function normalizeTokenUsage(value: unknown): AiTokenUsage | undefined {
+  if (!isRecord(value)) return undefined
+  const usage: AiTokenUsage = {}
+  for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'] as const) {
+    const number = nonNegativeNumber(value[key])
+    if (number !== undefined) usage[key] = number
+  }
+  return Object.keys(usage).length > 0 ? usage : undefined
+}
+
+function emptyImportRuntime(): ImportBatchRuntime {
+  return { totalChunks: 0, doneChunks: 0, failedChunks: 0, blockedChunks: 0, pendingChunks: 0, failures: [], retryAttachments: false }
+}
+
+function parseImportChunkFailure(index: number, error: string | null): ImportChunkFailure {
+  const raw = String(error ?? '').trim()
+  if (!raw) return { index, message: '分析失败（无错误信息）' }
+  const match = /^([A-Z][A-Z0-9_]*):\s*([\s\S]+)$/.exec(raw)
+  if (match) return { index, code: match[1]!, message: match[2]!.slice(0, 600) }
+  return { index, message: raw.slice(0, 600) }
+}
+
+function summarizeImportChunks(chunks: LightImportChunk[]): ImportBatchRuntime {
+  const runtime = emptyImportRuntime()
+  for (const chunk of chunks) {
+    runtime.totalChunks += 1
+    if (chunk.status === 'done') runtime.doneChunks += 1
+    else if (chunk.status === 'failed') runtime.failedChunks += 1
+    else if (chunk.status === 'blocked') runtime.blockedChunks += 1
+    else runtime.pendingChunks += 1
+    if ((chunk.status === 'failed' || chunk.status === 'blocked')
+      && chunk.attachments.some(item => item.trim().length > 0)) runtime.retryAttachments = true
+    if ((chunk.status === 'failed' || chunk.status === 'blocked') && runtime.failures.length < MAX_IMPORT_CHUNK_FAILURES) {
+      runtime.failures.push(parseImportChunkFailure(chunk.index, chunk.error))
+    }
+  }
+  return runtime
+}
+
+function previewHasContent(preview?: ImportPreview | null): boolean {
+  if (!preview || typeof preview !== 'object') return false
+  if ([preview.questions, preview.nodes, preview.edges, preview.answerKeys].some(items => Array.isArray(items) && items.length > 0)) return true
+  return typeof preview.transcript === 'string' && preview.transcript.trim().length > 0
+}
 
 /** Split reference documents into paragraph-aligned chunks for retrieval and handout context. */
 function chunkKnowledgeText(text: string, maxChars = 1400): Array<{ heading: string; text: string }> {
@@ -1726,17 +1827,124 @@ export class LearnStore {
 
   listImportBatches(spaceId: string, limit = 30): ImportBatch[] {
     this.getSpace(spaceId)
-    return this.all<Row>('SELECT * FROM import_batches WHERE space_id=? ORDER BY created_at DESC LIMIT ?', spaceId, limit).map(r => this.importBatchFromRow(r))
+    const rows = this.all<Row>('SELECT * FROM import_batches WHERE space_id=? ORDER BY created_at DESC LIMIT ?', spaceId, limit)
+    return this.importBatchesFromRows(rows)
   }
 
-  private importBatchFromRow(r: Row): ImportBatch {
+  private encodeImportCursor(seen: string[]): string {
+    return Buffer.from(JSON.stringify({ seen })).toString('base64url')
+  }
+
+  private decodeImportCursor(cursor: string): Set<string> {
+    try {
+      const value: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
+      if (!isRecord(value) || !Array.isArray(value.seen)
+        || value.seen.some(item => typeof item !== 'string' || !item)) throw new Error('invalid cursor')
+      return new Set(value.seen)
+    } catch {
+      throw new LearnError('BAD_REQUEST', '分页游标无效。')
+    }
+  }
+
+  private importBatchRuntimes(rows: Row[]): Map<string, ImportBatchRuntime> {
+    const ids = [...new Set(rows.map(row => String(row.id)).filter(Boolean))]
+    const runtimes = new Map<string, ImportBatchRuntime>()
+    for (const id of ids) runtimes.set(id, emptyImportRuntime())
+    if (ids.length === 0) return runtimes
+    const placeholders = ids.map(() => '?').join(', ')
+    const chunkRows = this.all<Row>(
+      `SELECT batch_id, chunk_index, status, error, attachments FROM import_chunks
+       WHERE batch_id IN (${placeholders}) ORDER BY batch_id, chunk_index ASC`,
+      ...ids,
+    )
+    const grouped = new Map<string, LightImportChunk[]>()
+    for (const chunk of chunkRows) {
+      const batchId = String(chunk.batch_id)
+      const parsedAttachments = json<unknown>(chunk.attachments, [])
+      const attachments = Array.isArray(parsedAttachments) ? parsedAttachments.filter((item): item is string => typeof item === 'string') : []
+      const list = grouped.get(batchId) ?? []
+      list.push({
+        index: Number(chunk.chunk_index),
+        status: String(chunk.status || 'pending'),
+        error: chunk.error == null ? null : String(chunk.error),
+        attachments,
+      })
+      grouped.set(batchId, list)
+    }
+    for (const id of ids) runtimes.set(id, summarizeImportChunks(grouped.get(id) ?? []))
+    return runtimes
+  }
+
+  private importBatchesFromRows(rows: Row[]): ImportBatch[] {
+    const runtimes = this.importBatchRuntimes(rows)
+    return rows.map(row => this.importBatchFromRow(row, runtimes.get(String(row.id)) ?? emptyImportRuntime()))
+  }
+
+  listImportBatchesPage(spaceId: string, options: { limit?: number; cursor?: string } = {}): ImportBatchPage {
+    this.getSpace(spaceId)
+    const requestedLimit = Number(options.limit ?? 30)
+    const limit = Math.min(100, Math.max(1, Number.isFinite(requestedLimit) ? Math.trunc(requestedLimit) : 30))
+    const total = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM import_batches WHERE space_id=?', spaceId)?.n ?? 0)
+    const seen = options.cursor ? this.decodeImportCursor(options.cursor) : new Set<string>()
+    const rows = this.all<Row>(
+      `SELECT * FROM import_batches WHERE space_id=?
+       ORDER BY (${IMPORT_BATCH_PRIORITY_SQL}) ASC, created_at DESC, id DESC`,
+      spaceId,
+    )
+    const remaining = rows.filter(row => !seen.has(String(row.id)))
+    const hasMore = remaining.length > limit
+    const pageRows = remaining.slice(0, limit)
+    const items = this.importBatchesFromRows(pageRows)
+    const page: ImportBatchPage = { items, total, hasMore }
+    if (hasMore && pageRows.length > 0) {
+      const nextSeen = new Set(seen)
+      for (const row of pageRows) nextSeen.add(String(row.id))
+      page.nextCursor = this.encodeImportCursor([...nextSeen])
+    }
+    return page
+  }
+
+  private importRetryInfo(row: Row, runtime: ImportBatchRuntime, progress?: Record<string, any>): { retryable: boolean; retryReason?: string } {
+    const status = String(row.status)
+    if (status === 'committed') return { retryable: false, retryReason: '导入已完成，无需重试。' }
+    if (status === 'undone') return { retryable: false, retryReason: '导入已撤销，不能重试。' }
+    if (status === 'cancelled') return { retryable: false, retryReason: '任务已取消，不能重试。' }
+    if (status === 'paused') return { retryable: false, retryReason: '任务已暂停，请继续任务。' }
+    if (['queued', 'analyzing', 'answering'].includes(status)) return { retryable: false, retryReason: '任务仍在进行中，请等待完成。' }
+    if (status === 'preview') return { retryable: false, retryReason: '旧版同步预览不支持重试，请重新导入。' }
+    if (!['failed', 'partial', 'blocked', 'preview_ready'].includes(status)) return { retryable: false, retryReason: '当前状态不可重试。' }
+    const progressFailedCount = progress
+      ? numberArray(progress.failedChunks).length + numberArray(progress.blockedChunks).length
+      : 0
+    const hasRetryBlocks = runtime.totalChunks > 0
+      ? runtime.failedChunks + runtime.blockedChunks > 0
+      : progressFailedCount > 0
+    if (!hasRetryBlocks) {
+      return {
+        retryable: false,
+        retryReason: status === 'preview_ready' ? '没有失败或阻塞的资料块，无需重试。' : '没有可重试的失败或阻塞资料块。',
+      }
+    }
+    const sourceText = typeof row.source_text === 'string' ? row.source_text.trim() : ''
+    if (!sourceText && !runtime.retryAttachments) {
+      return { retryable: false, retryReason: '缺少原始文本或页面附件，无法重试。' }
+    }
+    return { retryable: true }
+  }
+
+  private importBatchFromRow(r: Row, runtime: ImportBatchRuntime = emptyImportRuntime()): ImportBatch {
     const b: ImportBatch = {
       id: r.id, spaceId: r.space_id, sourceName: r.source_name, sourceKind: r.source_kind,
       status: r.status, summary: r.summary, createdAt: r.created_at, counts: json(r.counts, undefined),
     }
     if (r.committed_at) b.committedAt = r.committed_at
-    const progress = json<any>(r.progress, undefined)
-    if (progress && typeof progress === 'object') b.progress = progress
+    const progressRaw = json<unknown>(r.progress, undefined)
+    const progress = isRecord(progressRaw) ? { ...progressRaw } : undefined
+    if (progress) {
+      if (runtime.failures.length > 0) progress.chunkFailures = runtime.failures
+      else delete progress.chunkFailures
+      b.progress = progress as NonNullable<ImportBatch['progress']>
+    }
     if (bool(r.paused)) b.paused = true
     if (r.error) b.error = r.error
     if (r.source_hash) b.sourceHash = r.source_hash
@@ -1744,13 +1952,16 @@ export class LearnStore {
     b.inputMode = r.input_mode === 'pages' ? 'pages' : 'text'
     const outline = json<any>(r.outline, undefined)
     if (Array.isArray(outline)) b.outline = outline.map(String)
+    const retry = this.importRetryInfo(r, runtime, progress)
+    b.retryable = retry.retryable
+    if (retry.retryReason) b.retryReason = retry.retryReason
     return b
   }
 
   getImportBatch(spaceId: string, id: string): ImportBatch {
     const r = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', id, spaceId)
     if (!r) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
-    return this.importBatchFromRow(r)
+    return this.importBatchFromRow(r, this.importBatchRuntimes([r]).get(String(r.id)) ?? emptyImportRuntime())
   }
 
   /** Create a resumable import job: full source + document plan + chunk rows (all pending). */
@@ -1835,15 +2046,55 @@ export class LearnStore {
   }
 
   resetFailedImportChunks(batchId: string): void {
-    this.run("UPDATE import_chunks SET status='pending', error=NULL, updated_at=? WHERE batch_id=? AND status='failed'", nowIso(), batchId)
+    this.run("UPDATE import_chunks SET status='pending', error=NULL, updated_at=? WHERE batch_id=? AND status IN ('failed', 'blocked')", nowIso(), batchId)
   }
 
-  commitImport(spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }): { batch: ImportBatch; created: { questions: string[]; nodes: string[]; edges: string[]; documents?: string[]; duplicates: number } } {
+  private importCommitState(row: Row, preview: ImportPreview | null | undefined, runtime: ImportBatchRuntime): { complete: boolean; hasSuccess: boolean } {
+    const progressRaw = json<unknown>(row.progress, undefined)
+    const progress = isRecord(progressRaw) ? progressRaw : undefined
+    const coverage = preview && isRecord(preview.coverage) ? preview.coverage : undefined
+    const progressTotal = progress ? finiteNumber(progress.totalChunks) : undefined
+    const progressAnalyzed = progress ? finiteNumber(progress.analyzedChunks) : undefined
+    const coverageTotal = coverage ? finiteNumber(coverage.totalChunks) : undefined
+    const coverageAnalyzed = coverage ? finiteNumber(coverage.analyzedChunks) : undefined
+    const progressIncomplete = progressTotal !== undefined && (progressAnalyzed === undefined || progressAnalyzed < progressTotal)
+    const coverageIncomplete = coverageTotal !== undefined && (coverageAnalyzed === undefined || coverageAnalyzed < coverageTotal)
+    const runtimeIncomplete = runtime.totalChunks > 0 && runtime.doneChunks < runtime.totalChunks
+    const progressFailed = progress
+      ? numberArray(progress.failedChunks).length > 0 || numberArray(progress.blockedChunks).length > 0
+      : false
+    const coverageFailed = coverage ? numberArray(coverage.failedChunks).length > 0 : false
+    const failedEvidence = progressFailed || coverageFailed || runtime.failedChunks > 0 || runtime.blockedChunks > 0
+    const complete = !(progressIncomplete || coverageIncomplete || runtimeIncomplete || failedEvidence)
+    const hasSuccess = runtime.doneChunks > 0
+      || (progressAnalyzed !== undefined && progressAnalyzed > 0)
+      || (coverageAnalyzed !== undefined && coverageAnalyzed > 0)
+      || previewHasContent(preview)
+    return { complete, hasSuccess }
+  }
+
+  commitImport(spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }, opts?: { allowPartial?: boolean }): { batch: ImportBatch; created: { questions: string[]; nodes: string[]; edges: string[]; documents?: string[]; duplicates: number } } {
     const row = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
     if (!row) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
-    if (row.status !== 'preview' && row.status !== 'preview_ready') throw new LearnError('IMPORT_NOT_PREVIEW', '该导入批次已经处理过。')
+    const status = String(row.status)
+    if (!['preview', 'preview_ready', 'partial', 'blocked', 'failed'].includes(status)) {
+      throw new LearnError('IMPORT_NOT_PREVIEW', '该导入批次已经处理过。')
+    }
     const preview = json<ImportPreview>(row.proposal, null as any)
+    const runtime = this.importBatchRuntimes([row]).get(String(row.id)) ?? emptyImportRuntime()
+    const state = this.importCommitState(row, preview, runtime)
+    if (status === 'blocked' || status === 'failed') {
+      if (!state.hasSuccess) throw new LearnError('IMPORT_NO_SUCCESS', '该批次没有可导入的成功结果，无法提交。')
+      throw new LearnError('IMPORT_INCOMPLETE', '该批次尚未完成，不能确认导入；请先重试失败块。')
+    }
     if (!preview) throw new LearnError('IMPORT_INVALID', '导入预览数据损坏。')
+    if (status === 'partial') {
+      if (!opts?.allowPartial) throw new LearnError('IMPORT_INCOMPLETE', '该批次仅部分完成，需要明确确认后才能导入已完成内容。')
+      if (!state.hasSuccess) throw new LearnError('IMPORT_NO_SUCCESS', '该批次没有可导入的成功结果，无法提交。')
+    } else if (!state.complete) {
+      if (!opts?.allowPartial) throw new LearnError('IMPORT_INCOMPLETE', '该批次仍有资料块未完成，不能直接确认导入；请仅导入已完成内容或先重试失败块。')
+      if (!state.hasSuccess) throw new LearnError('IMPORT_NO_SUCCESS', '该批次没有可导入的成功结果，无法提交。')
+    }
     const qSel = selected?.questions ? new Set(selected.questions) : new Set(preview.questions.filter(q => q.selected !== false).map(q => q.key))
     const nSel = selected?.nodes ? new Set(selected.nodes) : new Set(preview.nodes.filter(n => n.selected !== false).map(n => n.key))
     const eSel = selected?.edges ? new Set(selected.edges) : new Set(preview.edges.filter(e => e.selected !== false).map(e => e.key))
@@ -1921,7 +2172,7 @@ export class LearnStore {
       this.recordAudit(spaceId, 'import.commit', `导入「${preview.sourceName}」`, { created, batchId }, 'import', batchId)
     })
     return {
-      batch: this.listImportBatches(spaceId, 100).find(b => b.id === batchId)!,
+      batch: this.getImportBatch(spaceId, batchId),
       created,
     }
   }
@@ -1983,36 +2234,105 @@ export class LearnStore {
     }))
   }
 
-  createAiJob(input: { spaceId?: string; kind: string; summary?: string; params?: unknown; model?: string }): AIJob {
+  createAiJob(input: {
+    spaceId?: string; kind: string; summary?: string; params?: unknown; model?: string
+    batchId?: string; runId?: string; stage?: string
+  }): AIJob {
     const id = `job_${randomUUID()}`
     const now = nowIso()
-    this.run('INSERT INTO ai_jobs(id, space_id, kind, status, summary, params, model, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
-      id, input.spaceId ?? null, input.kind, 'queued', input.summary ?? '', JSON.stringify(input.params ?? {}), input.model ?? '', now)
+    this.run(
+      `INSERT INTO ai_jobs(id, space_id, kind, status, summary, params, model, batch_id, run_id, stage, created_at)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, input.spaceId ?? null, input.kind, 'queued', input.summary ?? '', JSON.stringify(input.params ?? {}),
+      input.model ?? '', cleanString(input.batchId) ?? null, cleanString(input.runId) ?? null,
+      cleanString(input.stage) ?? null, now,
+    )
     return this.getAiJob(id)
   }
 
   getAiJob(id: string): AIJob {
     const r = this.one<Row>('SELECT * FROM ai_jobs WHERE id=?', id)
     if (!r) throw new LearnError('JOB_NOT_FOUND', 'AI 任务不存在。')
+    const paramsRaw = json<unknown>(r.params, {})
+    const resultRaw = json<unknown>(r.result, undefined)
+    const params = isRecord(paramsRaw) ? paramsRaw : {}
+    const result = isRecord(resultRaw) ? resultRaw : {}
     const job: AIJob = {
       id: r.id, spaceId: r.space_id ?? undefined, kind: r.kind, status: r.status, summary: r.summary, createdAt: r.created_at,
     }
     if (r.error) job.error = r.error
     if (r.finished_at) job.finishedAt = r.finished_at
+    const model = cleanString(result.model) ?? cleanString(r.model) ?? cleanString(params.model)
+    if (model) job.model = model
+    const stage = cleanString(result.stage) ?? cleanString(r.stage) ?? cleanString(params.stage)
+    if (stage) job.stage = stage
+    const batchId = cleanString(result.batchId) ?? cleanString(r.batch_id) ?? cleanString(params.batchId)
+    if (batchId) job.batchId = batchId
+    const maxTokens = nonNegativeNumber(result.maxTokens) ?? nonNegativeNumber(params.maxTokens)
+    if (maxTokens !== undefined) job.maxTokens = maxTokens
+    const reasoningEffort = cleanString(result.reasoningEffort) ?? cleanString(params.reasoningEffort)
+    if (reasoningEffort) job.reasoningEffort = reasoningEffort
+    const finishKind = cleanString(result.finishKind) ?? cleanString(params.finishKind)
+    if (finishKind) job.finishKind = finishKind
+    const usage = normalizeTokenUsage(result.usage) ?? normalizeTokenUsage(params.usage)
+    if (usage) job.usage = usage
+    const partialChars = nonNegativeNumber(result.partialChars) ?? nonNegativeNumber(params.partialChars)
+    if (partialChars !== undefined) job.partialChars = partialChars
+    const reasoningChars = nonNegativeNumber(result.reasoningChars) ?? nonNegativeNumber(params.reasoningChars)
+    if (reasoningChars !== undefined) job.reasoningChars = reasoningChars
     return job
   }
 
-  updateAiJob(id: string, patch: { status?: AIJob['status']; summary?: string; result?: unknown; error?: string }): AIJob {
-    const existing = this.getAiJob(id)
+  updateAiJob(id: string, patch: {
+    status?: AIJob['status']; summary?: string; result?: unknown; error?: string
+    model?: string; stage?: string; batchId?: string; runId?: string
+    maxTokens?: number; reasoningEffort?: string; finishKind?: string; usage?: AiTokenUsage
+    partialChars?: number; reasoningChars?: number
+  }): AIJob {
+    const existing = this.one<Row>('SELECT result FROM ai_jobs WHERE id=?', id)
+    if (!existing) throw new LearnError('JOB_NOT_FOUND', 'AI 任务不存在。')
     const sets: string[] = []
     const params: any[] = []
+    const telemetry: Record<string, unknown> = {}
     if (patch.status !== undefined) { sets.push('status=?'); params.push(patch.status) }
     if (patch.summary !== undefined) { sets.push('summary=?'); params.push(patch.summary) }
-    if (patch.result !== undefined) { sets.push('result=?'); params.push(JSON.stringify(patch.result)) }
     if (patch.error !== undefined) { sets.push('error=?'); params.push(patch.error) }
+    const model = cleanString(patch.model)
+    if (model !== undefined) { sets.push('model=?'); params.push(model); telemetry.model = model }
+    const stage = cleanString(patch.stage)
+    if (stage !== undefined) { sets.push('stage=?'); params.push(stage); telemetry.stage = stage }
+    const batchId = cleanString(patch.batchId)
+    if (batchId !== undefined) { sets.push('batch_id=?'); params.push(batchId); telemetry.batchId = batchId }
+    const runId = cleanString(patch.runId)
+    if (runId !== undefined) { sets.push('run_id=?'); params.push(runId); telemetry.runId = runId }
+    const reasoningEffort = cleanString(patch.reasoningEffort)
+    if (reasoningEffort !== undefined) telemetry.reasoningEffort = reasoningEffort
+    const finishKind = cleanString(patch.finishKind)
+    if (finishKind !== undefined) telemetry.finishKind = finishKind
+    const maxTokens = nonNegativeNumber(patch.maxTokens)
+    if (maxTokens !== undefined) telemetry.maxTokens = maxTokens
+    const partialChars = nonNegativeNumber(patch.partialChars)
+    if (partialChars !== undefined) telemetry.partialChars = partialChars
+    const reasoningChars = nonNegativeNumber(patch.reasoningChars)
+    if (reasoningChars !== undefined) telemetry.reasoningChars = reasoningChars
+    const usage = normalizeTokenUsage(patch.usage)
+    if (usage) telemetry.usage = usage
+    const hasResultPatch = Object.prototype.hasOwnProperty.call(patch, 'result') && patch.result !== undefined
+    if (hasResultPatch || Object.keys(telemetry).length > 0) {
+      const previousRaw = json<unknown>(existing.result, undefined)
+      const previous = isRecord(previousRaw) ? previousRaw : {}
+      const nextResult = hasResultPatch && !isRecord(patch.result)
+        ? (Object.keys(telemetry).length > 0 ? { ...telemetry } : patch.result)
+        : { ...previous, ...(isRecord(patch.result) ? patch.result : {}), ...telemetry }
+      sets.push('result=?'); params.push(JSON.stringify(nextResult))
+    }
     if (patch.status === 'done' || patch.status === 'failed' || patch.status === 'cancelled') { sets.push('finished_at=?'); params.push(nowIso()) }
     if (sets.length) this.run(`UPDATE ai_jobs SET ${sets.join(', ')} WHERE id=?`, ...params, id)
     return this.getAiJob(id)
+  }
+
+  countAiJobsByBatch(batchId: string): number {
+    return Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM ai_jobs WHERE batch_id=?', batchId)?.n ?? 0)
   }
 
   listAiJobs(spaceId: string, limit = 20): AIJob[] {
@@ -2022,5 +2342,36 @@ export class LearnStore {
   countAiJobsToday(): number {
     const start = new Date(); start.setHours(0, 0, 0, 0)
     return Number(this.one<{ n: number }>("SELECT COUNT(*) AS n FROM ai_jobs WHERE created_at >= ? AND kind != 'status'", start.toISOString())?.n ?? 0)
+  }
+
+  getAiBudgetInfo(dailyLimit: number): AiBudgetInfo {
+    const requestedLimit = nonNegativeNumber(dailyLimit)
+    const limit = requestedLimit === undefined ? 0 : Math.trunc(requestedLimit)
+    const start = new Date(); start.setHours(0, 0, 0, 0)
+    const reset = new Date(start); reset.setDate(reset.getDate() + 1)
+    const today = this.one<{ running?: number | null; failed?: number | null }>(
+      `SELECT COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END), 0) AS running,
+              COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0) AS failed
+       FROM ai_jobs WHERE created_at >= ? AND kind != 'status'`,
+      start.toISOString(),
+    )
+    const usedToday = this.countAiJobsToday()
+    return {
+      dailyLimit: limit,
+      usedToday,
+      remainingToday: Math.max(0, limit - usedToday),
+      runningToday: Number(today?.running ?? 0),
+      failedToday: Number(today?.failed ?? 0),
+      resetAt: reset.toISOString(),
+    }
+  }
+
+  markStaleAiJobs(maxAgeMs = 2 * 60 * 60 * 1000): number {
+    const maxAge = nonNegativeNumber(maxAgeMs) ?? 2 * 60 * 60 * 1000
+    const cutoff = new Date(Date.now() - maxAge).toISOString()
+    return this.run(
+      "UPDATE ai_jobs SET status='failed', error=?, finished_at=? WHERE status IN ('queued', 'running') AND created_at < ?",
+      'AI 任务已中断：超时未完成，系统已标记为失败。', nowIso(), cutoff,
+    )
   }
 }

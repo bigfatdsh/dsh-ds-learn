@@ -546,12 +546,30 @@ export interface ImportPreview {
   documentPlan?: { title: string; kind: 'file' | 'share' | 'text'; tags: string[]; chunkCount: number; charCount?: number; docType?: string; outline?: string[]; inputMode?: 'text' | 'pages'; pageCount?: number }
 }
 
+export type ImportBatchStatus =
+  | 'queued' | 'analyzing' | 'answering' | 'preview_ready' | 'partial' | 'blocked'
+  | 'paused' | 'cancelled' | 'preview' | 'committed' | 'undone' | 'failed'
+
+export interface ImportChunkFailure {
+  index: number
+  code?: string
+  message: string
+}
+
+export interface ImportBatchPage {
+  items: ImportBatch[]
+  /** True total across every page, not just the returned slice. */
+  total: number
+  hasMore: boolean
+  nextCursor?: string
+}
+
 export interface ImportBatch {
   id: string
   spaceId: string
   sourceName: string
   sourceKind: string
-  status: 'queued' | 'analyzing' | 'answering' | 'preview_ready' | 'paused' | 'cancelled' | 'preview' | 'committed' | 'undone' | 'failed'
+  status: ImportBatchStatus
   summary: string
   createdAt: ISODate
   committedAt?: ISODate
@@ -563,19 +581,29 @@ export interface ImportBatch {
   docType?: string
   outline?: string[]
   inputMode?: 'text' | 'pages'
+  /** Server-derived: a retry may still succeed if today's AI budget is available. */
+  retryable?: boolean
+  retryReason?: string
 }
 
 export interface ImportJobProgress {
   totalChunks: number
   analyzedChunks: number
   failedChunks: number[]
+  blockedChunks?: number[]
   answered?: number
   conflicts?: number
   unanswered?: number
   matchedFile?: number
   matchedKnowledge?: number
-  stage?: 'classify' | 'analyzing' | 'matching_file' | 'matching_knowledge' | 'answering' | 'merging' | 'ready'
+  stage?: 'classify' | 'analyzing' | 'matching_file' | 'matching_knowledge' | 'answering' | 'merging' | 'ready' | 'partial' | 'blocked'
   message?: string
+  /** Per-chunk, redacted failure details surfaced to the UI. */
+  chunkFailures?: ImportChunkFailure[]
+  budgetBlocked?: boolean
+  budgetLimit?: number
+  callsUsed?: number
+  retryCount?: number
 }
 
 export interface ImportJobState {
@@ -684,6 +712,35 @@ export interface AIJob {
   error?: string
   createdAt: ISODate
   finishedAt?: ISODate
+  model?: string
+  stage?: string
+  batchId?: string
+  maxTokens?: number
+  reasoningEffort?: string
+  finishKind?: string
+  usage?: AiTokenUsage
+  partialChars?: number
+  reasoningChars?: number
+}
+
+/** Token accounting exposed by the DSH LLM stream (fields are absent when the provider omits them). */
+export interface AiTokenUsage {
+  inputTokens?: number
+  outputTokens?: number
+  totalTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  /** Already included in outputTokens when providers report it; never add it again. */
+  reasoningTokens?: number
+}
+
+export interface AiBudgetInfo {
+  dailyLimit: number
+  usedToday: number
+  remainingToday: number
+  runningToday: number
+  failedToday: number
+  resetAt: ISODate
 }
 
 /** Maximum single uploaded material size (42 MiB) for Import Center and legacy knowledge import. */

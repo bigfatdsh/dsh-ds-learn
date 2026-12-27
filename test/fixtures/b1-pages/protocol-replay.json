@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 1,
+  "fixture": "b1-pages",
+  "kind": "protocol-replay",
+  "protocol": "questions-response/v1",
+  "synthetic": true,
+  "realModelOutput": false,
+  "completeHumanGold": false,
+  "studyAnswer": false,
+  "purpose": "Offline-only minimal questions responses for exercising the new question flow and state machine.",
+  "generatedBy": "Hand-authored placeholder data. No provider or model was called to generate this file.",
+  "imageManifest": "./manifest.json",
+  "expected": {
+    "pageCount": 6,
+    "questionsPerPage": [
+      2,
+      1,
+      2,
+      1,
+      2,
+      1
+    ],
+    "totalQuestions": 9
+  },
+  "warnings": [
+    "SYNTHETIC PROTOCOL FIXTURE: NOT A REAL MODEL RESULT AND NOT HUMAN GOLD.",
+    "Every question, reference answer and answerText below is placeholder text. It is not OCR, not extracted exam content, not a verified mathematical answer, and must never be shown or used as a study answer.",
+    "The real B1 page images are bound only by filename. The old production run succeeded on page 2 only (1/6); these synthetic responses make no claim that any page was successfully understood, transcribed or labeled."
+  ],
+  "pages": [
+    {
+      "page": 1,
+      "image": "page-0001.png",
+      "protocol": "questions",
+      "response": {
+        "questions": [
+          {
+            "content": "[SYNTHETIC PLACEHOLDER] Page 1 item 1: protocol replay only; not extracted from the page and not a study question.",
+            "type": "short",
+            "options": [],
+            "answer": {
+              "type": "short",
+              "reference": "[SYNTHETIC PLACEHOLDER] not a study answer"
+            },
+            "answerText": "[SYNTHETIC PLACEHOLDER] not a study answer"
+          },
+          {
+            "content": "[SYNTHETIC PLACEHOLDER] Page 1 item 2: protocol replay only; not extracted from the page and not a study question.",
+            "type": "short",
+            "options": [],
+            "answer": {
+              "type": "short",
+              "reference": "[SYNTHETIC PLACEHOLDER] not a study answer"
+            },
+            "answerText": "[SYNTHETIC PLACEHOLDER] not a study answer"
+          }
+        ]
+      }
+    },
+    {
+      "page": 2,
+      "image": "page-0002.png",
+      "protocol": "questions",
+      "response": {
+        "questions": [
+          {
+            "content": "[SYNTHETIC PLACEHOLDER] Page 2 item 1: protocol replay only; not extracted from the page and not a study question.",
+            "type": "short",
+            "options": [],
+            "answer": {
+              "type": "short",
+              "reference": "[SYNTHETIC PLACEHOLDER] not a study answer"
+            },
+            "answerText": "[SYNTHETIC PLACEHOLDER] not a study answer"
+          }
+        ]
+      }
+    },
+    {
+      "page": 3,
+      "image": "page-0003.png",
+      "protocol": "questions",
+      "response": {
+        "questions": [
+          {
+            "content": "[SYNTHETIC PLACEHOLDER] Page 3 item 1: protocol replay only; not extracted from the page and not a study question.",
+            "type": "short",
+            "options": [],
+            "answer": {
+              "type": "short",
+              "reference": "[SYNTHETIC PLACEHOLDER] not a study answer"
+            },
+            "answerText": "[SYNTHETIC PLACEHOLDER] not a study answer"
+          },
+          {
+            "content": "[SYNTHETIC PLACEHOLDER] Page 3 item 2: protocol replay only; not extracted from the page and not a study question.",
+            "type": "short",
+            "options": [],
+            "answer": {
+              "type": "short",
+              "reference": "[SYNTHETIC PLACEHOLDER] not a study answer"
+            },
+            "answerText": "[SYNTHETIC PLACEHOLDER] not a study answer"
+          }
+        ]
+      }
+    },
+    {
+      "page": 4,
+      "image": "page-0004.png",
+      "protocol": "questions",
+      "response": {
+        "questions": [
+          {
+            "content": "[SYNTHETIC PLACEHOLDER] Page 4 item 1: protocol replay only; not extracted from the page and not a study question.",
+            "type": "short",
+            "options": [],
+            "answer": {
+              "type": "short",
+              "reference": "[SYNTHETIC PLACEHOLDER] not a study answer"
+            },
+            "answerText": "[SYNTHETIC PLACEHOLDER] not a study answer"
+          }
+        ]
+      }
+    },
+    {
+      "page": 5,
+      "image": "page-0005.png",
+      "protocol": "questions",
+      "response": {
+        "questions": [
+          {
+            "content": "[SYNTHETIC PLACEHOLDER] Page 5 item 1: protocol replay only; not extracted from the page and not a study question.",
+            "type": "short",
+            "options": [],
+            "answer": {
+              "type": "short",
+              "reference": "[SYNTHETIC PLACEHOLDER] not a study answer"
+            },
+            "answerText": "[SYNTHETIC PLACEHOLDER] not a study answer"
+          },
+          {
+            "content": "[SYNTHETIC PLACEHOLDER] Page 5 item 2: protocol replay only; not extracted from the page and not a study question.",
+            "type": "short",
+            "options": [],
+            "answer": {
+              "type": "short",
+              "reference": "[SYNTHETIC PLACEHOLDER] not a study answer"
+            },
+            "answerText": "[SYNTHETIC PLACEHOLDER] not a study answer"
+          }
+        ]
+      }
+    },
+    {
+      "page": 6,
+      "image": "page-0006.png",
+      "protocol": "questions",
+      "response": {
+        "questions": [
+          {
+            "content": "[SYNTHETIC PLACEHOLDER] Page 6 item 1: protocol replay only; not extracted from the page and not a study question.",
+            "type": "short",
+            "options": [],
+            "answer": {
+              "type": "short",
+              "reference": "[SYNTHETIC PLACEHOLDER] not a study answer"
+            },
+            "answerText": "[SYNTHETIC PLACEHOLDER] not a study answer"
+          }
+        ]
+      }
+    }
+  ]
+}

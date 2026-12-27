@@ -148,34 +148,59 @@ function answerFillFake(secondAccepted) {
   }
 }
 
-test('missing source answers are filled only when two independent AI solves agree (ai_verified)', async () => {
+test('fillMissingAnswers fills missing answers only when two independent AI solves agree (ai_verified)', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = answerFillFake(['1.414'])
     service.ai = fake.ai
     const boot = await service.dispatch('app.bootstrap', {})
-    const preview = await service.dispatch('imports.preview', { spaceId: boot.spaces[0].id, text: '无答案的填空复习题。'.repeat(20), fileName: 'fill.md' })
+    const spaceId = boot.spaces[0].id
+    const sourceName = 'fill.md'
+    const extracted = await fake.ai.analyzeImport({
+      spaceId, sourceName, sourceKind: 'file', text: '无答案的填空复习题。',
+      chunk: { index: 0, total: 1 }, stage: 'questions',
+    })
+    const questions = extracted.data.questions
+    const result = await service.fillMissingAnswers({
+      spaceId, sourceName, questions,
+      chunks: [{ index: 0, start: 0, end: 10, text: '无答案的填空复习题。' }],
+      fullText: '无答案的填空复习题。',
+    })
     assert.deepEqual(fake.passes, ['A', 'B'])
-    assert.equal(preview.questions.length, 1)
-    const q = preview.questions[0]
+    assert.equal(result.filled, 1)
+    assert.equal(result.conflicts, 0)
+    assert.equal(questions.length, 1)
+    const q = questions[0]
     assert.equal(q.answerSource, 'ai_verified')
     assert.equal(q.answerStatus, 'ready')
     assert.equal(q.status, 'active')
     assert.deepEqual(q.answer.accepted, ['1.414'])
     assert.equal(q.answerText, '1.414')
     assert.equal(q.answerReasoning, 'A 的推导')
-    assert.ok(preview.summary.includes('AI 已补答 1 道缺答案题'))
   } finally { cleanup() }
 })
 
-test('conflicting independent AI solves are stored as ai_conflict with no graded answer', async () => {
+test('fillMissingAnswers stores conflicting independent AI solves as ai_conflict with no graded answer', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = answerFillFake(['9.9'])
     service.ai = fake.ai
     const boot = await service.dispatch('app.bootstrap', {})
-    const preview = await service.dispatch('imports.preview', { spaceId: boot.spaces[0].id, text: '无答案的填空复习题。'.repeat(20), fileName: 'fill.md' })
-    const q = preview.questions[0]
+    const spaceId = boot.spaces[0].id
+    const sourceName = 'fill.md'
+    const extracted = await fake.ai.analyzeImport({
+      spaceId, sourceName, sourceKind: 'file', text: '无答案的填空复习题。',
+      chunk: { index: 0, total: 1 }, stage: 'questions',
+    })
+    const questions = extracted.data.questions
+    const result = await service.fillMissingAnswers({
+      spaceId, sourceName, questions,
+      chunks: [{ index: 0, start: 0, end: 10, text: '无答案的填空复习题。' }],
+      fullText: '无答案的填空复习题。',
+    })
+    assert.equal(result.filled, 0)
+    assert.equal(result.conflicts, 1)
+    const q = questions[0]
     assert.equal(q.answerSource, 'ai_conflict')
     assert.equal(q.answerStatus, 'conflict')
     assert.equal(q.status, 'needs_review')
@@ -185,7 +210,6 @@ test('conflicting independent AI solves are stored as ai_conflict with no graded
     assert.deepEqual(draft.first.answer.accepted, ['1.414'])
     assert.deepEqual(draft.second.answer.accepted, ['9.9'])
     assert.match(q.warning, /两次独立 AI 解答不一致/)
-    assert.ok(preview.warnings.some(w => /两次独立 AI 解答不一致/.test(w)))
   } finally { cleanup() }
 })
 

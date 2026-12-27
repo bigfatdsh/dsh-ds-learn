@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { LearnStore } from '../src/host/store.ts'
-import { LearnService } from '../src/host/service.ts'
+import { APP_VERSION, LearnService } from '../src/host/service.ts'
 
 function makeService() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-learn-service-'))
@@ -18,7 +18,7 @@ test('RPC service flow: bootstrap → create → quiz → report → backup', as
   const { service, dir, cleanup } = makeService()
   try {
     const boot = await service.dispatch('app.bootstrap', {})
-    assert.equal(boot.version, '0.9.0')
+    assert.equal(boot.version, APP_VERSION)
     assert.equal(boot.spaces.length, 1)
     assert.equal(boot.aiAvailable, false)
     const space = boot.spaces[0]
@@ -66,7 +66,8 @@ test('AI-only import: without the model nothing is semantically parsed and no lo
     assert.equal(preview.nodes.length, 0)
     assert.ok(preview.coverage.totalChunks >= 1)
     assert.equal(preview.coverage.analyzedChunks, 0)
-    assert.ok(preview.warnings.some(w => /AI 当前不可用|没有使用本地规则/.test(w)))
+    assert.deepEqual(preview.coverage.failedChunks, [0])
+    assert.ok(preview.warnings.some(w => /未完成模型分析|没有用本地规则替代|AI 分析未成功/.test(w)))
   } finally { cleanup() }
 })
 

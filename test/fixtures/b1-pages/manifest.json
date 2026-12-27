@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "fixture": "b1-pages",
+  "kind": "production-rendered-page-images",
+  "synthetic": false,
+  "source": {
+    "batchId": "imp_0076def3-c007-4b93-9c93-126dcd7751df",
+    "pdfName": "高等数学B1复习题（2025）.pdf",
+    "pdfBytes": 366593,
+    "pdfSha256": "cd9e7e2f6f2064da962964a63c350aa1500143271812d21f9bd1f1bd80bd9c99",
+    "productionImportDir": "~/.dsh/ds-learn/desktop/imports/imp_0076def3-c007-4b93-9c93-126dcd7751df",
+    "renderer": "DS Learn production page renderer (PDFKit via src/host/render.ts, scale 2)"
+  },
+  "oldRun": {
+    "description": "v0.9.0 production import attempt for this batch; only page 2 succeeded (1/6).",
+    "batchStatus": "preview_ready",
+    "succeededPages": [
+      2
+    ],
+    "failedPages": [
+      1,
+      3,
+      4,
+      5,
+      6
+    ],
+    "failures": [
+      {
+        "page": 1,
+        "code": "AI_OUTPUT_TRUNCATED"
+      },
+      {
+        "page": 3,
+        "code": "AI_OUTPUT_TRUNCATED"
+      },
+      {
+        "page": 4,
+        "code": "AI_OUTPUT_TRUNCATED"
+      },
+      {
+        "page": 5,
+        "code": "AI_OUTPUT_TRUNCATED"
+      },
+      {
+        "page": 6,
+        "code": "AI_BUDGET_EXCEEDED"
+      }
+    ]
+  },
+  "notes": [
+    "6 张 PNG 是真实生产导入批次 pages/ 目录文件的原字节副本，未截图、未裁剪、未缩放、未重新编码。",
+    "旧 run 只有第 2 页成功（1/6）：第 1、3、4、5 页 AI_OUTPUT_TRUNCATED，第 6 页 AI_BUDGET_EXCEEDED。图片存在只证明渲染成功，不证明 AI 已成功转写或结构化。",
+    "不是完整人工金标：没有逐页人工核对的题目、答案、分值或页归属；页面图像和 protocol-replay JSON 都不能当作已验收的学习答案。"
+  ],
+  "pages": [
+    {
+      "page": 1,
+      "file": "page-0001.png",
+      "mime": "image/png",
+      "bytes": 211624,
+      "sha256": "72fd81b00c389c73f19af20cdeaf05d358af79a7ef678d043b0ffc8839bc2519",
+      "width": 1190,
+      "height": 1684
+    },
+    {
+      "page": 2,
+      "file": "page-0002.png",
+      "mime": "image/png",
+      "bytes": 222120,
+      "sha256": "04f740e6397d052f1a8cb21c557034f4ec2425f91f905a351a8365232fd3d6c7",
+      "width": 1190,
+      "height": 1684
+    },
+    {
+      "page": 3,
+      "file": "page-0003.png",
+      "mime": "image/png",
+      "bytes": 277575,
+      "sha256": "8e6cf2fc92ceb873f705e7bd55f67fd016716bb8e6b62ea4a2706b78d35fd49e",
+      "width": 1190,
+      "height": 1684
+    },
+    {
+      "page": 4,
+      "file": "page-0004.png",
+      "mime": "image/png",
+      "bytes": 196340,
+      "sha256": "dd3e3bf15f274a086a5767d93e446aab72e99aca1039645dab8e374b6ca826b3",
+      "width": 1190,
+      "height": 1684
+    },
+    {
+      "page": 5,
+      "file": "page-0005.png",
+      "mime": "image/png",
+      "bytes": 191153,
+      "sha256": "290c4ad8dd9ea79968ea52fc92e638817d15ddc97cb80d7bb5e7e37c484fdd9b",
+      "width": 1190,
+      "height": 1684
+    },
+    {
+      "page": 6,
+      "file": "page-0006.png",
+      "mime": "image/png",
+      "bytes": 244261,
+      "sha256": "0bf3378b9efd87307b483f4433af712c9a2938c1bf5d437fa9c2dd6caeb90803",
+      "width": 1190,
+      "height": 1684
+    }
+  ]
+}

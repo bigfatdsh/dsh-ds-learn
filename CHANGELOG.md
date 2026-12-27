@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.10.0 — 2026-12-27
+
+题目优先关键路径：把「先拿到题目」作为导入唯一必需输出，修复 v0.9.0 真实 6 页高数 PDF 只成功 1/6 页的设计根因。**离线门禁通过；真实 provider 6/6 仍待验收。**
+
+### 根因（v0.9.0 真实失败）
+
+- 根因不是简单调大 `maxTokens`：每页先 `transcribe` 再 `structured`，要求全文转写 + 知识点（每节点可含长 `contentMarkdown`）+ 关系 + 题目 + 答案区 + 相似题 + evidence；输出义务过大且 schema 顺序把知识点放在题目前面，6000 token 预算先耗在用户不急需的内容上。路由 `reasoningEffort: max` 与 `maxTokens` 并用时还会占用输出预算（出现 6000 tokens、partialText 0 字符仍 `finish=max-tokens`）。
+- 真实批次 `imp_0076def3-c007-4b93-9c93-126dcd7751df`（6 页）：1 页成功、5 页失败（4 页 `AI_OUTPUT_TRUNCATED`、第 6 页 `AI_BUDGET_EXCEEDED`）；单批 19 次 `import.analyze` 把当日 30 次额度耗尽。`structured` 二分成功子片只在整页成功时落盘，部分成功会整页丢弃；`transcribe` 截断无恢复；旧 `retry` 仍用同一图片/prompt/6000/reasoning max 原样重发；遗留 `running` job 也计入额度。
+- 状态与提交不诚实：只要有成功块就 `preview_ready`（1/6 仍“预览已就绪”），旧 `preview_ready`（含 0/3、1/6）不做校正；部分成功只警告、不强制阻断提交；块级错误不回传 UI；历史只取前 30 条、无真实 total/分页，失败记录被新记录挤走；无取消按钮；`imports.start` 在返回前同步渲染 PDF/Office 却写成“立即返回”。
+
+### 关键路径（题目优先）
+
+- 新增 `analyzeImport stage: 'questions'`：页面模式仍每页 1 个窗口（1 页 1 chunk），文本按块；每页/块**仅 1 次请求**、`reasoningEffort: 'off'`、`allowRepair: false`（不自动二分、不追加修复调用）。只返回 `questions`（题干、题型、选项、材料已有答案、题号）；不再请求 transcript、nodes、edges、answerKeys、相似题。输出档位 16000/24000/32000 tokens（首轮 16000；重试计数 1→24000、2→32000），实际发送值按 `cfg.maxTokens` 夹取；页面 180s / 文本 90s。`reasoningEffort` 不支持时按 `off → low → 不显式指定` 解析降级（不额外发模型请求）。
+- 空题保护：`questions` 原始数组为空时必须带 1–200 字 `noQuestionsReason` 才可视为合法无题块；空数组无理由、或原始有题但归一化后为空，抛 `AI_EMPTY_QUESTIONS` 记该块失败，不当成功。
+- 已完成块立即写 `import_chunks`；单块失败/阻断不影响其他块，成功页/块的结果全部保留。全部块 `done` 才 `preview_ready`；有成功也有未完成 → `partial`；零成功且额度受限 → `blocked`；其余零成功 → `failed`。块级失败带 code/message（`chunkFailures`），进度带 `failedChunks`/`blockedChunks`/`chunkFailures` 并回传 UI。
+- 旧能力（全文转写、文档分类/目录/主题、知识点与关系、答案区匹配、知识库匹配、双解补答/AI 验证、相似题）**保留代码与历史数据但不在新关键路径自动执行，未恢复自动执行**；相关私有方法当前已无调用点（仅旧批次历史数据/遗留代码存在），旧预览与已保存的题目/节点/答案来源标签不丢，仍可查看，提交按当前 partial/`allowPartial` 规则处理。页面导入无全文转写时，`preview.transcript` 及知识库正文为明确标注的「题目优先索引文本」（由已提取题目、答案与无题说明拼成，非完整原文）；文本导入保留原始正文。
+
+### 预算、观测与重试
+
+- 每请求一行 `ai_jobs`：迁移 v8 给 `ai_jobs` 增加 `batch_id`/`run_id`/`stage` 及索引；`result` 记录 `finishKind`/`maxTokens`/`reasoningEffort`/`partialChars`/`reasoningChars`/`usage`（input/output/total/cacheRead/cacheWrite/reasoning tokens，reasoning 已含在 output 时不重复累加）。
+- 每批 AI 调用硬上限 `max(3, 块数×3)`（页面即 `页数×3`，含重试），按 `ai_jobs.batch_id` 行数计数（失败/重试请求都算）；达到即把尚未处理的块标 `blocked` 并停止。新增 `ai.budget` RPC 与 `getAiBudgetInfo`（dailyLimit/usedToday/remainingToday/runningToday/failedToday/resetAt，失败/运行中也计数）；`imports.start` 与重试前预检，额度 0 时以 `AI_BUDGET_EXCEEDED` 拒绝并带重置时间、不创建任务；`markStaleAiJobs` 清理超时 running（不退还已用次数）。`startImportJob` 仍同步做文件解码/保存与 PDF/Office 页面渲染，之后 AI 提取才转入后台（不宣称立即返回）。
+- 重试仅把 `failed`/`blocked` 重置为 `pending`，`done` 不重跑；正常最多 2 次 retry（24000 → 32000 tokens；`retryCount≥2` 拒绝）；额度中断的 `blocked`（`budgetBlocked=true`）在额度恢复后可 `resume`/`retry` 续跑未完成块（仍受批 cap 与重试次数约束）。增加可重试性预检（无原文/页面、运行中、暂停中、已提交/撤销/取消、无预算等拒绝并给原因）。暂停/继续/取消在块间生效，取消保留已完成结果；已有 `done` 的取消批次读取层按 `partial` 展示、可预览，提交须显式 `allowPartial`。刷新/重启 best-effort 恢复未暂停的 `queued`/`analyzing` 任务。
+- 进度新增 `budgetLimit`/`callsUsed`/`budgetBlocked`/`retryCount`/`failedChunks`/`blockedChunks`/`chunkFailures`；`ai.budget` 显示重置时间。
+
+### 历史、提交与界面
+
+- 新增 `imports.listPage`（`limit` 默认 30 最大 100 + 不透明 seen-set `cursor`），返回真实 `total`/`hasMore`/`nextCursor`；游标携带已返回的 seen 集合，跨页期间状态变化不重复返回已见项、不漏未读项。排序：进行中（`queued`/`analyzing`/`answering`）优先 → `failed`/`partial`/`blocked`（及已有 `done` 的 `cancelled`、旧 `preview_ready` 带失败/阻断/额度标记）→ `preview_ready` → 其他，再按 `created_at DESC, id DESC`；新增 `import_batches` 复合索引。UI 支持「加载更多」并按真实 total 展示，活跃任务与失败加载自动轮询（带退避），不再只有前 30 条不可达。
+- `imports.commit` 新增 `allowPartial`：`partial`（含已有 `done` 的取消批次）必须显式 `allowPartial:true`；UI 默认禁用普通确认，必须勾选「仅导入已完成部分」按钮才可用；`failed`/`blocked` 即使有成功内容也不能直接提交（需先重试未完成块，无成功内容直接拒绝）；完整覆盖才能普通确认；旧记录同样适用。旧 `preview_ready` 但进度不完整/有失败阻断/额度标记的记录在服务读取层归一为 `partial`（`imports.job` / `imports.listPage`；原 error 为空时附「旧记录状态校正」，UI `effectiveBatchStatus` 同步派生；不重写库中旧状态）。
+- 导入页新增今日 AI 额度条（已用/上限/剩余/重置时间与额度引导）、逐块失败详情（code + 页/块位置）、取消按钮、重试禁用原因、`lastResult` 清理、移动端样式；部分成功展示「仅导入已完成部分」二次确认。
+
+### 数据与迁移
+
+- 迁移 v8（增量）：`ai_jobs` 加 `batch_id`/`run_id`/`stage`；新增索引 `idx_ai_jobs_batch(batch_id, created_at)`、`idx_ai_jobs_run(run_id)`、`idx_import_batches_space_cursor(space_id, created_at DESC, id DESC)`。不改既有列/表。
+- 真实库副本 v7→v8 演练：18 张既有表行数一致；`import_chunks`/`import_batches` 状态与 `ai_jobs` 全量行逐项比对一致；`integrity_check=ok`、`foreign_key_check=0`。
+
+### 验证边界（未宣称完成）
+
+- 已执行（2026-12-27，本机 macOS，Node v24.22.3）：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **148/148** 通过（约 16.2s；离线 fake AI / 协议回放 / SQLite，0 真实 provider）；`node scripts/build.mjs` 成功；`node scripts/check.mjs` **45/45** 通过（移除恒真门禁、新增版本宿主包检查）。新增/调整 `test/import-v010.integration.test.mjs`、`test/service-v010.test.mjs`、`test/store-v010.test.mjs`、`test/ai-minimal-extraction.test.mjs`、`test/client-import-state.test.mjs` 及 `test/fixtures/b1-pages/`。其中 `test/fixtures/b1-pages/source.pdf`（6 页真实 PDF）走真实页面渲染 → 真实 `LearnService`/`LearnAI` → fake `llm.stream` 回放 synthetic protocol questions 的离线 E2E 通过：6/6、9 题、6 个 AIJob、每页哈希匹配；仍是 synthetic 离线回放，不是真实 provider 验收。
+- **真实额度 30/30 已用尽**（`resetAt` 2026-12-27T16:00:00.000Z）；旧真实批次仍 1/6；**真实 provider 6/6 E2E 尚未验收**。插件已通过 `plugin_manager` `remove_bundle` + `install_bundle` 应用（`application: "applied"`，version 0.10.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），当前运行实例已加载新 host；浏览器页面需刷新才能看到新 UI。离线通过不代表真实 6/6 通过。
+- 仍存在：页面/图片无独立页数或像素硬上限；PDF/Office 渲染仍在 `imports.start` 同步执行（长渲染期间无 job 进度/不能取消）；真实密集页在 16000/24000/32000 请求档位（实际按 `cfg.maxTokens` 夹取）下能否 6/6 成功仍需真实 provider 实测。
+
 ## 0.9.0 — 2026-12-27
 
 全面修复 AI 截断与失败恢复（导入 + 其他 AI 模块 + 独立审计修复）。

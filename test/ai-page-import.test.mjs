@@ -5,7 +5,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { LearnStore } from '../src/host/store.ts'
 import { LearnService } from '../src/host/service.ts'
-import { LearnAI } from '../src/host/ai.ts'
 
 function makeService() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-learn-page-import-'))
@@ -14,7 +13,6 @@ function makeService() {
   return { service, dir, cleanup: () => { store.close(); fs.rmSync(dir, { recursive: true, force: true }) } }
 }
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
-const realNormalizer = Object.create(LearnAI.prototype)
 
 function makeMiniPdf() {
   const objects = [
@@ -47,25 +45,25 @@ function fakePageAi() {
     calls,
     ai: {
       status: async () => ({ available: true }),
-      normalizeMatchedAnswer: (input) => realNormalizer.normalizeMatchedAnswer(input),
-      answerQuestions: async () => ({ jobId: 'noop', data: [] }),
       analyzeImport: async (input) => {
-        calls.push({ stage: input.stage, pages: input.pages?.length ?? 0, text: input.text, window: input.window })
-        const transcript = `## 页面窗口 ${input.chunk.index + 1}\n\nAI 读取页面：第 1 题 1+1=?`
-        if (input.stage === 'transcribe') {
-          return { jobId: 'page-transcribe-' + input.chunk.index, data: { summary: `页面窗口 ${input.chunk.index + 1}`, transcript, nodes: [], edges: [], questions: [], answerKeys: [] } }
-        }
+        const pages = input.pages ?? []
+        calls.push({
+          stage: input.stage, pages: pages.length, text: input.text, window: input.window, chunk: input.chunk,
+          batchId: input.batchId, reasoningEffort: input.reasoningEffort, pageNumbers: pages.map(page => page.pageNumber),
+        })
+        if (input.stage !== 'questions') throw new Error(`v0.10 page import must use questions-only stage, got ${input.stage}`)
         const questions = input.chunk.index === 0 ? [{
           key: 'qAI1', spaceId: input.spaceId, content: 'AI 从页面图片读取的题：1+1=?', type: 'numeric', options: [],
-          answer: { type: 'numeric', value: 0 }, answerText: '', explanation: '', difficulty: 1, subject: '数学', tags: [],
+          answer: { type: 'numeric', value: 2 }, answerText: '2', explanation: '1+1=2', difficulty: 1, subject: '数学', tags: [],
           aiGenerated: true, selected: true, source: { kind: 'file', fileName: input.sourceName, chunkIndex: 0 },
-          status: 'needs_review', answerSource: 'missing', answerStatus: 'needs_review',
+          status: 'active', answerSource: 'material', answerStatus: 'ready',
+          ...(pages.length > 0 ? { sourcePage: pages[0].pageNumber } : {}),
         }] : []
         return {
           jobId: 'page-job-' + input.chunk.index,
           data: {
             summary: `页面窗口 ${input.chunk.index + 1}`,
-            transcript: input.stage === 'structured' ? '' : transcript,
+            transcript: '',
             nodes: [], edges: [], answerKeys: [],
             questions,
           },
@@ -98,34 +96,41 @@ test('PDF upload is rendered to page images and sent directly to the AI page pip
     assert.equal(ready.job.status, 'preview_ready', JSON.stringify(ready.job.error))
     assert.equal(ready.job.inputMode, 'pages')
     assert.equal(ready.job.progress.analyzedChunks, 1)
-    const transcribe = fake.calls.find(c => c.stage === 'transcribe')
-    const structured = fake.calls.find(c => c.stage === 'structured')
-    assert.ok(transcribe)
-    assert.ok(structured)
-    assert.equal(fake.calls.filter(c => c.stage === 'transcribe').length, 1)
-    assert.equal(transcribe.pages, 1)
-    assert.equal(transcribe.text, '', 'page mode must not pass locally extracted PDF text')
-    assert.equal(transcribe.window.index, 0)
-    assert.equal(structured.pages, 0)
-    assert.match(structured.text, /AI 读取页面/)
-    assert.match(ready.preview.transcript, /AI 读取页面/)
+    assert.equal(fake.calls.length, 1)
+    const call = fake.calls[0]
+    assert.equal(call.stage, 'questions')
+    assert.equal(call.pages, 1)
+    assert.deepEqual(call.pageNumbers, [1])
+    assert.equal(call.text, '', 'page mode must not pass locally extracted PDF text')
+    assert.equal(call.batchId, started.job.id)
+    assert.equal(call.reasoningEffort, 'off')
+    assert.match(String(ready.preview.transcript), /^【题目优先索引：关键路径未做全文转写/)
+    assert.match(String(ready.preview.transcript), /AI 从页面图片读取的题：1\+1=\?/)
+    assert.ok(ready.preview.warnings.some(w => /索引文本（非完整原文）/.test(w)))
     assert.equal(ready.preview.engine, 'ai')
     assert.equal(ready.preview.documentPlan.inputMode, 'pages')
     assert.equal(ready.preview.documentPlan.pageCount, 1)
     assert.equal(ready.preview.questions.length, 1)
     assert.equal(ready.preview.questions[0].content, 'AI 从页面图片读取的题：1+1=?')
-    // Commit creates the knowledge document from the AI transcript (source_text is empty in page mode).
-    const commit = await service.dispatch('imports.commit', { spaceId, batchId: ready.job.id, selected: { questions: ['q1'], nodes: [], edges: [] } })
+    assert.equal(ready.preview.questions[0].sourcePage, 1)
+    // v0.10 questions-only page import has no full transcript. Its knowledge document is
+    // explicitly labelled as a question-only index, not as the source text.
+    const commit = await service.dispatch('imports.commit', {
+      spaceId, batchId: ready.job.id,
+      selected: { questions: [ready.preview.questions[0].key], nodes: [], edges: [] },
+    })
+    assert.equal(commit.created.questions.length, 1)
     assert.equal(commit.created.documents.length, 1)
     const docs = await service.dispatch('knowledge.list', { spaceId })
     assert.equal(docs.length, 1)
     const doc = await service.dispatch('knowledge.get', { spaceId, id: docs[0].id })
-    assert.match(doc.text, /AI 读取页面/)
+    assert.match(doc.text, /^【题目优先索引：关键路径未做全文转写/)
+    assert.match(doc.text, /AI 从页面图片读取的题：1\+1=\?/)
     assert.equal(doc.source.inputMode, 'pages')
   } finally { cleanup() }
 })
 
-test('image uploads are accepted directly as AI page images', { skip: process.platform !== 'darwin' }, async () => {
+test('image uploads are sent directly as questions-only page images', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = fakePageAi()
@@ -136,9 +141,15 @@ test('image uploads are accepted directly as AI page images', { skip: process.pl
     const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready' || s.job.status === 'failed')
     assert.equal(ready.job.status, 'preview_ready', JSON.stringify(ready.job.error))
     assert.equal(ready.job.inputMode, 'pages')
+    assert.equal(fake.calls.length, 1)
+    assert.equal(fake.calls[0].stage, 'questions')
     assert.equal(fake.calls[0].pages, 1)
+    assert.deepEqual(fake.calls[0].pageNumbers, [1])
     assert.equal(fake.calls[0].text, '')
-    assert.match(ready.preview.transcript, /AI 读取页面/)
+    assert.equal(fake.calls[0].reasoningEffort, 'off')
+    assert.equal(ready.preview.questions.length, 1)
+    assert.equal(ready.preview.questions[0].sourcePage, 1)
+    assert.match(String(ready.preview.transcript), /^【题目优先索引：关键路径未做全文转写/)
   } finally { cleanup() }
 })
 
@@ -154,6 +165,8 @@ test('text-like uploads are handed over as raw text without CSV/Markdown parsing
     const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready' || s.job.status === 'failed')
     assert.equal(ready.job.status, 'preview_ready', JSON.stringify(ready.job.error))
     assert.equal(ready.job.inputMode, 'text')
+    assert.equal(fake.calls[0].stage, 'questions')
+    assert.equal(fake.calls[0].reasoningEffort, 'off')
     assert.equal(fake.calls[0].text, raw)
     assert.equal(fake.calls[0].pages, 0)
   } finally { cleanup() }

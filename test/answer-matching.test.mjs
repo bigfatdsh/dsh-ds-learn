@@ -62,41 +62,52 @@ function baseFake(overrides = {}) {
     },
     normalizeMatchedAnswer: (input) => realNormalizer.normalizeMatchedAnswer(input),
     answerQuestions: async () => { calls.answer += 1; return { jobId: 'answer-noop', data: [] } },
+    matchAnswerKeys: async () => { calls.keyMatch += 1; return { jobId: 'key-noop', data: [] } },
+    matchKnowledgeAnswers: async () => { calls.kbMatch += 1; return { jobId: 'kb-noop', data: [] } },
     ...overrides,
   }
   return { ai, calls }
 }
 
-test('file answer-key entries match across chunks deterministically and never trigger two-pass AI fill', async () => {
+test('file answer-key entries match across chunks deterministically without model fallback or fill', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = baseFake()
     service.ai = fake.ai
     const boot = await service.dispatch('app.bootstrap', {})
     const spaceId = boot.spaces[0].id
-    const started = await service.dispatch('imports.start', { spaceId, text: longText(), fileName: '答案区.md' })
-    const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready')
-    assert.equal(ready.preview.questions.length, 2)
-    for (const q of ready.preview.questions) {
+    const sourceName = '答案区.md'
+    const first = await fake.ai.analyzeImport({
+      spaceId, sourceName, sourceKind: 'file', text: '题干内容', chunk: { index: 0, total: 2 }, stage: 'questions',
+    })
+    const second = await fake.ai.analyzeImport({
+      spaceId, sourceName, sourceKind: 'file', text: '答案内容', chunk: { index: 1, total: 2 }, stage: 'questions',
+    })
+    const questions = first.data.questions
+    const result = await service.matchFileAnswerKeys({
+      spaceId, sourceName, questions, answerKeys: second.data.answerKeys,
+    })
+    assert.equal(result.matched, 2)
+    assert.equal(questions.length, 2)
+    for (const q of questions) {
       assert.equal(q.answerSource, 'material_matched')
       assert.equal(q.answerStatus, 'ready')
       assert.equal(q.status, 'active')
       assert.match(q.answerRef, /"matchedFrom":"file_answer_key"/)
       assert.match(q.answerRef, /"matchedBy":"deterministic"/)
+      assert.match(q.answerRef, /"sourceChunkIndex":1/)
       assert.ok(q.answerEvidence)
     }
-    assert.equal(ready.preview.questions[0].answerText, 'B')
-    assert.equal(ready.preview.questions[0].answer.choice, 'B')
-    assert.equal(ready.preview.questions[0].explanation, '7 是质数')
+    assert.equal(questions[0].answerText, 'B')
+    assert.equal(questions[0].answer.choice, 'B')
+    assert.equal(questions[0].explanation, '7 是质数')
     assert.equal(fake.calls.keyMatch, 0)
+    assert.equal(fake.calls.kbMatch, 0)
     assert.equal(fake.calls.answer, 0)
-    assert.equal(ready.job.progress.matchedFile, 2)
-    assert.match(ready.preview.summary, /文件答案区匹配 2 题/)
-    assert.equal((await service.dispatch('imports.job', { spaceId, jobId: started.job.id })).job.docType, undefined)
   } finally { cleanup() }
 })
 
-test('model fallback can pair a missing question with a leftover file answer-key entry', async () => {
+test('matchFileAnswerKeys model fallback can pair an ambiguous question with a leftover file answer-key entry', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = baseFake({
@@ -115,17 +126,28 @@ test('model fallback can pair a missing question with a leftover file answer-key
     service.ai = fake.ai
     const boot = await service.dispatch('app.bootstrap', {})
     const spaceId = boot.spaces[0].id
-    const started = await service.dispatch('imports.start', { spaceId, text: longText(), fileName: '模型匹配.md' })
-    const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready')
+    const sourceName = '模型匹配.md'
+    const first = await fake.ai.analyzeImport({
+      spaceId, sourceName, sourceKind: 'file', text: '题干内容', chunk: { index: 0, total: 2 }, stage: 'questions',
+    })
+    const second = await fake.ai.analyzeImport({
+      spaceId, sourceName, sourceKind: 'file', text: '答案内容', chunk: { index: 1, total: 2 }, stage: 'questions',
+    })
+    const q = first.data.questions[0]
+    const result = await service.matchFileAnswerKeys({
+      spaceId, sourceName, questions: [q], answerKeys: second.data.answerKeys,
+    })
+    assert.equal(result.matched, 1)
     assert.equal(fake.calls.keyMatch, 1)
+    assert.equal(fake.calls.kbMatch, 0)
     assert.equal(fake.calls.answer, 0)
-    assert.equal(ready.preview.questions[0].answerSource, 'material_matched')
-    assert.match(ready.preview.questions[0].answerRef, /"matchedBy":"model"/)
-    assert.equal(ready.preview.questions[0].answerText, 'B')
+    assert.equal(q.answerSource, 'material_matched')
+    assert.match(q.answerRef, /"matchedBy":"model"/)
+    assert.equal(q.answerText, 'B')
   } finally { cleanup() }
 })
 
-test('knowledge base retrieval matches the same question with provenance and skips AI fill', async () => {
+test('matchKnowledgeBaseAnswers matches the same question with provenance and skips AI fill', async () => {
   const { service, cleanup } = makeService()
   try {
     const boot = await service.dispatch('app.bootstrap', {})
@@ -155,11 +177,18 @@ test('knowledge base retrieval matches the same question with provenance and ski
       },
     })
     service.ai = fake.ai
-    const started = await service.dispatch('imports.start', { spaceId, text: longText(), fileName: '知识库匹配.md' })
-    const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready')
+    const sourceName = '知识库匹配.md'
+    const extracted = await fake.ai.analyzeImport({
+      spaceId, sourceName, sourceKind: 'file', text: '计算：1+1=?', chunk: { index: 0, total: 1 }, stage: 'questions',
+    })
+    const q = extracted.data.questions[0]
+    const result = await service.matchKnowledgeBaseAnswers({
+      spaceId, questions: [q], preferredTags: ['数学'], excludeBatchId: 'imp-not-this-doc',
+    })
+    assert.equal(result.matched, 1)
     assert.equal(fake.calls.kbMatch, 1)
+    assert.equal(fake.calls.keyMatch, 0)
     assert.equal(fake.calls.answer, 0)
-    const q = ready.preview.questions[0]
     assert.equal(q.answerSource, 'knowledge_matched')
     assert.equal(q.answerStatus, 'ready')
     assert.equal(q.answer.value, 2)
@@ -170,8 +199,6 @@ test('knowledge base retrieval matches the same question with provenance and ski
     assert.equal(ref.knowledgeDocTitle, '高数练习答案')
     assert.equal(ref.knowledgeOrdinal, 0)
     assert.match(q.answerEvidence, /答案：2/)
-    assert.equal(ready.job.progress.matchedKnowledge, 1)
-    assert.match(ready.preview.summary, /知识库匹配 1 题/)
   } finally { cleanup() }
 })
 

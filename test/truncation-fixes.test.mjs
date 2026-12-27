@@ -66,10 +66,6 @@ async function waitJob(service, spaceId, jobId, pred, timeoutMs = 15000) {
   throw new Error('job wait timeout: ' + JSON.stringify({ status: last?.job?.status, error: last?.job?.error, progress: last?.job?.progress }))
 }
 
-function classifyOk() {
-  return { jobId: 'job-classify', data: { docType: 'exam', subjectTags: ['数学'], outline: ['一、填空题'], summary: '测试材料' } }
-}
-
 function aiResult(jobId, data) {
   return {
     jobId,
@@ -87,63 +83,36 @@ function questionFor(input, label, seq = 1) {
   }
 }
 
-function structuredTextFrom(input) {
-  return [input.text, input.transcript, input.transcriptText, input.material]
-    .filter(value => typeof value === 'string' && value.trim().length > 0)
-    .join('\n')
-}
-
-/**
- * 页面两阶段 fake AI：
- * - stage='transcribe'：只接收页面图片，返回 transcript；
- * - stage='structured'：只接收 transcript 分片，返回题目；
- * - 没有 stage：模拟改造前的单阶段契约，让修复前的测试因断言失败而不是超时失败。
- */
+/** v0.10 页面题目优先 fake AI：每页只做一次 questions 调用。 */
 function makePageAi(options = {}) {
   const calls = []
-  let structuredAttempts = 0
-  let legacyAttempts = 0
   const ai = {
     status: async () => ({ available: true }),
-    classifyDocument: async () => classifyOk(),
-    answerQuestions: async () => ({ jobId: 'noop', data: [] }),
     analyzeImport: async (input) => {
-      const stage = input.stage
       const pages = input.pages ?? []
-      const windowIndex = input.window?.index ?? input.chunk?.index ?? 0
-      const pageNumber = pages[0]?.pageNumber ?? windowIndex + 1
-      const text = structuredTextFrom(input)
+      const chunkIndex = input.chunk?.index ?? input.window?.index ?? 0
+      const pageNumber = pages[0]?.pageNumber ?? chunkIndex + 1
       const record = {
-        stage, pages: pages.length, pageNumbers: pages.map(p => p.pageNumber), windowIndex,
-        chunkIndex: input.chunk?.index, textLength: text.length, text: stage === 'structured' || !stage ? text : '',
+        index: chunkIndex, stage: input.stage, pages: pages.length, pageNumbers: pages.map(p => p.pageNumber),
+        text: input.text ?? '', batchId: input.batchId, reasoningEffort: input.reasoningEffort, maxTokens: input.maxTokens,
       }
       calls.push(record)
-      if (stage === 'transcribe') {
-        const body = `## 第 ${pageNumber} 页\n\nAI 转写：第 ${pageNumber} 页题目 1+1=?。\n` + '页面转写内容。'.repeat(600)
-        return aiResult(`job-transcribe-${windowIndex}`, { summary: `第 ${pageNumber} 页转写完成`, transcript: body, questions: [] })
+      if (input.stage !== 'questions') {
+        record.outcome = 'wrong-stage'
+        throw new Error(`v0.10 page import must use the questions stage, got ${input.stage}`)
       }
-      if (stage === 'structured') {
-        structuredAttempts += 1
-        if (options.truncateFirstStructured && structuredAttempts === 1) {
-          record.outcome = 'truncated'
-          throw new LearnError('AI_OUTPUT_TRUNCATED', '结构化提取时模型输出被截断：finish.kind=max-tokens')
-        }
-        record.outcome = 'ok'
-        return aiResult(`job-structured-${structuredAttempts}`, {
-          summary: `结构化分片 ${structuredAttempts}`,
-          questions: [questionFor(input, '结构化提取题', structuredAttempts)],
-        })
+      if ((options.truncatePageIndices ?? []).includes(chunkIndex)) {
+        record.outcome = 'truncated'
+        throw new LearnError('AI_OUTPUT_TRUNCATED', '页面题目提取被截断：finish.kind=max-tokens')
       }
-      legacyAttempts += 1
-      record.outcome = 'legacy'
-      return aiResult(`job-legacy-${legacyAttempts}`, {
-        summary: '旧版单阶段页面分析',
-        transcript: `## 旧版页面\n\n旧版单阶段读取：第 ${pageNumber} 页`,
-        questions: [questionFor(input, '旧版提取题', legacyAttempts)],
+      record.outcome = 'ok'
+      return aiResult(`job-page-${chunkIndex}-${calls.length}`, {
+        summary: `第 ${pageNumber} 页提取完成`,
+        questions: [questionFor(input, '题目优先页题', chunkIndex + 1)],
       })
     },
   }
-  return { ai, calls, get structuredAttempts() { return structuredAttempts } }
+  return { ai, calls }
 }
 
 /** 文本导入 fake AI：可切换整体故障，也可让指定块抛 AI_OUTPUT_TRUNCATED。 */
@@ -152,19 +121,20 @@ function makeTextAi(options = {}) {
   const state = { healthy: options.healthy ?? true, failChunkIndex: options.failChunkIndex ?? null }
   const ai = {
     status: async () => ({ available: true }),
-    classifyDocument: async () => classifyOk(),
-    answerQuestions: async () => ({ jobId: 'noop', data: [] }),
     analyzeImport: async (input) => {
       const index = Number.isInteger(input.chunk?.index) ? input.chunk.index
         : Number.isInteger(input.window?.index) ? input.window.index : 0
-      calls.push({ index, stage: input.stage, pages: input.pages?.length ?? 0 })
+      calls.push({
+        index, stage: input.stage, pages: input.pages?.length ?? 0,
+        reasoningEffort: input.reasoningEffort, batchId: input.batchId, maxTokens: input.maxTokens,
+      })
       if (!state.healthy) throw new Error('simulated AI outage')
       if (state.failChunkIndex !== null && index === state.failChunkIndex) {
         throw new LearnError('AI_OUTPUT_TRUNCATED', '模型输出被截断：finish.kind=max-tokens')
       }
       return aiResult(`job-chunk-${index}-${calls.length}`, {
         summary: `第 ${index + 1} 块 AI 摘要`,
-        transcript: input.pages?.length ? `第 ${index + 1} 页 AI 转写` : '',
+        transcript: '',
         questions: [questionFor(input, 'AI 分块提取题', index + 1)],
       })
     },
@@ -211,7 +181,7 @@ test('LearnAI maps finish.kind=max-tokens to LearnError AI_OUTPUT_TRUNCATED', as
   }
 })
 
-test('text import marks a truncated chunk failed, keeps its error and still previews other chunks', async () => {
+test('text import marks a truncated chunk failed, keeps its error, and previews other chunks as partial', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = makeTextAi({ failChunkIndex: 0 })
@@ -219,11 +189,14 @@ test('text import marks a truncated chunk failed, keeps its error and still prev
     const boot = await service.dispatch('app.bootstrap', {})
     const spaceId = boot.spaces[0].id
     const started = await service.dispatch('imports.start', { spaceId, text: longText(), fileName: 'truncated.md' })
-    const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready' || s.job.status === 'failed')
+    const ready = await waitJob(service, spaceId, started.job.id, s => ['preview_ready', 'partial', 'failed'].includes(s.job.status))
 
-    assert.equal(ready.job.status, 'preview_ready', `expected preview_ready because other chunks succeeded, got ${ready.job.status}: ${ready.job.error ?? ''}`)
+    assert.equal(ready.job.status, 'partial', `other chunks succeeded, so the job must be partial, got ${ready.job.status}: ${ready.job.error ?? ''}`)
+    assert.notEqual(ready.job.status, 'preview_ready')
+    assert.ok(ready.preview, 'a partial job must still expose its successful questions')
     assert.ok(ready.job.progress.totalChunks >= 2, 'fixture should produce multiple text chunks')
     assert.deepEqual(ready.job.progress.failedChunks, [0])
+    assert.equal(ready.job.progress.chunkFailures?.[0]?.code, 'AI_OUTPUT_TRUNCATED')
     assert.ok(ready.preview.coverage.failedChunks.includes(0))
     const failedChunk = service.store.listImportChunks(started.job.id).find(chunk => chunk.index === 0)
     assert.ok(failedChunk, 'failed chunk row should exist')
@@ -233,10 +206,13 @@ test('text import marks a truncated chunk failed, keeps its error and still prev
     assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks - 1)
     assert.ok(ready.preview.questions.length >= 1, 'successful chunks should still produce AI questions')
     assert.ok(fake.calls.filter(call => call.index !== 0).length >= 1, 'other chunks should still be analyzed')
+    assert.ok(fake.calls.every(call => call.stage === 'questions' && call.reasoningEffort === 'off'))
+    assert.ok(fake.calls.every(call => call.batchId === started.job.id))
+    assert.equal(fake.calls.length, ready.job.progress.totalChunks, 'each chunk is attempted once in the questions-only flow')
   } finally { cleanup() }
 })
 
-test('page import transcribes one page per window, then extracts questions from structured transcript slices', macOnly, async () => {
+test('page import sends one questions-only call per page window and builds a question-index transcript', macOnly, async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = makePageAi()
@@ -247,28 +223,32 @@ test('page import transcribes one page per window, then extracts questions from 
     const started = await service.dispatch('imports.start', {
       spaceId, fileName: 'two-pages.pdf', mime: 'application/pdf', base64: pdf.toString('base64'),
     })
-    const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready' || s.job.status === 'failed')
+    const ready = await waitJob(service, spaceId, started.job.id, s => ['preview_ready', 'partial', 'failed'].includes(s.job.status))
 
     assert.equal(ready.job.status, 'preview_ready', `expected preview_ready, got ${ready.job.status}: ${ready.job.error ?? ''}`)
     assert.equal(ready.job.inputMode, 'pages')
-    const transcribes = fake.calls.filter(call => call.stage === 'transcribe')
-    const structured = fake.calls.filter(call => call.stage === 'structured')
-    assert.ok(transcribes.length >= 2, `two pages should produce at least two 1-page transcribe windows, got ${transcribes.length}`)
-    for (const call of transcribes) assert.equal(call.pages, 1, 'each transcribe window must receive exactly one page')
-    assert.ok(structured.length >= 1, 'structured stage must be called for transcript extraction')
-    assert.ok(structured.every(call => call.textLength > 0), 'structured stage must receive transcript text')
-    assert.ok(structured.every(call => call.pages === 0), 'structured stage must work on transcript text, not page images')
-    assert.match(String(ready.preview.transcript ?? ''), /第 1 页/)
-    assert.match(String(ready.preview.transcript ?? ''), /第 2 页/)
-    assert.ok(ready.preview.questions.some(q => /结构化提取题/.test(q.content)), 'preview should include questions from the structured stage')
-    assert.ok(!ready.preview.questions.some(q => /旧版提取题/.test(q.content)), 'legacy one-stage result must not be used')
+    assert.equal(fake.calls.length, 2, 'one questions call per page window')
+    assert.deepEqual(fake.calls.map(call => call.stage), ['questions', 'questions'])
+    assert.ok(fake.calls.every(call => call.pages === 1 && call.text === ''), 'each call receives one page image and no local text')
+    assert.deepEqual(fake.calls.map(call => call.pageNumbers), [[1], [2]])
+    assert.ok(fake.calls.every(call => call.reasoningEffort === 'off' && call.batchId === started.job.id))
+    assert.ok(fake.calls.every(call => call.outcome === 'ok'))
+    assert.deepEqual(ready.preview.coverage, { totalChunks: 2, analyzedChunks: 2, failedChunks: [] })
+    assert.equal(ready.preview.questions.length, 2)
+    assert.deepEqual(ready.preview.questions.map(q => q.sourcePage), [1, 2])
+    assert.ok(ready.preview.questions.every(q => /题目优先页题/.test(q.content)))
+    assert.match(String(ready.preview.transcript), /^【题目优先索引：关键路径未做全文转写/)
+    assert.match(String(ready.preview.transcript), /第 1 页 · 题目 1：题目优先页题 第 1 题/)
+    assert.match(String(ready.preview.transcript), /第 2 页 · 题目 2：题目优先页题 第 2 题/)
+    assert.ok(ready.preview.warnings.some(w => /索引文本（非完整原文）/.test(w)))
+    assert.ok(!fake.calls.some(call => call.stage === 'transcribe' || call.stage === 'structured'))
   } finally { cleanup() }
 })
 
-test('structured extraction splits an oversized transcript slice after AI_OUTPUT_TRUNCATED and still finishes', macOnly, async () => {
+test('page truncation keeps successful pages in a partial preview without silently splitting or retrying', macOnly, async () => {
   const { service, cleanup } = makeService()
   try {
-    const fake = makePageAi({ truncateFirstStructured: true })
+    const fake = makePageAi({ truncatePageIndices: [0] })
     service.ai = fake.ai
     const boot = await service.dispatch('app.bootstrap', {})
     const spaceId = boot.spaces[0].id
@@ -276,20 +256,24 @@ test('structured extraction splits an oversized transcript slice after AI_OUTPUT
     const started = await service.dispatch('imports.start', {
       spaceId, fileName: 'adaptive-pages.pdf', mime: 'application/pdf', base64: pdf.toString('base64'),
     })
-    const ready = await waitJob(service, spaceId, started.job.id, s => s.job.status === 'preview_ready' || s.job.status === 'failed')
+    const ready = await waitJob(service, spaceId, started.job.id, s => ['preview_ready', 'partial', 'failed'].includes(s.job.status))
 
-    assert.equal(ready.job.status, 'preview_ready', `truncation should be recovered by splitting, got ${ready.job.status}: ${ready.job.error ?? ''}`)
-    const structured = fake.calls.filter(call => call.stage === 'structured')
-    assert.ok(structured.length >= 2, `expected a retry after the first structured truncation, got ${structured.length} call(s)`)
-    assert.equal(structured[0].outcome, 'truncated')
-    const recovered = structured.filter(call => call.outcome === 'ok')
-    assert.ok(recovered.length >= 1, 'at least one smaller structured slice should succeed')
-    assert.ok(
-      recovered.some(call => call.textLength < structured[0].textLength),
-      'automatic split should retry with a shorter transcript slice than the truncated one',
-    )
-    assert.ok(ready.preview.questions.some(q => /结构化提取题/.test(q.content)), 'recovered slices should produce AI questions')
-    assert.deepEqual(ready.job.progress.failedChunks, [])
+    assert.equal(ready.job.status, 'partial', JSON.stringify(ready.job))
+    assert.notEqual(ready.job.status, 'preview_ready')
+    assert.equal(fake.calls.length, 2, 'each page gets one questions attempt; truncation must not trigger hidden splitting')
+    assert.deepEqual(fake.calls.map(call => call.index), [0, 1])
+    assert.deepEqual(fake.calls.map(call => call.outcome), ['truncated', 'ok'])
+    assert.ok(fake.calls.every(call => call.stage === 'questions' && call.pages === 1))
+    assert.deepEqual(ready.job.progress.failedChunks, [0])
+    assert.equal(ready.job.progress.analyzedChunks, 1)
+    assert.equal(ready.job.progress.chunkFailures?.[0]?.code, 'AI_OUTPUT_TRUNCATED')
+    assert.ok(ready.preview, 'the successful page must remain previewable')
+    assert.equal(ready.preview.questions.length, 1)
+    assert.equal(ready.preview.questions[0].sourcePage, 2)
+    assert.match(ready.preview.questions[0].content, /题目优先页题 第 2 题/)
+    assert.deepEqual(ready.preview.coverage, { totalChunks: 2, analyzedChunks: 1, failedChunks: [0] })
+    assert.ok(ready.preview.transcript.includes('第 2 页 · 题目 1'))
+    assert.ok(!ready.preview.transcript.includes('第 1 页 · 题目'))
   } finally { cleanup() }
 })
 
@@ -328,17 +312,15 @@ test('all chunks failing ends the job as failed with failedChunks, and retry can
   } finally { cleanup() }
 })
 
-test('page transcribe truncation fails the page chunk and keeps the truncation error', macOnly, async () => {
+test('page questions truncation fails the page chunk and keeps the truncation error', macOnly, async () => {
   const { service, cleanup } = makeService()
   try {
     const calls = []
     const fake = {
       status: async () => ({ available: true }),
-      classifyDocument: async () => classifyOk(),
-      answerQuestions: async () => ({ jobId: 'noop', data: [] }),
       analyzeImport: async (input) => {
-        calls.push({ stage: input.stage, pages: input.pages?.length ?? 0 })
-        throw new LearnError('AI_OUTPUT_TRUNCATED', '页面转写被截断：finish.kind=max-tokens')
+        calls.push({ stage: input.stage, pages: input.pages?.length ?? 0, batchId: input.batchId, reasoningEffort: input.reasoningEffort })
+        throw new LearnError('AI_OUTPUT_TRUNCATED', '页面题目提取被截断：finish.kind=max-tokens')
       },
     }
     service.ai = fake
@@ -349,16 +331,20 @@ test('page transcribe truncation fails the page chunk and keeps the truncation e
     })
     const finished = await waitJob(service, spaceId, started.job.id, s => ['failed', 'preview_ready', 'preview'].includes(s.job.status))
 
-    assert.equal(finished.job.status, 'failed', `expected failed when page transcription fails, got ${finished.job.status}`)
+    assert.equal(finished.job.status, 'failed', `expected failed when the only page's question extraction fails, got ${finished.job.status}`)
     assert.ok(finished.job.progress.failedChunks.length > 0, 'failedChunks should report the failed page chunk')
     const rows = service.store.listImportChunks(started.job.id)
     assert.equal(rows.length, 1)
     assert.equal(rows[0].status, 'failed')
-    assert.match(String(rows[0].error ?? ''), /页面转写被截断/)
+    assert.match(String(rows[0].error ?? ''), /页面题目提取被截断/)
     assert.match(String(rows[0].error ?? ''), /max-tokens/)
     const failureText = [finished.job.error, finished.job.summary].filter(Boolean).join('\n')
     assert.ok(failureText.trim().length > 0, 'failed page job should expose failure information in error/summary')
     assert.match(failureText, /失败|未完成|错误|无法|截断|AI_OUTPUT_TRUNCATED/)
-    assert.ok(calls.length >= 1, 'truncated analyzeImport should have been called')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].stage, 'questions')
+    assert.equal(calls[0].pages, 1)
+    assert.equal(calls[0].reasoningEffort, 'off')
+    assert.equal(calls[0].batchId, started.job.id)
   } finally { cleanup() }
 })

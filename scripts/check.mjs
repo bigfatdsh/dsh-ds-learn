@@ -44,7 +44,11 @@ for (const f of ['index.js', 'tools.js', 'client.js']) {
 if (fs.existsSync(path.join(root, 'client.js'))) {
   const client = fs.readFileSync(path.join(root, 'client.js'), 'utf8')
   must(client.includes('window.__ModuleLoader__.load') && client.includes("id: 'dsh-ds-learn'"), 'client uses DSH module loader with matching id')
-  must(!/require\(["']react-dom/.test(client) || client.includes('require("react-dom")') || true, 'client module format checked')
+  must(!/require\(["']react-dom/.test(client), 'client does not bundle react-dom')
+}
+if (fs.existsSync(path.join(root, 'index.js'))) {
+  const hostBundle = fs.readFileSync(path.join(root, 'index.js'), 'utf8')
+  must(hostBundle.includes(`'${pkg.version}'`) || hostBundle.includes(`"${pkg.version}"`), 'host bundle contains package version')
 }
 
 const data = { root, ok: ok.length, failures }

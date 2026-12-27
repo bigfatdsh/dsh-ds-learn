@@ -1,6 +1,6 @@
 import type {
-  AttemptAnswer, AttemptInput, KnowledgeEdgeInput, KnowledgeNodeInput, QuestionInput, QuizConfig,
-  QuizSubmission, Settings,
+  AiBudgetInfo, AttemptAnswer, AttemptInput, ImportBatchPage, KnowledgeEdgeInput, KnowledgeNodeInput,
+  QuestionInput, QuizConfig, QuizSubmission, Settings,
 } from '../shared/types.ts'
 import { RpcError, type LearnRpc, type RpcMethod, type RpcParams, type RpcResult, type RpcTransport } from '../shared/rpc.ts'
 
@@ -84,17 +84,26 @@ export const api = {
   getReport: (spaceId: string) => rpc('report.get', { spaceId }),
   updateSettings: (patch: Partial<Settings>) => rpc('settings.update', { patch }),
   listImports: (spaceId: string) => rpc('imports.list', { spaceId }),
+  listImportsPage: (spaceId: string, options?: { limit?: number; cursor?: string }): Promise<ImportBatchPage> => (
+    rpc('imports.listPage', { spaceId, ...(options ?? {}) })
+  ),
   previewImport: (spaceId: string, input: { text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('imports.preview', { spaceId, ...input }),
   startImport: (spaceId: string, input: { title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('imports.start', { spaceId, ...input }),
   getImportJob: (spaceId: string, jobId: string) => rpc('imports.job', { spaceId, jobId }),
   controlImportJob: (spaceId: string, jobId: string, action: 'pause' | 'resume' | 'retry' | 'cancel') => rpc('imports.control', { spaceId, jobId, action }),
-  commitImport: (spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }) => rpc('imports.commit', { spaceId, batchId, selected }),
+  commitImport: (
+    spaceId: string,
+    batchId: string,
+    selected?: { questions?: string[]; nodes?: string[]; edges?: string[] },
+    allowPartial = false,
+  ) => rpc('imports.commit', { spaceId, batchId, selected, ...(allowPartial ? { allowPartial: true } : {}) }),
   undoImport: (spaceId: string, batchId: string) => rpc('imports.undo', { spaceId, batchId }),
   uploadFile: async (spaceId: string, file: File, kind = 'attachment') => {
     const data = await uploadParts(file)
     return rpc('files.upload', { spaceId, ...data, kind })
   },
   aiStatus: () => rpc('ai.status', {}),
+  getAiBudget: (): Promise<AiBudgetInfo> => rpc('ai.budget', {}),
   listAiJobs: (spaceId: string) => rpc('ai.jobs', { spaceId }),
   exportBackup: (spaceId: string) => rpc('backup.export', { spaceId }),
 }
