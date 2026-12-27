@@ -1,6 +1,6 @@
 # DS Learn 转接任务流程（给下个 AI）
 
-> **历史快照（已由 v0.10.0 取代）**：以下 G0–G6 门禁与“user approval pending”等描述是 v0.9.0 时的历史记录，不是当前任务状态。v0.10.0 已实现并离线验证，真实 6/6 待额度验收；当前状态见 [verification.md](./verification.md)。
+> **历史快照（已由 v0.10.1 取代）**：以下 G0–G6 门禁与“user approval pending”等描述是 v0.9.0 时的历史记录，不是当前任务状态。v0.10.0 已取得真实 6/6 证据；v0.10.1 已修复公式渲染、测试 163/163 并安装。当前状态见 [verification.md](./verification.md)。
 
 主文档：[HANDOFF.md](./HANDOFF.md)（证据、根因、环境、限制都在里面，先读）。
 

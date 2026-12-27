@@ -165,6 +165,7 @@
 .dsl-import-option { display: flex; gap: 6px; min-width: 0; font-size: 12.5px; line-height: 1.6; color: var(--dsl-ink-2); }
 .dsl-import-option-key { flex: none; font-weight: 650; color: var(--dsl-muted); }
 .dsl-import-option-text { min-width: 0; overflow-wrap: anywhere; }
+.dsl-import-option-text .dsl-md, .dsl-import-answer-value .dsl-md { font-size: inherit; line-height: inherit; color: inherit; }
 .dsl-import-answers { display: flex; flex-direction: column; gap: 3px; padding: 7px 9px; border-radius: var(--dsl-radius-sm); background: var(--dsl-surface-2); }
 .dsl-import-pick.is-checked .dsl-import-answers { background: color-mix(in srgb, var(--dsl-surface) 72%, transparent); }
 .dsl-import-answer-row { display: flex; align-items: baseline; gap: 9px; min-width: 0; font-size: 12px; line-height: 1.6; color: var(--dsl-ink-2); }

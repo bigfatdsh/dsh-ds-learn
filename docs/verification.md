@@ -1,38 +1,62 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.10.0）**：当前版本是「题目优先」关键路径；已执行证据包括离线门禁、真实 PDF 渲染 + synthetic 协议回放的离线 E2E、数据库迁移演练与插件应用；**真实 provider 6/6 尚未验收**。本文件从「以下为历史记录」起是 2026-12-26 起按当时版本写下的旧记录（未修改），不代表当前版本结果。
+> **当前状态指引（2026-12-27，v0.10.1）**：**v0.10.0 已取得真实 provider 6/6 证据**（批次 `imp_9714…`，B1 PDF，6/6 块、71 题）；**v0.10.1 是公式规范化/渲染修复，离线验证通过，但未重新调用真实 provider 做整批验收**。v0.10.1 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.10.1；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。本文件从「以下为历史记录」起是 2026-12-26 起按当时版本写下的旧记录（未修改），不代表当前版本结果。
+
+## v0.10.1 — 2026-12-27（数学公式规范化与预览渲染修复；`package.json` / `APP_VERSION` = 0.10.1）
+
+**结论先行**：离线通过；真实批次的 71 题只读规范化验证通过；**没有重新调用真实 provider 做 v0.10.1 整批验收**；v0.10.1 已安装（`application:"applied"`，version 0.10.1），页面需刷新。此前的 30/30 是历史事实（当时限额 30、`resetAt=2026-12-27T16:00:00.000Z`，旧批次 `imp_0076…` 仍 1/6）；随后观察到 `settings.dailyAiLimit=500`、今日 jobs 36（旧 30 + 新 6）。
+
+### 根因
+
+- 真实批次 `imp_9714b234-e38b-4e47-9239-06737d2d6745`（B1 PDF，6/6、71 题，由 **v0.10.0** 代码产生）里 71 题全部没有 `$` 包裹：49 个题干含线性/Unicode 数学（如 `lim(x→0)`、`∫₀¹`、`√`、`e^(2x)`、上下标），17 个选项文本是裸 LaTeX（如 `\frac...`）。
+- Import 预览此前只有题干走 `MathText`；选项、答案、解析、AI 推导、证据用纯文本/`plainPreview`，因此即使有 `$...$` 也不渲染。
+
+### 修复
+
+- 新增 `src/shared/math.ts` 的确定性 `normalizeMathMarkdown`：识别/包裹线性与 Unicode 数学并转 TeX，处理 `^()`、根号、上下标、函数名、填空、分段括号；保留已有 `$...$` / `$$...$$` / `\(...\)` / `\[...\]`、inline code 与 Markdown 结构；幂等。
+- `MathText` 渲染前自动规范化（已存批次/旧预览无需数据迁移即可渲染）；AI `questions` 提示词要求合法 `$LaTeX$`；提取落库时规范化 `content`、`option.text`、`answerText`、`explanation`（**不改结构化 `answer`**，判分不变）；Import 预览的选项、答案、解析、AI 推导、证据改用 `MathText`，继承字号/行高。
+- 新增 `test/math-normalization.test.mjs` 14 项（含真实批次边界/误包防护）+ `test/ai-minimal-extraction.test.mjs` 1 项（规范化落库断言）。
+
+### 验证（v0.10.1 离线）
+
+- 最终离线门禁见下表（163/163、build、check 45/45、tsc exit 0）。
+- 真实批次只读验证（不产生新请求/不写库）：读取真实库 `imp_9714…` 的 71 题，按落库字段规范化后统计 **132 个字段发生规范化、224 个数学片段**，KaTeX 渲染 **0 个错误**、规范化后 **0 处明显公式残留**（扫描裸 TeX 命令、`^(`、`√` 等）、**幂等 0 失败**。这是对 v0.10.0 真实结果的离线回放验证，**不是 v0.10.1 的新真实调用**。
+- 残余边界：`normalizeMathMarkdown` 是确定性启发式，不是任意手写数学的万能识别器；它会保护普通中英文正文、Markdown 表格、代码与已有 `$...$`，对裸 TeX 环境混合正文采取不破坏性降级（完整环境才包裹，混合正文保持原文）；核心公式模式已通过真实批次 224 片段 KaTeX 验证（132 字段规范化、幂等 0 失败）；**v0.10.1 尚未重新做真实 provider 整批验收**，待下一次实际导入。
 
 ## v0.10.0 — 2026-12-27（题目优先关键路径）
 
-**结论先行**：离线通过；**真实 provider 6/6 待验收**。2026-12-27 当日额度已用尽 **30/30**，`resetAt = 2026-12-27T16:00:00.000Z`；真实最新批次仍是 **1/6**（`imp_0076def3-c007-4b93-9c93-126dcd7751df`，原始状态 `preview_ready`，5 块失败：4 个 `AI_OUTPUT_TRUNCATED` + 1 个 `AI_BUDGET_EXCEEDED`）。未调用真实 provider 做 6/6 验收，也不构成真实 6/6 通过。插件已应用 `application: "applied"`（version 0.10.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），当前运行实例已加载新 host；浏览器页面仍需刷新才能看到新 UI。
+**真实 provider 6/6 证据（已发生，早于 v0.10.1 公式修复）**：批次 `imp_9714b234-e38b-4e47-9239-06737d2d6745`，source 高数 B1 PDF，`preview_ready`；创建 `2026-12-27T07:59:48.489Z` / 更新 `08:00:17.580Z`（CST 15:59:48–16:00:17）；`progress` 为 totalChunks=6、analyzedChunks=6、failedChunks=[]、blockedChunks=[]、callsUsed=6、budgetLimit=18；**71 道题**（各页 15/10/9/10/18/9）；6 个 `import.analyze` AIJob 全 `done`、`finishKind=stop`、`reasoningEffort=off`、`maxTokens=16000`，output tokens 951/866/894/902/658/2145（input 1834/1584/1582/1602/1582/1592），无截断/失败。今日 jobs 36（旧 30 + 新 6），此时 `dailyAiLimit=500`。该批次由 v0.10.0 代码产生，早于公式修复；其暴露的 71 题无 `$` 公式问题见 v0.10.1。**v0.10.1 未再调用真实 provider 做整批验收。**
+
+**历史额度事实**：此前 `dailyAiLimit=30` 时当日用尽 30/30，`resetAt=2026-12-27T16:00:00.000Z`，`imports.start` / retry 被 `AI_BUDGET_EXCEEDED` 拒绝；后来观察到设置 `dailyAiLimit=500`，随后上述真实批次完成。旧失败批次 `imp_0076def3-c007-4b93-9c93-126dcd7751df` 仍为 1/6（原始行 `preview_ready`，读取层归一 `partial`）。
 
 ### 已执行离线证据（2026-12-27 复跑，macOS，Node v24.22.3）
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
 | TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
-| 全量测试 | `node --test "test/*.test.mjs"` | **148/148** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 16.2s |
+| 全量测试 | `node --test "test/*.test.mjs"` | **163/163** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 9.5s |
 | 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
 | 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []`（移除恒真门禁、新增版本宿主包检查） |
 
-- 工具误报说明：`plugin_doctor` 的静态扫描会把打包进来的 `unpdf` 中 `getWorkerSrc` 模板字符串 `await import("${new URL(e3, window.location).href}")` 当成缺失 import；该字符串在 v0.9.0 产物中同样存在，不是实际模块加载失败。已用 `plugin_manager install_bundle` 得到 `application:"applied"`、version 0.10.0，且运行时 `include:ds-learn` / `include:preset-ds-learn-tutor` 均 `enabled=true, fiberPhase=active`。
-- 148 项均为离线测试：fake AI、协议回放、本地 SQLite 与客户端状态/契约，**0 次真实 provider 调用**。覆盖最小提取（每页/块一次 `stage:'questions'`、reasoning 按 `off → low → 不显式指定` 降级、无自动二分/修复、空题 `noQuestionsReason` 约束）、失败页不丢成功页、16000/24000/32000 三档与每批 cap `max(3, 块数×3)`、partial 显式 `allowPartial`、预算阻断与恢复续跑、只重试未完成块、真实 total + seen-set 游标分页、旧 `preview_ready` 读取归一、v7→v8 迁移等。新增/调整文件包括 `test/import-v010.integration.test.mjs`、`test/service-v010.test.mjs`、`test/store-v010.test.mjs`、`test/ai-minimal-extraction.test.mjs`、`test/client-import-state.test.mjs` 与 `test/fixtures/b1-pages/`。
-- 其中 `test/fixtures/b1-pages/source.pdf`（6 页真实 B1 PDF，约 358K）经真实页面渲染 → 真实 `LearnService`/`LearnAI` → fake `llm.stream` 回放 synthetic protocol questions 的离线 E2E 通过：6/6 页、9 道题、6 个 AIJob（均 `stage=questions`、`reasoningEffort=off`、`maxTokens=16000`）、每页渲染 PNG 哈希与捕获页一致、`budgetLimit=18`；回放元数据明确 `synthetic=true / realModelOutput=false`，**不是真实 provider 验收**。
+- 工具误报说明：`plugin_doctor` 的静态扫描会把打包进来的 `unpdf` 中 `getWorkerSrc` 模板字符串 `await import("${new URL(e3, window.location).href}")` 当成缺失 import；该字符串在 v0.9.0 产物中同样存在，不是实际模块加载失败。v0.10.0 发布时曾用 `plugin_manager install_bundle` 得到 `application:"applied"`、version 0.10.0，且运行时 `include:ds-learn` / `include:preset-ds-learn-tutor` 均 `enabled=true, fiberPhase=active`（v0.10.0 历史安装记录）。
+- 163 项均为离线测试：fake AI、协议回放、本地 SQLite 与客户端状态/契约，**0 次真实 provider 调用**。覆盖最小提取（每页/块一次 `stage:'questions'`、reasoning 按 `off → low → 不显式指定` 降级、无自动二分/修复、空题 `noQuestionsReason` 约束）、失败页不丢成功页、16000/24000/32000 三档与每批 cap `max(3, 块数×3)`、partial 显式 `allowPartial`、预算阻断与恢复续跑、只重试未完成块、真实 total + seen-set 游标分页、旧 `preview_ready` 读取归一、v7→v8 迁移，以及 v0.10.1 数学规范化（14 项，含真实批次边界/误包防护 + 落库 1 项）等。新增/调整文件包括 `test/import-v010.integration.test.mjs`、`test/service-v010.test.mjs`、`test/store-v010.test.mjs`、`test/ai-minimal-extraction.test.mjs`、`test/client-import-state.test.mjs`、`test/math-normalization.test.mjs` 与 `test/fixtures/b1-pages/`。
+- 其中 `test/fixtures/b1-pages/source.pdf`（6 页真实 B1 PDF，约 358K）经真实页面渲染 → 真实 `LearnService`/`LearnAI` → fake `llm.stream` 回放 synthetic protocol questions 的离线 E2E 通过：6/6 页、9 道题、6 个 AIJob（均 `stage=questions`、`reasoningEffort=off`、`maxTokens=16000`）、每页渲染 PNG 哈希与捕获页一致、`budgetLimit=18`；回放元数据明确 `synthetic=true / realModelOutput=false`。该测试本身是 synthetic 离线回放，不替代真实 provider 证据（真实证据见上方 v0.10.0 段）。
 - 构建在临时副本执行以避免改写工作树 bundle；本项只证明当前源码可构建。
 
 ### 迁移演练 v7 → v8（真实用户库副本，非真实库原件）
 
-- 副本目录：`/private/tmp/dsh-ds-learn-v7v8-56jxhewl/learn.sqlite`；演练时真实库 `~/.dsh/ds-learn/desktop/learn.sqlite` 为 v7，副本迁移后为 **v8**；演练未改写真实库原件。随后插件应用并加载新 host 时，真实库已实际迁移到 v8（只读核对：`user_version=8`，`ai_jobs` 已含 `batch_id`/`run_id`/`stage` 列；原 1/6 批次原始行仍为 `preview_ready`）。
+- 副本目录：`/private/tmp/dsh-ds-learn-v7v8-56jxhewl/learn.sqlite`；演练时真实库 `~/.dsh/ds-learn/desktop/learn.sqlite` 为 v7，副本迁移后为 **v8**；演练未改写真实库原件。随后 v0.10.0 插件应用并加载新 host 时，真实库已实际迁移到 v8（只读核对：`user_version=8`，`ai_jobs` 已含 `batch_id`/`run_id`/`stage` 列；原 1/6 批次原始行仍为 `preview_ready`）。
 - 结果：`PRAGMA user_version = 8`；`PRAGMA integrity_check = ok`；`foreign_key_check = 0`；`ai_jobs` 新增 `batch_id`/`run_id`/`stage` 与批次/运行索引，`import_batches(space_id, created_at DESC, id DESC)` 复合索引创建成功。
-- 无损比对（演练脚本对迁移前后做 JSON 比对）：18 张既有表行数一致（`ai_jobs=30`、`import_batches=5`、`import_chunks=12`、`nodes=5`、`audit=4`、`settings=5`、`spaces=1`、`questions=0` 等）；`import_chunks` 状态、`import_batches` 状态、`ai_jobs` 全量行逐项一致（`countsUnchanged/chunksUnchanged/batchesUnchanged/jobsUnchanged = true`）。在预算耗尽被拒的两轮尝试之后再次比对，同样一致。
+- 无损比对（演练当时快照，对迁移前后做 JSON 比对）：18 张既有表行数一致（当时 `ai_jobs=30`、`import_batches=5`、`import_chunks=12`、`nodes=5`、`audit=4`、`settings=5`、`spaces=1`、`questions=0` 等）；`import_chunks` 状态、`import_batches` 状态、`ai_jobs` 全量行逐项一致（`countsUnchanged/chunksUnchanged/batchesUnchanged/jobsUnchanged = true`）。在预算耗尽被拒的两轮尝试之后再次比对，同样一致。
 - 旧记录校正：副本内真实批次 `imp_0076…` 原始记录为 `preview_ready`、1/6（chunk 1 done；chunk 0/2/3/4 `AI_OUTPUT_TRUNCATED`，chunk 5 `AI_BUDGET_EXCEEDED`）。新服务 `imports.job` 读取为 **`partial`**，error 为「旧记录状态校正：题目优先模式仅完成 1/6 块（失败 5、额度阻断 0），尚未就绪；已完成结果可查看。」；库中原始 status 仍是 `preview_ready`（读取层归一，不改库）。客户端 `effectiveBatchStatus` 同样派生为 `partial`。
 - 历史分页：演练时 `imports.listPage` 返回真实 `total=5`，按 `limit=2` 三页（2+2+1）用 `nextCursor` 走完；最终实现已改为 seen-set 游标，跨页状态变化的不重不漏由离线测试单独覆盖。
-- 预算与拒绝：新服务 `ai.budget` 返回 `dailyLimit=30, usedToday=30, remainingToday=0, runningToday=1, failedToday=16, resetAt=2026-12-27T16:00:00.000Z`；演练中 `imports.start` 与 `imports.control(retry)` 都被 `AI_BUDGET_EXCEEDED` 拒绝（「已使用 30/30 次」，带重置时间），拒绝后表行数、块状态、批次状态、`ai_jobs` 全量行仍与演练前一致（没有新增计费行）。**真实旧批次仍 1/6，不能把离线通过当作真实 6/6 通过。**
+- 预算与拒绝（历史）：演练当时新服务 `ai.budget` 返回 `dailyLimit=30, usedToday=30, remainingToday=0, runningToday=1, failedToday=16, resetAt=2026-12-27T16:00:00.000Z`；演练中 `imports.start` 与 `imports.control(retry)` 都被 `AI_BUDGET_EXCEEDED` 拒绝（「已使用 30/30 次」，带重置时间），拒绝后表行数、块状态、批次状态、`ai_jobs` 全量行仍与演练前一致（没有新增计费行）。此后观察到限额为 500，真实批次 `imp_9714…` 完成 6/6；该演练本身不是真实 6/6 证据。旧批次 `imp_0076…` 仍为 1/6。
 
-### 待验收（未做）
+### 当前状态与待办（v0.10.1）
 
-- **真实 provider 6/6**：同一份 6 页高数 B1 PDF 尚未在新 bundle 下用真实 provider 导入；真实 6/6 E2E 待验收。需要额度重置（`2026-12-27T16:00:00.000Z`）或用户明确追加/调整预算后，由用户授权执行。不得把 148/148、45 项门禁、synthetic 离线 E2E 或迁移演练写成「真实 6/6 通过」。
-- 插件已应用（`application: "applied"`，version 0.10.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），当前运行实例已加载新 host；浏览器页面仍需用户刷新才能看到新 UI。刷新后验证：预算条、块级错误、取消、partial 二次确认、历史分页与旧批次显示。
+- **真实 provider**：v0.10.0 已取得真实 6/6（`imp_9714…`，见上）；**v0.10.1 的真实整批重跑待下一次实际导入**——当前公式结论来自对真实批次数据的只读离线规范化 + 离线测试，未重新调用真实模型。
+- **安装/状态**：v0.10.1 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装：`application:"applied"`，version 0.10.1；profile `node_modules/dsh-ds-learn` 指向当前仓库；`list_plugins` 中 `include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`。当前运行实例已加载新 host；**页面需刷新**后看到新 UI。v0.10.0 此前曾 `application:"applied"`（历史事实）。
+- 刷新页面后验证：公式渲染（题干/选项/答案/解析/AI 推导/证据）、已存批次显示、预算条、块级错误、取消、partial 二次确认、历史分页。
 
 ---
 

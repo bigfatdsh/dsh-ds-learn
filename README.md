@@ -18,7 +18,7 @@
 | 掌握度 | 贝叶斯式证据累加：答对/答错、题目难度、提示次数、作答信心、时间衰减；错题未清红色标记；颜色随证据由红→橙→黄绿→绿连续变化；讲解/作答可追溯。 |
 | 今日学习 | 今日主行动、到期知识、薄弱知识、错题、最近测验、关键统计；从「孩子该练什么」直接进入题单。 |
 | 学习报告 | 正确率/独立正确率/延迟保持率、掌握度分布、14 天趋势、薄弱知识、错因分布与下一步建议。 |
-| 导入中心 | **唯一导入入口**：文件（DOCX / PDF / XLSX / CSV / Markdown / TXT，≤42MB；host RPC body 80MB 容纳 base64）、粘贴文本、DeepSeek 分享链接；旧 `knowledge.import` / `knowledge.generateQuestions` 已禁用。v0.10.0 起关键路径为**题目优先**：PDF / 图片 / Word / Excel 经页面渲染后由 AI 逐页/逐块只提取题目与材料已有答案；不再自动执行全文转写、文档分类、知识点/关系抽取、答案区/知识库匹配、双解补答与相似题。预览显示已分析 x/y 块、失败/阻断块与逐块错误；`partial` 必须显式二次确认（`allowPartial`）才能导入；历史支持真实总数、游标分页与加载更多。详见下方「导入中心（v0.10.0：题目优先）」。 |
+| 导入中心 | **唯一导入入口**：文件（DOCX / PDF / XLSX / CSV / Markdown / TXT，≤42MB；host RPC body 80MB 容纳 base64）、粘贴文本、DeepSeek 分享链接；旧 `knowledge.import` / `knowledge.generateQuestions` 已禁用。v0.10.0 起关键路径为**题目优先**：PDF / 图片 / Word / Excel 经页面渲染后由 AI 逐页/逐块只提取题目与材料已有答案；不再自动执行全文转写、文档分类、知识点/关系抽取、答案区/知识库匹配、双解补答与相似题。预览显示已分析 x/y 块、失败/阻断块与逐块错误；`partial` 必须显式二次确认（`allowPartial`）才能导入；历史支持真实总数、游标分页与加载更多。v0.10.1 起数学公式经规范化后用 KaTeX 渲染（历史批次无需迁移）。详见下方「导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）」。 |
 | 知识库 | **已导入资料的浏览/检索/讲义/删除页**，不再提供独立导入入口；所有资料通过导入中心导入并一次保存资料正文+分块+标签+导入批次 id，作为模型参考资料（文本导入正文为完整原文；页面导入为明确标注的题目索引文本，非完整原文）。导师工具 `learn_search_knowledge` 按会话标签检索带出处的片段。 |
 | 生成讲义 | 知识库中的「一键生成讲义」按当前标签汇总资料、知识树知识点和例题，生成带来源引用、可编辑下载 Markdown 的讲义，并保存回知识库；素材覆盖不完整或正文被截断时会明确提示；受每日 AI 上限与后台任务记录约束。 |
 | 设置 | 外观（主题/动效/晨雾/高对比）、学习节奏、AI 自动化与每日上限、后台模型、任务记录、JSON 备份导出。 |
@@ -47,9 +47,9 @@ dsh plugin add /绝对路径/dsh-ds-learn
 7. **知识库与讲义**：知识库只管理已导入资料；要导入新材料请到导入中心（知识库页的「去导入中心」会跳转）。导入中心确认时同时保存知识库资料与所选题目（旧预览如含知识点/关系可一并保存）；文本导入的资料正文是原始文本，PDF/图片/Office 因无全文转写，正文为明确标注的「题目优先索引文本」（非完整原文）。之后可在知识库查看资料/标签/导入批次、下载文档，或点「一键生成讲义」汇总当前标签下的资料、知识树与例题生成讲义。
 8. **返回 DSH**：顶栏的「返回 DSH」按钮调用 DSH 的原生面板切换；会话页本身就是 DSH 原生会话，原生侧栏始终可见。想再进学习工作台，点原生侧栏置顶的 DS Learn。
 
-## 导入中心（v0.10.0：题目优先）
+## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前证据只到离线验证：真实 provider 6/6 仍待验收（见「验证范围」与 [docs/verification.md](docs/verification.md)）。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染，离线验证通过，但未重新调用真实 provider 做整批验收。v0.10.1 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.10.1；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
 
 ### 关键路径（已启用）
 
@@ -57,6 +57,12 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - 空题约束：`questions` 为空时必须带 1–200 字的 `noQuestionsReason` 且模型原始数组就是空，才算合法无题页/块；空数组无理由、或模型返回了题但全部未通过校验，都记块失败 `AI_EMPTY_QUESTIONS`，不伪装成功。
 - 完成块立即写入 `import_chunks`；某块失败只标该块 `failed`，其他块继续，已成功页/块的结果保留（不会因为其他块失败而整批丢弃）。
 - 状态：全部块 `done` 才 `preview_ready`；有成功也有失败/阻断/未完成是 `partial`；全部未成功且被额度/预算阻断是 `blocked`，否则 `failed`。块级失败带 code/message（`chunkFailures`），进度带已分析/失败/阻断块索引与每块错误。
+
+### 数学公式（v0.10.1）
+
+- 根因：真实批次 `imp_9714…`（v0.10.0 产出）的 71 题全部没有 `$` 包裹——49 个题干含线性/Unicode 数学（`lim(x→0)`、`∫₀¹`、`√`、`e^(2x)`、上下标等），17 个选项文本是裸 LaTeX（如 `\frac...`）；同时 Import 预览原先只对题干用 `MathText`，选项、答案、解析、证据走纯文本/`plainPreview`，即使有 `$...$` 也不渲染。
+- 修复：`src/shared/math.ts` 新增确定性 `normalizeMathMarkdown`（识别/包裹线性与 Unicode 数学并转 TeX，处理 `^()`、根号、上下标、函数名、填空、分段括号；保留已有 `$...$` / `$$...$$` / `\(...\)` / `\[...\]`、inline code 与 Markdown 结构；幂等）。`MathText` 渲染前自动规范化（已存批次/旧预览无需数据迁移）；AI `questions` 提示词要求合法 `$LaTeX$`；提取落库时规范化 `content`、`option.text`、`answerText`、`explanation`（**不改结构化 `answer`**，判分不变）；Import 预览的选项、答案、解析、AI 推导与证据全部改用 `MathText`，并继承字号/行高。
+- 边界：规范化是确定性启发式，不是任意手写数学的万能识别器。它会保护普通中英文正文、Markdown 表格、代码与已有 `$...$`；对裸 TeX 环境混合正文采取不破坏性降级（完整环境才包裹，混合正文保持原文）。对真实批次 71 题的只读离线规范化：132 个字段发生规范化、224 个数学片段、KaTeX 0 个错误、0 处明显残留、幂等 0 失败（非新真实调用）。v0.10.1 尚未重新做真实 provider 整批验收，真实整批待下一次实际导入。
 
 ### 不在关键路径自动执行（后置/未恢复）
 
@@ -100,9 +106,9 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **工作区可见性**：Learn 内学习区的题库、错题、知识树、测验、导入、搜索按学习区 ID 严格隔离；DSH 原生侧栏保持可见，因此也会列出所有底层 DSH 工作区和会话（包括学习区工作区；这是 DSH 原生会话管理的入口）。DSH 没有工作区可见性开关，不把它当作安全边界。
 - **预设切换**：当当前会话属于 DS Learn 导师会话（从 Learn 创建/打开，或由投影/本地记录确认是 `ds-learn-tutor`）时，会把原生空白会话 hero 的预设选择位替换为固定的「DS Learn Tutor · 预设已固定」标识；选中非导师会话时恢复原生选择器。DS Learn 的新会话总是显式指定 `ds-learn-tutor`；首个 turn 之后 DSH 自身锁定预设。Host 层没有额外的防篡改校验（DSH 未暴露 pre-select hook），因此这是界面级固定，不是安全边界。
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用且 `dailyAiLimit > 0`（默认 30 次/日）；额度用尽或模型不可用时页面会如实提示，不回退本地文本识别，也不会生成假题目。导入启动与重试在额度为 0 时会被拒绝并显示重置时间；单纯代码判分的客观题仍可正常作答。智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
-- **导入（v0.10.0 起题目优先）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配、双解补答/AI 验证、相似题生成（旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
+- **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配、双解补答/AI 验证、相似题生成（旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.10.0 当前证据为离线**：tsc、build、45 项静态门禁、`node --test` 148/148 通过；测试包含真实 B1 PDF（6 页）真实渲染 + fake `llm.stream` 回放 synthetic protocol 题目的 6/6 离线 E2E（9 题、6 个 AIJob、每页哈希匹配），仍是 synthetic 回放、**不是真实 provider 验收**。7→8 迁移在真实库副本演练无损，旧 1/6 批次读取层归一为 `partial`。**真实 provider 6/6 尚未验收**（2026-12-27 当日额度 30/30 已用尽，`resetAt` 2026-12-27T16:00Z），详见 [docs/verification.md](docs/verification.md)。插件已应用 `application: "applied"`（v0.10.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 enabled / fiberPhase active），当前运行实例已加载新 host；浏览器页面需刷新才能看到新 UI。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.10.1 离线证据**：tsc、build、45 项静态门禁、`node --test` **163/163** 通过（`test/math-normalization.test.mjs` 14 项，含真实批次边界/误包防护；`questions` 规范化落库 1 项；含真实 B1 PDF 渲染 + fake `llm.stream` 回放的 synthetic 6/6 离线 E2E，不是真实 provider 调用）；对真实批次 `imp_9714…` 的 71 题只读离线规范化得到 132 个字段变化、224 个数学片段、KaTeX 0 错误/0 明显残留/幂等 0 失败。**v0.10.0 已取得真实 provider 6/6 证据**：批次 `imp_9714b234-e38b-4e47-9239-06737d2d6745`（B1 PDF，6/6 chunks、71 题；6 个 `import.analyze` AI job 全 done、finishKind=stop、reasoningEffort=off、maxTokens=16000，output tokens 951/866/894/902/658/2145；今日 jobs 36 = 旧 30 + 新 6，限额此时为 500；早先 30/30 为历史事实）。**v0.10.1 未再真实调用 provider 做整批验收**，真实重跑待下一次实际导入。7→8 迁移在真实库副本演练无损，旧 1/6 批次读取层归一为 `partial`。v0.10.1 已安装（`application:"applied"`，version 0.10.1；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

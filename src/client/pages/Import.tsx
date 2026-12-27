@@ -469,7 +469,7 @@ function QuestionPick({ question, checked, onToggle }: {
             {question.options.map(option => (
               <li key={option.key} className="dsl-import-option">
                 <span className="dsl-import-option-key dsl-mono">{option.key}</span>
-                <span className="dsl-import-option-text">{option.text}</span>
+                <div className="dsl-import-option-text"><MathText text={option.text} /></div>
               </li>
             ))}
           </ul>
@@ -477,26 +477,26 @@ function QuestionPick({ question, checked, onToggle }: {
         <div className="dsl-import-answers">
           <div className={cx('dsl-import-answer-row', !question.answerText && 'is-missing')}>
             <span className="dsl-import-answer-label">答案</span>
-            <span className="dsl-import-answer-value">
-              {question.answerText ? plainPreview(question.answerText, 120) : '未识别到明确答案'}
-            </span>
+            <div className="dsl-import-answer-value">
+              {question.answerText ? <MathText text={question.answerText} /> : '未识别到明确答案'}
+            </div>
           </div>
           {question.explanation ? (
             <div className="dsl-import-answer-row">
               <span className="dsl-import-answer-label">解析</span>
-              <span className="dsl-import-answer-value">{plainPreview(question.explanation, 150)}</span>
+              <div className="dsl-import-answer-value"><MathText text={question.explanation} /></div>
             </div>
           ) : null}
           {question.answerSource === 'ai_verified' && question.answerReasoning ? (
             <div className="dsl-import-answer-row">
               <span className="dsl-import-answer-label">AI 推导</span>
-              <span className="dsl-import-answer-value">{plainPreview(question.answerReasoning, 150)}</span>
+              <div className="dsl-import-answer-value"><MathText text={question.answerReasoning} /></div>
             </div>
           ) : null}
           {(question.answerSource === 'material_matched' || question.answerSource === 'knowledge_matched') && question.answerEvidence ? (
             <div className="dsl-import-answer-row">
               <span className="dsl-import-answer-label">答案依据</span>
-              <span className="dsl-import-answer-value">{plainPreview(question.answerEvidence, 150)}</span>
+              <div className="dsl-import-answer-value"><MathText text={question.answerEvidence} /></div>
             </div>
           ) : null}
           {(question.answerSource === 'material_matched' || question.answerSource === 'knowledge_matched') && answerRefSummary(question.answerRef) ? (

@@ -602,3 +602,34 @@ test('resolved cfg reasoningEffort stays authoritative over the inherited route 
     h.cleanup()
   }
 })
+
+test('questions normalizes linear/plain math and bare LaTeX into renderable Markdown before persistence', async () => {
+  const payload = JSON.stringify({
+    questions: [
+      {
+        content: 'lim(x→0)(sin2x/(3x)+x sin(1/(3x)))=______。',
+        type: 'fill',
+        options: [{ key: 'A', text: String.raw`\frac{d}{dx}\int f(x)\mathrm{d}x=f(x)` }],
+        answer: { accepted: ['2/3'] },
+        answerText: '2/3，1/3',
+        sourceNumber: '1',
+      },
+    ],
+  })
+  const h = makeHarness(function* () { yield* stopStream(payload, { inputTokens: 20, outputTokens: 20 }) })
+  try {
+    const res = await h.ai.analyzeImport({
+      spaceId: h.spaceId, sourceName: '公式.pdf', sourceKind: 'file',
+      text: '', chunk: { index: 0, total: 1 }, stage: 'questions', batchId: 'batch-math', runId: 'run-math',
+    })
+    const q = res.data.questions[0]
+    assert.match(q.content, /^\$\\lim_\{x\\to 0\}/)
+    assert.match(q.content, /\\underline\{\\qquad\}/)
+    assert.equal(q.options?.[0]?.text, String.raw`$\frac{d}{dx}\int f(x)\mathrm{d}x=f(x)$`)
+    assert.equal(q.answerText, '$2/3$，$1/3$')
+    assert.deepEqual(q.answer?.accepted, ['2/3'], 'structured answer values used for grading must stay untouched')
+    assert.equal(h.streamCalls.length, 1)
+  } finally {
+    h.cleanup()
+  }
+})

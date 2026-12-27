@@ -1,7 +1,8 @@
 import React from 'react'
 import katex from 'katex'
+import { normalizeMathMarkdown } from '../shared/math.ts'
 
-const INLINE_RE = /(\\\([\s\S]+?\\\)|\$[^$\n]+?\$|\*\*[^*\n]+\*\*|`[^`\n]+`|!\[[^\]]*\]\([^)\n]+\)|\[[^\]\n]+\]\([^)\n]+\))/g
+const INLINE_RE = /(\\\([\s\S]+?\\\)|\$(?:\\.|[^$\n])+?\$|\*\*[^*\n]+\*\*|`[^`\n]+`|!\[[^\]]*\]\([^)\n]+\)|\[[^\]\n]+\]\([^)\n]+\))/g
 
 function katexHtml(tex: string, display: boolean): string {
   try {
@@ -102,7 +103,10 @@ function renderLines(block: string, keyBase: string): React.ReactNode[] {
 
 /** Safe Markdown/LaTeX renderer: headings, lists, bold, code, links, images and KaTeX math. */
 export function MathText({ text, className }: { text: string; className?: string }) {
-  const content = String(text ?? '')
+  // Normalize bare/linear math from legacy or occasional model misses before
+  // parsing, so existing previews and imported questions render without a
+  // data migration.
+  const content = normalizeMathMarkdown(text)
   const nodes: React.ReactNode[] = []
   // Display math can span lines: $$...$$ or \[...\].
   const displayRe = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])/g
