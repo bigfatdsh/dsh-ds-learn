@@ -9,6 +9,8 @@ import type {
   ImportBatch, ImportJobState, ImportJobProgress, ImportAnswerKey,
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod } from '../shared/rpc.ts'
+import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
+import { renderPdfPages, renderOfficePages, convertImageToPng } from './render.ts'
 import { clamp, normalizeTags, nowIso, pickSubjectColor } from '../shared/util.ts'
 import { LearnError, LearnStore } from './store.ts'
 import { LearnAI } from './ai.ts'
@@ -20,7 +22,7 @@ export interface WorkspaceBridge {
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.7.0'
+export const APP_VERSION = '0.8.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -527,9 +529,10 @@ export class LearnService {
   private mergeImportChunkAnalyses(input: {
     spaceId: string; sourceName: string; totalChunks: number
     done: Array<{ index: number; data: any }>; failed: number[]
-  }): { summary: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]; questions: ImportProposalQuestion[]; answerKeys: ImportAnswerKey[]; coverage: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }; warnings: string[] } {
+  }): { summary: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]; questions: ImportProposalQuestion[]; answerKeys: ImportAnswerKey[]; transcript: string; coverage: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }; warnings: string[] } {
     const nodes: ImportProposalNode[] = []
     const answerKeys: ImportAnswerKey[] = []
+    const transcriptParts: string[] = []
     const nodesByTitle = new Map<string, ImportProposalNode>()
     const edges: ImportProposalEdge[] = []
     const edgeSeen = new Set<string>()
@@ -580,6 +583,7 @@ export class LearnService {
         })
       }
       if (data?.summary) summaries.push(String(data.summary).trim())
+      if (data?.transcript) transcriptParts.push(String(data.transcript).trim())
     }
     const warnings: string[] = []
     if (input.failed.length > 0) warnings.push(`有 ${input.failed.length}/${input.totalChunks} 块未完成模型分析（第 ${input.failed.map(i => i + 1).join('、')} 块）；未解析部分没有用本地规则替代，可重试失败块。`)
@@ -587,31 +591,109 @@ export class LearnService {
     const summary = input.done.length > 0
       ? `AI 已分析 ${input.done.length}/${input.totalChunks} 块。${summaries.join(' ').slice(0, 700)}`
       : 'AI 尚未完成解析。'
-    return { summary, nodes, edges, questions, answerKeys, coverage: { totalChunks: input.totalChunks, analyzedChunks: input.done.length, failedChunks: input.failed }, warnings }
+    return { summary, transcript: transcriptParts.join('\n\n---\n\n').slice(0, 500_000), nodes, edges, questions, answerKeys, coverage: { totalChunks: input.totalChunks, analyzedChunks: input.done.length, failedChunks: input.failed }, warnings }
   }
 
   /** Start a background import job: decode → save full source/chunks → classify → analyze → fill answers → preview. */
   private async startImportJob(spaceId: string, p: any): Promise<ImportJobState> {
-    const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: p.mime, base64: p.base64 })
     const batchId = `imp_${randomUUID()}`
-    const chunks = chunkSourceText(src.text).map(c => ({ ...c, textHash: createHash('sha1').update(c.text).digest('hex') }))
     const activeTag = this.store.getActiveTag()
     const tags = [...new Set([...normalizeTags(Array.isArray(p.tags) ? p.tags : []), ...(activeTag ? [activeTag] : [])])]
-    const title = String(p.title ?? '').trim() || src.name || '导入资料'
-    const docPlan = { title, kind: src.kind, tags, chunkCount: chunks.length, charCount: src.text.length }
-    const sourceHash = this.importSourceHash(src.text)
-    const warnings = [...src.warnings]
+    let sourceName = String(p.fileName || '粘贴的文本')
+    let sourceKind: 'file' | 'share' | 'text' = p.url ? 'share' : p.base64 ? 'file' : 'text'
+    let sourceText = ''
+    let sourceHash = ''
+    let warnings: string[] = []
+    let pageMode = false
+    let pageFiles: string[] = []
+    let originalFile: string | null = null
+    const rawExt = path.extname(sourceName).toLowerCase()
+    const rawMime = String(p.mime || '').toLowerCase()
+    if (p.base64) {
+      // AI-native file import: save bytes + render pages only. Never extract text / classify locally.
+      const buffer = Buffer.from(String(p.base64).replace(/^data:[^,]*,/, ''), 'base64')
+      if (buffer.length > MAX_IMPORT_FILE_BYTES) throw new LearnError('FILE_TOO_LARGE', '文件超过 42MB，请拆分后再导入。')
+      if (buffer.length === 0) throw new LearnError('EMPTY_FILE', '文件为空。')
+      const uploadDir = path.join(this.dataDir, 'imports', batchId)
+      const pagesDir = path.join(uploadDir, 'pages')
+      fs.mkdirSync(uploadDir, { recursive: true })
+      const safeName = path.basename(sourceName).replace(/[\\/:*?"<>|]/g, '_').slice(0, 160) || 'upload'
+      originalFile = path.join(uploadDir, safeName)
+      fs.writeFileSync(originalFile, buffer)
+      sourceHash = createHash('sha256').update(buffer).digest('hex')
+      const pdfLike = rawExt === '.pdf' || rawMime === 'application/pdf'
+      const officeLike = ['.docx', '.xlsx'].includes(rawExt) ||
+        rawMime.includes('wordprocessingml.document') || rawMime.includes('spreadsheetml.sheet')
+      const imageExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.bmp', '.tif', '.tiff']
+      const imageLike = rawMime.startsWith('image/') || imageExts.includes(rawExt)
+      const textLikeExts = ['.csv', '.txt', '.md', '.markdown', '.json']
+      if (pdfLike) {
+        pageMode = true
+        pageFiles = await renderPdfPages(originalFile, pagesDir, 2)
+      } else if (officeLike) {
+        pageMode = true
+        pageFiles = await renderOfficePages(originalFile, pagesDir)
+      } else if (imageLike) {
+        pageMode = true
+        const imageMimeByExt: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
+        const directMime = imageMimeByExt[rawExt] || (['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(rawMime) ? rawMime : '')
+        if (directMime) pageFiles = [originalFile]
+        else {
+          const converted = path.join(pagesDir, 'page-0001.png')
+          pageFiles = [await convertImageToPng(originalFile, converted)]
+        }
+      } else if (textLikeExts.includes(rawExt) || rawMime.startsWith('text/')) {
+        // Container is already plain text: hand the original text to AI untouched (no CSV/Markdown parsing).
+        sourceText = buffer.toString('utf8')
+        if (!sourceText.trim()) throw new LearnError('EMPTY_TEXT', '没有可解析的文本内容。')
+        sourceHash = this.importSourceHash(sourceText)
+      } else {
+        throw new LearnError('UNSUPPORTED_FILE', '暂不支持这种文件。支持 PDF、图片、DOCX、XLSX、CSV、Markdown、TXT、JSON。')
+      }
+    } else {
+      const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: p.mime })
+      sourceName = src.name
+      sourceKind = src.kind
+      sourceText = src.text
+      warnings = [...src.warnings]
+      sourceHash = this.importSourceHash(sourceText)
+    }
+    const title = String(p.title ?? '').trim() || sourceName || '导入资料'
+    let chunks: Array<{ index: number; start: number; end: number; textHash: string; kind?: string; attachments?: string[] }>
+    if (pageMode) {
+      chunks = []
+      const windowSize = 2
+      for (let i = 0; i < pageFiles.length; i += windowSize) {
+        const attachments = pageFiles.slice(i, i + windowSize)
+        const hashes = attachments.map(f => createHash('sha1').update(fs.readFileSync(f)).digest('hex'))
+        chunks.push({
+          index: chunks.length, start: 0, end: 0, kind: 'pages', attachments,
+          textHash: createHash('sha1').update(`import-pages-v1\n${hashes.join('\n')}`).digest('hex'),
+        })
+      }
+      if (chunks.length === 0) throw new LearnError('EMPTY_FILE', '没有可交给 AI 的页面。')
+    } else {
+      chunks = chunkSourceText(sourceText).map(c => ({
+        ...c, kind: 'text', textHash: createHash('sha1').update('import-text-v1\n' + c.text).digest('hex'),
+      }))
+    }
+    const docPlan = {
+      title, kind: sourceKind, tags, chunkCount: chunks.length, charCount: pageMode ? 0 : sourceText.length,
+      inputMode: pageMode ? 'pages' as const : 'text' as const, pageCount: pageMode ? pageFiles.length : undefined,
+    }
     const prior = this.store.listImportBatches(spaceId, 100).find(b => b.sourceHash === sourceHash && !['undone', 'cancelled', 'failed'].includes(b.status))
-    if (prior) warnings.push(`检测到相同内容已由批次 ${prior.id.slice(-8)} 导入；本次会复用已完成的 AI 分块缓存，并保留新的来源/标签。`)
+    if (prior) warnings.push(`检测到相同内容已由批次 ${prior.id.slice(-8)} 导入；本次会复用已完成的 AI 分析缓存，并保留新的来源/标签。`)
+    const waiting = pageMode ? `等待 AI 阅读 ${pageFiles.length} 页并转写…` : '等待 AI 解析…'
     const initialProposal: ImportPreview = {
-      batchId, spaceId, sourceName: src.name, sourceKind: src.kind, summary: '等待 AI 解析…',
-      textPreview: src.text.replace(/\r/g, '').slice(0, 1800), questions: [], nodes: [], edges: [], warnings,
+      batchId, spaceId, sourceName, sourceKind, summary: waiting,
+      textPreview: pageMode ? waiting : sourceText.replace(/\r/g, '').slice(0, 1800),
+      questions: [], nodes: [], edges: [], warnings,
       parsedAt: nowIso(), engine: 'pending', coverage: { totalChunks: chunks.length, analyzedChunks: 0, failedChunks: [] }, documentPlan: docPlan,
     }
     this.store.createImportJob({
-      batchId, spaceId, sourceName: src.name, sourceKind: src.kind, textPreview: initialProposal.textPreview,
-      sourceText: src.text, sourceHash, documentPlan: docPlan, chunks,
-      initialProposal, summary: initialProposal.summary,
+      batchId, spaceId, sourceName, sourceKind, textPreview: initialProposal.textPreview,
+      sourceText: pageMode ? '' : sourceText, sourceHash, documentPlan: docPlan, chunks,
+      initialProposal, summary: initialProposal.summary, inputMode: pageMode ? 'pages' : 'text', originalFile,
     })
     this.ensureImportJobRunning(spaceId, batchId)
     return { job: this.store.getImportBatch(spaceId, batchId) }
@@ -934,9 +1016,10 @@ export class LearnService {
     let job = this.store.getImportBatch(spaceId, batchId)
     if (['preview_ready', 'preview', 'committed', 'undone', 'failed', 'cancelled'].includes(job.status)) return
     if (job.paused) return
-    const row = this.store.db.prepare('SELECT source_text, source_name, source_kind, document_plan FROM import_batches WHERE id=? AND space_id=?').get(batchId, spaceId) as any
-    if (!row?.source_text) throw new Error('导入原文缺失，无法继续分析。')
-    const sourceText = String(row.source_text)
+    const row = this.store.db.prepare('SELECT source_text, source_name, source_kind, document_plan, input_mode, original_file FROM import_batches WHERE id=? AND space_id=?').get(batchId, spaceId) as any
+    const pageMode = row?.input_mode === 'pages' || job.inputMode === 'pages'
+    if (!row?.source_text && !pageMode) throw new Error('导入原文缺失，无法继续分析。')
+    const sourceText = String(row.source_text ?? '')
     const initialPreview = this.store.getImportPreview(spaceId, batchId)
     const plan = initialPreview.documentPlan ?? { title: job.sourceName, kind: job.sourceKind as any, tags: [], chunkCount: 0 }
     let progress: ImportJobProgress = {
@@ -989,11 +1072,28 @@ export class LearnService {
       } else {
         saveProgress({ stage: 'analyzing', message: `AI 正在分析第 ${chunkRow.index + 1}/${chunkRows0.length} 块…` }, { status: 'analyzing', stage: 'analyzing' })
         try {
-          const res = await this.ai.analyzeImport({
-            spaceId, sourceName: row.source_name, sourceKind: row.source_kind, text: chunks[chunkRow.index]!.text,
-            chunk: { index: chunkRow.index, total: chunkRows0.length },
-          })
-          this.store.updateImportChunk(batchId, chunkRow.index, { status: 'done', analysis: JSON.stringify(res.data), error: null })
+          if (pageMode || fresh.kind === 'pages') {
+            const pages = (fresh.attachments ?? []).map((imagePath, idx) => {
+              const m = /page-(\d+)\.png$/.exec(imagePath)
+              return {
+                data: fs.readFileSync(imagePath), mediaType: 'image/png', name: path.basename(imagePath),
+                pageNumber: m ? Number(m[1]) : chunkRow.index + idx + 1,
+              }
+            })
+            if (pages.length === 0) throw new LearnError('AI_RENDER_FAILED', '该分块缺少页面图片。')
+            const res = await this.ai.analyzeImport({
+              spaceId, sourceName: row.source_name, sourceKind: row.source_kind, text: '',
+              chunk: { index: chunkRow.index, total: chunkRows0.length },
+              pages, window: { index: chunkRow.index, total: chunkRows0.length },
+            })
+            this.store.updateImportChunk(batchId, chunkRow.index, { status: 'done', analysis: JSON.stringify(res.data), error: null })
+          } else {
+            const res = await this.ai.analyzeImport({
+              spaceId, sourceName: row.source_name, sourceKind: row.source_kind, text: chunks[chunkRow.index]!.text,
+              chunk: { index: chunkRow.index, total: chunkRows0.length },
+            })
+            this.store.updateImportChunk(batchId, chunkRow.index, { status: 'done', analysis: JSON.stringify(res.data), error: null })
+          }
         } catch (error: any) {
           this.store.updateImportChunk(batchId, chunkRow.index, { status: 'failed', analysis: null, error: String(error?.message ?? error).slice(0, 600) })
         }
@@ -1026,13 +1126,17 @@ export class LearnService {
     if (doneChunks.length === 0) {
       merged.warnings.push('AI 当前不可用或全部分块分析失败：资料原文已保留，尚未进行语义解析，也没有使用本地规则代替。可稍后重试。')
     }
+    if (pageMode && doneChunks.length > 0 && !String(merged.transcript ?? '').trim()) {
+      merged.warnings.push('AI 没有返回页面转写：可能当前模型不支持图片视觉输入，或页面无法读取。请切换支持图片的模型后重试。')
+    }
     const preview: ImportPreview = {
       ...merged, batchId, spaceId, sourceName: job.sourceName, sourceKind: job.sourceKind as any, parsedAt: nowIso(),
-      textPreview: initialPreview.textPreview,
+      textPreview: String(merged.transcript || initialPreview.textPreview).slice(0, 1800),
+      transcript: merged.transcript || initialPreview.transcript,
       warnings: [...new Set([...baseWarnings, ...merged.warnings])],
       engine: doneChunks.length > 0 ? 'ai' : 'pending',
       coverage: { totalChunks: rowsAfter.length, analyzedChunks: doneChunks.length, failedChunks: failed },
-      documentPlan: { ...plan, docType: job.docType, outline: job.outline },
+      documentPlan: { ...plan, docType: job.docType, outline: job.outline, inputMode: pageMode ? 'pages' : 'text', pageCount: pageMode ? rowsAfter.reduce((n, c) => n + (c.attachments?.length ?? 0), 0) : undefined },
     }
     this.preserveAnsweredImportQuestions(priorDraft, preview)
     const answeringCounts = this.countImportAnswerStates(preview.questions)
@@ -1072,11 +1176,18 @@ export class LearnService {
     }
 
     // 5) Resumable two-pass answer completion (checkpoint saves the draft; pause stops after the current batch).
+    const contextChunks: TextChunk[] = rowsAfter.map(c => {
+      let text = ''
+      if (c.kind === 'pages') {
+        try { text = String(JSON.parse(c.analysis || '{}')?.transcript ?? '') } catch { text = '' }
+      } else text = sourceText.slice(c.start, c.end)
+      return { index: c.index, start: c.start, end: c.end, text }
+    })
     saveMatchingProgress('answering', preview.questions.some(q => q.answerSource === 'missing') ? '正在对仍缺答案题目进行两次独立 AI 补答…' : '正在核对答案状态…')
     let fill = { filled: 0, conflicts: 0, unresolved: 0, lastError: '', stopped: false }
     if (preview.questions.some(q => q.answerSource === 'missing')) {
       fill = await this.fillMissingAnswers({
-        spaceId, sourceName: row.source_name, questions: preview.questions, chunks, fullText: sourceText,
+        spaceId, sourceName: row.source_name, questions: preview.questions, chunks: contextChunks, fullText: preview.transcript || sourceText,
         shouldStop: () => Boolean(handle.pauseRequested || handle.cancelRequested),
         checkpoint: async () => {
           const counts = this.countImportAnswerStates(preview.questions)
@@ -1288,7 +1399,7 @@ export class LearnService {
         return this.store.listKnowledgeDocs(spaceId)
       }
       case 'knowledge.get': return this.store.getKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ''))
-      case 'knowledge.import': return this.importKnowledge(this.getSpaceId(p), p)
+      case 'knowledge.import': throw new LearnError('IMPORT_CENTER_ONLY', '知识库导入已统一到导入中心：请从导入中心导入资料、题目和知识点。')
       case 'knowledge.update': return this.store.updateKnowledgeDoc(this.getSpaceId(p), String(p.id ?? ''), p.patch ?? {})
       case 'knowledge.delete': { this.store.deleteKnowledgeDoc(this.getSpaceId(p), String(p.id ?? '')); return { ok: true } }
       case 'knowledge.generateQuestions': {

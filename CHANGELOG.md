@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0 — 2026-12-27
+
+导入彻底 AI 化：PDF / 图片 / Office 直接给 AI 页面图像，不再用本地文本抽取决定 AI 能看到什么。
+
+- **AI-native 文件导入**：文件上传（≤42MB）保存原始字节到数据目录；PDF 通过 macOS PDFKit（JXA，固定渲染脚本）逐页渲染为 PNG；DOCX/XLSX 通过 DSH 的 `@deepseek-ai/libreoffice-kit` 转为 PDF 再逐页渲染；PNG/JPG/WEBP/GIF 直接作为图片附件，HEIC/BMP 等用 sips 转 PNG；每 2 页一个页面窗口（后台任务 `import_chunks.kind='pages'`，attachments 记录页面图片路径，text_hash 由页面字节决定，缓存/暂停/重试/恢复沿用后台队列）。TXT/MD/JSON/CSV 原样文本交给 AI（不再用 csv-parse/mammoth/unpdf 文本抽取做导入解析）。
+- **视觉 AI**：`analyzeImport` 新增 page mode：`pages` 图片附件通过 DSH `attachments.saveImages` 送入模型（`callJson` 支持 inlineImages）；提示模型逐页 OCR/阅读版面、转写 transcript、提取题目/题型/知识点/答案区，返回 sourcePage；每窗口最多 2 张页面图，timeout 180s/maxTokens 12000。**导入链路不再调用本地 PDF/Word/Excel 文本解码**；旧 `knowledge.import` RPC 已禁用并提示走导入中心。
+- **AI 转写入库**：worker 合并每块 transcript；preview.textPreview = AI 转写（不再只显示原文本）；commit 时若 source_text 为空则用 AI transcript 创建知识库文档（含 inputMode/pageCount 来源信息），文本抽取不参与知识库正文；AI 全部失败仍保留占位/警告，不退回代码识别。
+- **DB v7**：import_batches.input_mode/original_file；import_chunks.kind/attachments；ImportPreview 增 transcript、documentPlan.inputMode/pageCount；题目/答案区条目增 sourcePage；store createImportJob/listImportChunks/importBatchFromRow 支持。旧 text 模式批次保持可用。
+- **UI**：Import 文件选择支持 pdf/png/jpg/jpeg/webp/gif/heic/docx/xlsx/csv/md/markdown/txt/json；页面描述更新为直接给视觉 AI 阅读；42MB 限制/80MB RPC body 保留；原有 AI 答案匹配/知识库匹配/双解补答/来源证据/统一导入中心/后台任务/知识库浏览页全部保留。
+- **测试**：新增 `test/ai-page-import.test.mjs` 3 项（真实最小 PDF → PDFKit 渲染 → fake AI 收到 pages 且 `text=''` → preview transcript/commit 知识库；图片上传直接走 AI 页面；CSV 原样文本不解析）；旧 knowledge.import 测试迁移到 imports.preview+commit。总计 61/61 通过；tsc 0；build + 44 项门禁通过。真实视觉模型对扫描 PDF 的识别质量需真实账号验收；Office/PDF 渲染走本机 macOS 系统能力，跨平台另需渲染后端；本轮未做原生 PDF 直传（DSH 当前插件可用的图片附件通道）。
 ## 0.7.0 — 2026-12-27
 
 答案区适配、知识库同题答案检索、42MB 单文件上限（统一导入中心阶段 4）。

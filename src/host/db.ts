@@ -299,6 +299,13 @@ const MIGRATIONS: string[] = [
   ALTER TABLE questions ADD COLUMN answer_evidence TEXT;
   ALTER TABLE questions ADD COLUMN answer_ref TEXT;
   `,
+  `
+  -- v7: AI-native page/file import (no local semantic text extraction)
+  ALTER TABLE import_batches ADD COLUMN input_mode TEXT NOT NULL DEFAULT 'text';
+  ALTER TABLE import_batches ADD COLUMN original_file TEXT;
+  ALTER TABLE import_chunks ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+  ALTER TABLE import_chunks ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
+  `,
 ]
 
 export function openDatabase(file: string): Db {

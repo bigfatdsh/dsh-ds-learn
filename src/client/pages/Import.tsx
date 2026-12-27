@@ -22,7 +22,7 @@ interface PreviewSelection {
 }
 
 const MAX_FILE_BYTES = MAX_IMPORT_FILE_BYTES
-const FILE_EXTENSIONS = ['docx', 'pdf', 'xlsx', 'csv', 'md', 'markdown', 'txt', 'json']
+const FILE_EXTENSIONS = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'heic', 'docx', 'xlsx', 'csv', 'md', 'markdown', 'txt', 'json']
 const FILE_ACCEPT = FILE_EXTENSIONS.map(ext => `.${ext}`).join(',')
 const FILE_HINT = FILE_EXTENSIONS.map(ext => `.${ext}`).join('、')
 
@@ -1048,7 +1048,7 @@ export function ImportPage() {
         <PageHeader
           eyebrow="IMPORT"
           title="导入中心"
-          description="支持 Word、PDF、Excel、CSV、Markdown、TXT、粘贴文本与 DeepSeek 分享链接。先预览、再入库，导入后仍可撤销；资料只进入当前学习区。"
+          description="支持文字版/扫描版 PDF、图片、Word、Excel、CSV、Markdown、TXT、粘贴文本与 DeepSeek 分享链接。PDF/图片/Office 直接渲染成页面图片交给视觉 AI 阅读与识别（不做本地文本抽取）；先预览、再入库，导入后仍可撤销；资料只进入当前学习区。"
           actions={<IconButton icon="refresh" label="刷新" loading={batchesLoading} onClick={() => void loadBatches()} />}
         />
 

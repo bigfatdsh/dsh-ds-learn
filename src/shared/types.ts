@@ -493,6 +493,7 @@ export interface ImportProposalQuestion extends QuestionInput {
   warning?: string
   sourceNumber?: string
   sourceSection?: string
+  sourcePage?: number
 }
 
 export interface ImportAnswerKey {
@@ -505,6 +506,7 @@ export interface ImportAnswerKey {
   explanation?: string
   evidence?: string
   sourceChunkIndex?: number
+  sourcePage?: number
 }
 
 export interface ImportProposalNode extends KnowledgeNodeInput {
@@ -522,6 +524,8 @@ export interface ImportProposalEdge {
 }
 
 export interface ImportPreview {
+  /** AI transcription of page images (all-AI import); used as knowledge doc text. */
+  transcript?: string
   /** Answer-key entries extracted from answer sections within this material. */
   answerKeys?: ImportAnswerKey[]
   batchId: string
@@ -539,7 +543,7 @@ export interface ImportPreview {
   /** Chunk-level model coverage for the AI-only import pipeline. */
   coverage?: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }
   /** Full source will be saved to the knowledge base when this preview is committed. */
-  documentPlan?: { title: string; kind: 'file' | 'share' | 'text'; tags: string[]; chunkCount: number; charCount?: number; docType?: string; outline?: string[] }
+  documentPlan?: { title: string; kind: 'file' | 'share' | 'text'; tags: string[]; chunkCount: number; charCount?: number; docType?: string; outline?: string[]; inputMode?: 'text' | 'pages'; pageCount?: number }
 }
 
 export interface ImportBatch {
@@ -558,6 +562,7 @@ export interface ImportBatch {
   sourceHash?: string
   docType?: string
   outline?: string[]
+  inputMode?: 'text' | 'pages'
 }
 
 export interface ImportJobProgress {

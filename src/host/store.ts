@@ -1741,6 +1741,7 @@ export class LearnStore {
     if (r.error) b.error = r.error
     if (r.source_hash) b.sourceHash = r.source_hash
     if (r.doc_type) b.docType = r.doc_type
+    b.inputMode = r.input_mode === 'pages' ? 'pages' : 'text'
     const outline = json<any>(r.outline, undefined)
     if (Array.isArray(outline)) b.outline = outline.map(String)
     return b
@@ -1755,8 +1756,9 @@ export class LearnStore {
   /** Create a resumable import job: full source + document plan + chunk rows (all pending). */
   createImportJob(input: {
     batchId: string; spaceId: string; sourceName: string; sourceKind: string; textPreview: string; sourceText: string
-    sourceHash: string; documentPlan: unknown; chunks: Array<{ index: number; start: number; end: number; textHash: string }>
-    initialProposal: ImportPreview; summary?: string
+    sourceHash: string; documentPlan: unknown
+    chunks: Array<{ index: number; start: number; end: number; textHash: string; kind?: string; attachments?: string[] }>
+    initialProposal: ImportPreview; summary?: string; inputMode?: 'text' | 'pages'; originalFile?: string | null
   }): ImportBatch {
     this.getSpace(input.spaceId)
     const now = nowIso()
@@ -1767,27 +1769,28 @@ export class LearnStore {
     this.tx(() => {
       this.run(
         `INSERT INTO import_batches(id, space_id, source_name, source_kind, status, summary, text_preview, proposal, counts,
-           source_text, source_hash, document_plan, stage, progress, error, paused, doc_type, outline, created_at, updated_at)
-         VALUES(?, ?, ?, ?, 'queued', ?, ?, ?, '{}', ?, ?, ?, 'queued', ?, NULL, 0, NULL, '[]', ?, ?)`,
+           source_text, source_hash, document_plan, stage, progress, error, paused, doc_type, outline, input_mode, original_file, created_at, updated_at)
+         VALUES(?, ?, ?, ?, 'queued', ?, ?, ?, '{}', ?, ?, ?, 'queued', ?, NULL, 0, NULL, '[]', ?, ?, ?, ?)`,
         input.batchId, input.spaceId, input.sourceName, input.sourceKind, input.summary ?? '等待 AI 解析…',
         input.textPreview.slice(0, 3000), JSON.stringify(input.initialProposal), input.sourceText, input.sourceHash,
-        JSON.stringify(input.documentPlan), JSON.stringify(progress), now, now,
+        JSON.stringify(input.documentPlan), JSON.stringify(progress), input.inputMode ?? 'text', input.originalFile ?? null, now, now,
       )
       for (const c of input.chunks) {
         this.run(
-          `INSERT INTO import_chunks(id, batch_id, chunk_index, start_offset, end_offset, text_hash, status, analysis, error, updated_at)
-           VALUES(?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?)`,
-          `ic_${randomUUID()}`, input.batchId, c.index, c.start, c.end, c.textHash, now,
+          `INSERT INTO import_chunks(id, batch_id, chunk_index, start_offset, end_offset, text_hash, status, analysis, error, kind, attachments, updated_at)
+           VALUES(?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)`,
+          `ic_${randomUUID()}`, input.batchId, c.index, c.start, c.end, c.textHash, c.kind ?? 'text', JSON.stringify(c.attachments ?? []), now,
         )
       }
     })
     return this.getImportBatch(input.spaceId, input.batchId)
   }
 
-  listImportChunks(batchId: string): Array<{ index: number; start: number; end: number; textHash: string; status: string; analysis: string | null; error: string | null }> {
+  listImportChunks(batchId: string): Array<{ index: number; start: number; end: number; textHash: string; status: string; analysis: string | null; error: string | null; kind: string; attachments: string[] }> {
     return this.all<Row>('SELECT * FROM import_chunks WHERE batch_id=? ORDER BY chunk_index ASC', batchId).map(r => ({
       index: Number(r.chunk_index), start: Number(r.start_offset), end: Number(r.end_offset), textHash: r.text_hash,
       status: r.status, analysis: r.analysis ?? null, error: r.error ?? null,
+      kind: r.kind || 'text', attachments: json<string[]>(r.attachments, []),
     }))
   }
 
@@ -1896,15 +1899,16 @@ export class LearnStore {
       }
       // The unified import center saves the FULL source as a knowledge-base document
       // in the same transaction as the selected questions/nodes/edges.
-      if (row.source_text && preview.documentPlan) {
+      const docText = String(row.source_text ?? '').trim() || String(preview.transcript ?? '').trim()
+      if (docText && preview.documentPlan) {
         const already = this.one<Row>('SELECT id FROM knowledge_docs WHERE import_batch_id=? AND space_id=?', batchId, spaceId)
         if (!already) {
           const plan = preview.documentPlan
           const doc = this.createKnowledgeDoc({
             spaceId, title: plan.title || preview.sourceName, kind: plan.kind, tags: plan.tags,
-            text: row.source_text, importBatchId: batchId,
-            source: { kind: preview.sourceKind, fileName: preview.sourceName, importBatchId: batchId, batchId },
-            meta: { importBatchId: batchId, sourceName: preview.sourceName, chunkCount: plan.chunkCount },
+            text: docText, importBatchId: batchId,
+            source: { kind: preview.sourceKind, fileName: preview.sourceName, importBatchId: batchId, batchId, inputMode: plan.inputMode, pageCount: plan.pageCount },
+            meta: { importBatchId: batchId, sourceName: preview.sourceName, chunkCount: plan.chunkCount, inputMode: plan.inputMode, pageCount: plan.pageCount },
           })
           created.documents.push(doc.id)
         }

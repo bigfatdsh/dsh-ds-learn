@@ -160,3 +160,12 @@
 - Service：worker 合并后在 fillMissingAnswers 前新增文件答案区确定性匹配（题号+章节+题型+唯一候选，0.98）和模型回退（置信度≥0.8、key 唯一）；随后知识库匹配（同 space 全 docs、排除本批次、标签权重、题干/选项 token Top5、模型≥0.85 + 候选合法 + normalize 通过）；证据/ref 写 question；同步 summary/progress/warnings；填充阶段只处理仍 missing 的题。checkpoint 保存 proposal，暂停恢复保留 matched 来源（preserveAnsweredImportQuestions 扩展）。
 - UI：Import 预览徽标/答案依据/匹配来源；进度显示文件/知识库匹配计数；BatchRow 进度；Bank 详情徽标与答案依据；answerSourceMeta + answerRefSummary。文件 42MB 文案/常量/服务端限；RPC 30MB→80MB。
 - 测试：answer-matching.test.mjs 4 项通过（跨块文件答案区、模型回退、知识库匹配、持久化/42MB）；总计 58/58；tsc 0；build + 44 项门禁通过。真实模型答案区抽取效果、极端排版与知识库召回准确率需真实账号验收；未做 embedding / OCR。
+
+## 0.8.0 AI-native 文件/页面导入（2026-12-27）
+
+- 新增 src/host/render.ts：PDFKit JXA（osascript）逐页 PNG 渲染，PDF 渲染脚本固定/参数化路径（无 shell 注入）；DOCX/XLSX 使用 DSH 绝对路径 LibreOffice kit 转 PDF 后渲染；sips 做 HEIC/BMP→PNG；均为格式转换不含语义识别。
+- startImportJob：base64 文件限 42MB；PDF/image/Office 建立 pages 模式 job（每 2 页/窗口，import_chunks.kind='pages'，attachments 路径，hash 基于页面图片）；CSV/MD/TXT/JSON 直接 raw utf8 文本（不走 csv-parse/mammoth/unpdf）；text/share 路径保持 resolveInputText。createImportJob 增 inputMode/originalFile/kind/attachments；DB v7。
+- AI：callJson 支持 inlineImages + timeoutMs；attachmentsFor 接受图片数组并限制 4 张；analyzeImport 新增 pages/window 模式（文本为空，页面图片直接给模型），transcript+sourcePage 输出，maxTokens 12000/timeout 180s；页面提示涵盖 OCR/扫描/公式/表格/答案区。worker 页面模式读取页面 PNG → ai.analyzeImport，合并 transcript → preview；fill/knowledge match 使用每窗口 AI transcript 上下文；commit 用 transcript 创建知识库正文。
+- 旧 knowledge.import RPC 禁用（IMPORT_CENTER_ONLY）；importKnowledge 方法仍在但无入口；features.test 迁移到 imports.preview/commit；文件 accept 扩图片/Office/文本类型。
+- 测试：ai-page-import.test.mjs 3 项（真实 1 页 PDF 渲染 → fake AI 收到 pages/no text → transcript preview + commit doc；PNG 直接页面；CSV raw text）；手动真实样例：高数 B1 PDF（6 页）→ fake AI 收到 3 个 2 页窗口（text=''）→ preview.transcript 3 段 → commit 创建 knowledge doc（3 chunks）；手动 docx（textutil 生成）→ LO render 1 页 PNG 成功。总测试 61/61；tsc 0；build + 44 门禁通过；DB 真实迁移 v7。
+- 边界：本机 macOS 依赖 PDFKit/osascript、sips、DSH LibreOffice kit 绝对路径；默认模型必须支持图片视觉输入（本机 deepseek-flash 视觉能力未在真实导入调用中验收，仅 fake AI 测试）；未做原生 PDF document block 直传；转录/扫描识别质量需真实账号评测；知识库候选召回仍用本地 token Top-K（最终同题判断/格式校验由 AI），未做 embedding。

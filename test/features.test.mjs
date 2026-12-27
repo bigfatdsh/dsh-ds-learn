@@ -130,7 +130,7 @@ test('knowledge import stores a reference doc, auto-classifies and generates sim
             key: 'qAI1', spaceId: input.spaceId, content: '极限的定义中，ε 表示什么？', type: 'single',
             options: [{ key: 'A', text: '任意小的正数' }, { key: 'B', text: '固定的大数' }],
             answer: { type: 'single', choice: 'A' }, answerText: 'A', explanation: 'ε 是任意给定的正数。',
-            aiGenerated: true, knowledgeTitles: ['极限'], knowledgeNodeIds: [], selected: true,
+            aiGenerated: true, knowledgeTitles: ['极限'], knowledgeNodeIds: [], selected: true, status: 'needs_review',
             source: { kind: 'share', fileName: '高数第一章', note: 'AI 从材料中提取' },
           }],
         },
@@ -143,13 +143,17 @@ test('knowledge import stores a reference doc, auto-classifies and generates sim
     const boot = await service.dispatch('app.bootstrap', {})
     const spaceId = boot.spaces[0].id
     assert.equal((await service.dispatch('tags.select', { tag: '数学' })).activeTag, '数学')
-    const imported = await service.dispatch('knowledge.import', {
+    const preview = await service.dispatch('imports.preview', {
       spaceId, title: '高数第一章', text: '这是一份关于极限的讲义。函数趋近于某点时的趋势称为极限。'.repeat(8),
     })
-    assert.equal(imported.document.kind, 'text')
-    assert.ok(imported.document.tags.includes('数学'))
-    assert.equal(imported.generatedQuestions, 1)
-    assert.equal(imported.generatedNodes, 1)
+    const imported = await service.dispatch('imports.commit', { spaceId, batchId: preview.batchId })
+    assert.equal(imported.created.documents.length, 1)
+    const importedDocs = await service.dispatch('knowledge.list', { spaceId })
+    assert.equal(importedDocs.length, 1)
+    assert.equal(importedDocs[0].kind, 'text')
+    assert.ok(importedDocs[0].tags.includes('数学'))
+    assert.equal(imported.created.questions.length, 1)
+    assert.equal(imported.created.nodes.length, 1)
 
     const listed = await service.dispatch('questions.list', { spaceId, filters: { limit: 100 } })
     assert.equal(listed.total, 1)
