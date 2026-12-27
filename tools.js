@@ -36,6 +36,8 @@ var LearnError = class extends Error {
     this.details = details;
   }
 };
+var QUESTION_TYPE_ORDER = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
+var QUESTION_TYPE_RANK = new Map(QUESTION_TYPE_ORDER.map((type, index) => [type, index]));
 
 // src/host/tools.ts
 var name = "ds-learn-tools";

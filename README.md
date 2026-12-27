@@ -3,7 +3,7 @@
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
 - **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.16.0（原文修复、取消每日次数上限、真实 AI 花费；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点）
+- **当前版本**：0.17.0（测验题型顺序与答题卡分组；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -15,7 +15,7 @@
 | 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）；支持归档/恢复与永久删除（作答/测验引用阻断，子变题保留）；v0.12.0 起 file/share/text 来源原题 `ai_generated=0`，AI 相似子题以 `parentQuestionId` 关联原题；v0.14.0 起待确认页支持「AI 一键自动确认」（已校验题免 AI 批量确认 + 可选 AI 复核冲突题，结果 `ai_adjudicated` 显示「AI 复核确认」）。 |
 | 错题库 | 不是题目副本，而是由作答证据派生的视图：答错自动进入，答对可恢复为「已攻克」；红色身份主题；支持待攻克/已攻克筛选与错题小测；v0.15.0 起错误定稿自动归类知识点并显示（见「错题知识点（v0.15.0）」）。 |
 | 错题知识点（v0.15.0） | 错误定稿（客观 code、AI 批改、人工改判、练习）自动入队 `question_knowledge_runs`；后台 worker 用 AI `classifyWrongKnowledge` 提炼高置信知识点，节点/别名统一去重（同 space、NFKC），写 `question_nodes`（origin=ai）；高置信 primary 自动建/复用并关联；改判正确不写入并取消队列；`questions.backfillWrongKnowledge` 可回填；Bank/今日/报告/知识树自动可见。 |
-| 测验 | 创建：选当前标签范围、**按题型填数量**（单选/多选/判断/填空/数值/简答/计算/论述，各 0–20、合计 1–60）、限时、基础/智能模式、错题优先。基础模式只出可自动判分的客观题；智能模式可用主观题，并按缺少的题型让 AI 生成相似变式补齐；题型不足时会明确提示，不偷偷改题型。支持自动保存草稿、断点继续、服务端截止时间、到点自动交卷；v0.13.0 起支持来源选择（原题 / AI / 混合，默认混合；原题模式禁 AI 补题、严格 quota），冲突/缺答案题不进入新卷、不送 AI，空答不计作答/错题/掌握度（报告带 `unansweredCount`）；v0.15.0 起逐题支持「详细解析」，并有返回顶部/导航滚动复位修复。 |
+| 测验 | 创建：选当前标签范围、**按题型填数量**（单选/多选/判断/填空/数值/简答/计算/论述，各 0–20、合计 1–60）、限时、基础/智能模式、错题优先。基础模式只出可自动判分的客观题；智能模式可用主观题，并按缺少的题型让 AI 生成相似变式补齐；题型不足时会明确提示，不偷偷改题型。支持自动保存草稿、断点继续、服务端截止时间、到点自动交卷；v0.13.0 起支持来源选择（原题 / AI / 混合，默认混合；原题模式禁 AI 补题、严格 quota），冲突/缺答案题不进入新卷、不送 AI，空答不计作答/错题/掌握度（报告带 `unansweredCount`）；v0.15.0 起逐题支持「详细解析」，并有返回顶部/导航滚动复位修复；v0.17.0 起新测验固定按题型顺序排列，答题卡按题型分组（全局题号不变；旧/进行中测验不重排）。 |
 | 详细解析（v0.15.0） | 逐题「详细解析」：AI 生成结构化 `ExplanationDoc`（目标/已知/公式/步骤 what-why-math-result/验证/易错点/最终答案/`answerCheck`/知识点），步骤化、公式 `MathText` 渲染；Quiz 逐题、Bank/错题库详情、Import 预览共用 `ExplanationModal`（加载/错误/重试/重新生成二次确认、答案冲突/不可解警示）；按内容哈希缓存、`force`、并发单飞、失败不缓存；`contradicts`/`needs_review` 不自动入库知识点。 |
 | 知识树 | Canvas 自动布局 + 缩放/平移/适应画面、搜索定位、会话筛选、节点/关系绘制、节点抽屉、附知识点分组、编辑/新增、关联关系、待确认节点确认或移除、掌握度证据链；导入统一跳转导入中心（不再在知识树内嵌分享链接导入）；v0.11.0 起支持节点/关系删除（影响模态、子节点上移、清测验快照引用、保留作答与审计）；v0.13.0 起待确认边可确认/编辑/拒绝/删除，节点范围可清除。 |
 | 掌握度 | 贝叶斯式证据累加：答对/答错、题目难度、提示次数、作答信心、时间衰减；错题未清红色标记；颜色随证据由红→橙→黄绿→绿连续变化；讲解/作答可追溯。 |
@@ -54,7 +54,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 新增原文修复、取消每日次数上限与真实 AI 花费估算（真实库已为 v12，142+241 原题等最终数据见「原文修复、取消限额与真实花费（v0.16.0）」）。v0.16.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 重载（`application:"applied"`，version 0.16.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组（只有新创建测验按题型顺序，旧/进行中测验不改顺序；见「测验题型顺序与答题卡分组（v0.17.0）」）。app.bootstrap runtime version 已为 0.17.0（已构建并加载；v0.16.0 的 `application:"applied"` 历史保留），页面刷新后生效。
 
 ### 关键路径（已启用）
 
@@ -262,6 +262,15 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - 离线：`tsc --noEmit` exit 0；`node --test` **467/467**；build 成功；`check` 45/45。新增 `ai-pricing`（3）、`client-import-repair`（4）、`import-source-repair-bundle`（2）、`import-source-repair`（11）及回归；独立审查：后端 P1（宽泛“截断”误伤）/P2（版本后缀价格）已修；UI P1（旧限额文案/竞态/刷新时序/重复标题）已修；测试复核 PASS（低风险：`dailyAiLimit=0` 对 autoConfirm/explain/import enrich 无直测；docx 跨页主测试是 txt fixture；真实修复已验证）。
 - 边界：纯图片/无文本扫描件不保证 source repair；真实修复已验证但未覆盖所有扫描排版；真实价格是估算、以服务商账单为准；真实 repair 写入了真实库（非只读）。
 
+## 测验题型顺序与答题卡分组（v0.17.0）
+
+- **新创建测验按题型排序**：共享固定顺序 `single → multiple → true_false → fill → numeric → short → calculation → essay`（未知题型末尾）；`selectQuizQuestions` 所有路径（普通随机、`wrongFirst`、`typeCounts`）最终都按题型稳定排序，组内保持相对顺序；`wrongFirst` 只在同题型组内错题优先，不再跨题型把错题提前；`typeCounts` 配额/数量不变；`createQuiz` 显式 `questionIds`（含 AI 变体补足）也按题型稳定排序。
+- **旧测验不改顺序**：已有进行中/历史测验 `getQuiz` 仍按 `quiz_items.position` 原序读取，不迁移、不重排（回归测试覆盖）。只有新创建测验按题型顺序。
+- **答题卡按题型分组**：桌面与移动答题卡按题型分组（只显示有题型的组，缺类自动跳过）；组头显示题型名 + `N 题 · 已答 x / 未答 y`；题号按钮仍按全局第 N 题，`is-current`/已答/标记状态不变，`aria-label` 含题型；移动端保留横向滚动并增加分组间距。
+- **桌面长答题卡**：`.dsl-quiz-sheet-card` 增加 `max-height` + `overflow-y:auto`，60 题 / 8 题型时底部仍可达（独立 UI 审查 P1 已修）。
+- **限制**：题目主区仍显示当前题 Badge + 全局第 N 题；题型顺序固定，缺类自动跳过；共享题型常量在 host/client 两份维护，已由双份测试保持一致（低风险）。
+- **验证**：`tsc --noEmit` exit 0；`node --test` **474/474**；build 成功；`check` 45/45；新增 `test/quiz-type-order.test.mjs`（4）、`test/client-quiz-sheet-types.test.mjs`（3）并更新 `test/v013-backend.test.mjs` 旧 wrongFirst 断言。**真实库本轮未写入**（仍约 600 题 / 3 测验 / 14 attempts / 456 jobs；`ai.budget` 约 usedToday456 / estimatedCost1.446095；`app.bootstrap` runtime version 0.17.0）。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -283,7 +292,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用；v0.16.0 起不再有每日 AI 次数上限，`dailyAiLimit`（含 0）不再关闭/限额 AI；模型不可用时页面如实提示，不回退本地文本识别、不生成假题目。`ai.budget`/设置「今日 AI 花费」只提供今日调用次数与估算人民币花费（按当前模型价格估算，实际账单以服务商为准）。单纯代码判分的客观题仍可正常作答；智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.16.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **467/467** 通过（新增 `test/ai-pricing.test.mjs`、`test/client-import-repair.test.mjs`、`test/import-source-repair-bundle.test.mjs`、`test/import-source-repair.test.mjs` 及回归）。**v0.16.0 真实原文修复（已写入真实库，非只读）**：真实库 v12；最新批 241 题全 active（material 207 / ai_verified 32 / ai_adjudicated 1 / manual 1），全局 missing 0 / ai_conflict 0 / needs_review 0；enrichment done、answers 54/54/0/0、classification 241、similar created217/duplicates11；真实 repair 首次 69 matched / 39 updated / 31 skipped / 2 remaining，解析增强后 26/26/0，统计修复后 24/24，最终幂等 0/0/0/0；全局 questions 600、quizzes 3、attempts 14、ai_jobs 456（done 429 / failed 27）；`ai.budget` 当前 usedToday 456、estimatedCost 1.446095（input 521085 / output 229947 / cacheRead 261120 / cacheWrite 0 / total 1012152；resetAt 2026-12-27T16:00:00Z）。**v0.15.0 详细解析/Q5 修正与 v0.14/v0.13/v0.12/v0.10 历史**保留；v0.16.0 已重载插件（`application:"applied"`，version 0.16.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.17.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **474/474** 通过（新增 `test/quiz-type-order.test.mjs`、`test/client-quiz-sheet-types.test.mjs` 并更新旧 wrongFirst 断言）。**v0.17.0 只改代码与桌面/移动答题卡**：真实库本轮未写入（仍约 600 题 / 3 测验 / 14 attempts / 456 jobs；pending 0 / missing 0 / conflict 0；`ai.budget` usedToday456 / estimatedCost1.446095 不变）；`app.bootstrap` runtime version 0.17.0。**v0.16.0 真实原文修复/价格与 v0.15 及更早历史**保留；v0.17.0 已构建并加载（v0.16 的 `application:"applied"` / 0.16.0 历史保留），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.17.0 — 2026-12-27
+
+测验题型顺序与答题卡分组：新创建测验统一按题型顺序稳定排列，答题卡按题型分组并显示组内已答/未答；旧/进行中测验不改顺序。**离线 474/474；真实库本轮未写入。**
+
+### 改动
+
+- `store.ts` 新增稳定 `sortQuizQuestionsByType`（共享顺序 single → multiple → true_false → fill → numeric → short → calculation → essay，未知题型末尾、组内保持相对顺序）；`selectQuizQuestions` 所有路径（普通随机、`wrongFirst`、`typeCounts`）最终按题型稳定排序；`wrongFirst` 只在同题型组内错题优先，不再跨题型把错题提前；`typeCounts` 配额/数量不变；`createQuiz` 显式 `questionIds`（含 AI 变体补足路径）也按题型稳定排序；旧测验/历史 `getQuiz` 仍按 `quiz_items.position` 原序，不迁移、不重排（回归测试）。
+- 新增 `src/client/pages/quiz-sheet.ts`（`groupQuestionsByType` / `QUIZ_TYPE_LABEL` / `QUIZ_TYPE_ORDER`）按题型分组、保留全局 index、只显示有题型的组；`Quiz.tsx` 桌面+移动答题卡改为 `.dsl-quiz-sheet-sections`，每组 header 显示题型名 + `N 题 · 已答 x / 未答 y`；题号按钮仍按全局题号，`is-current`/已答/标记状态不变，`aria-label` 含题型；桌面 `.dsl-quiz-sheet-card` 增加 `max-height` / `overflow-y:auto` 防止 60 题 / 8 题型时底部不可达；移动端保持横向滚动并加分组间距。
+- 测试：新增 `test/quiz-type-order.test.mjs`（4）（canonical order、typeCounts、wrongFirst 组内、显式 questionIds 组内原顺序、旧 quiz position 不改）与 `test/client-quiz-sheet-types.test.mjs`（3）（分组/标签/aria/section 源码契约）；更新 `test/v013-backend.test.mjs` 旧“wrong multiple globally first”断言为“single type first, wrong multiple inside multiple group”。
+
+### 验证
+
+- 已执行：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **474/474** 通过（0 fail/skip/cancel/todo，约 31.1s）；build 成功；check **45/45**。
+- 独立 UI 审查 PASS；P1（桌面长答题卡内部滚动已修、旧题序测试已补）已修；共享常量重复维护为低风险，已通过双份测试保持一致。
+- 当前真实库未写入（仅代码/安装）：约 600 题 / 3 测验 / 14 attempts / 456 jobs；`ai.budget` 仍 usedToday 456 / estimatedCost 1.446095；`app.bootstrap` runtime version 为 0.17.0。
+
+### 已知边界
+
+- 已有进行中/历史测验不改顺序；只有新创建测验按题型顺序；题目主区仍显示当前题 Badge + 全局第 N 题；题型顺序固定，缺类自动跳过。
+- 共享题型常量在 host/client 两份维护（双份测试保持一致）；v0.16 及更早历史边界保留。
+
 ## 0.16.0 — 2026-12-27
 
 原文修复 + 取消每日 AI 次数上限 + 真实 AI 花费估算：修复 page 窗口截断导致“原文有答案但答案丢了”的导入残题；移除所有每日额度阻断；按模型与北京时间峰谷价估算人民币花费（估算非账单）。

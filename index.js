@@ -57916,6 +57916,14 @@ var LearnError = class extends Error {
 };
 var IMPORT_ACTIVE_STATUSES = /* @__PURE__ */ new Set(["queued", "analyzing", "answering", "paused"]);
 var QUESTION_TYPE_ORDER = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
+var QUESTION_TYPE_RANK = new Map(QUESTION_TYPE_ORDER.map((type, index) => [type, index]));
+function sortQuizQuestionsByType(questions) {
+  return questions.map((question, index) => ({ question, index })).sort((a2, b2) => {
+    const rankA = QUESTION_TYPE_RANK.get(a2.question.type) ?? QUESTION_TYPE_ORDER.length;
+    const rankB = QUESTION_TYPE_RANK.get(b2.question.type) ?? QUESTION_TYPE_ORDER.length;
+    return rankA - rankB || a2.index - b2.index;
+  }).map((entry) => entry.question);
+}
 var MAX_IMPORT_CHUNK_FAILURES = 20;
 var DAY_MS = 864e5;
 function reviewIntervalDays(value, halfLifeDays) {
@@ -60185,7 +60193,6 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       if (total < 1) throw new LearnError("BAD_REQUEST", "\u8BF7\u81F3\u5C11\u4E3A\u4E00\u4E2A\u9898\u578B\u9009\u62E9\u6570\u91CF\u3002");
       if (total > 60) throw new LearnError("BAD_REQUEST", "\u603B\u9898\u91CF\u4E0D\u80FD\u8D85\u8FC7 60 \u9053\u3002");
       const chosen = [];
-      const chosenWrongIds = /* @__PURE__ */ new Set();
       for (const type of QUESTION_TYPE_ORDER) {
         const quota = Math.max(0, Math.min(30, Math.trunc(Number(config.typeCounts[type]) || 0)));
         if (quota <= 0) continue;
@@ -60193,23 +60200,15 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         const ordered = config.wrongFirst ? [...shuffle(typePool.filter((q2) => q2.stats?.wrong.unresolved)), ...shuffle(typePool.filter((q2) => !q2.stats?.wrong.unresolved))] : shuffle(typePool);
         const typeChosen = ordered.slice(0, quota);
         chosen.push(...typeChosen);
-        if (config.wrongFirst) {
-          for (const q2 of typeChosen) if (q2.stats?.wrong.unresolved) chosenWrongIds.add(q2.id);
-        }
       }
-      if (config.wrongFirst) {
-        const wrong = chosen.filter((q2) => chosenWrongIds.has(q2.id));
-        const rest = chosen.filter((q2) => !chosenWrongIds.has(q2.id));
-        return [...shuffle(wrong), ...shuffle(rest)].slice(0, count);
-      }
-      return chosen.slice(0, count);
+      return sortQuizQuestionsByType(chosen).slice(0, count);
     }
     if (config.wrongFirst) {
       const wrong = shuffle(pool.filter((q2) => q2.stats?.wrong.unresolved));
       const rest = shuffle(pool.filter((q2) => !q2.stats?.wrong.unresolved));
-      return [...wrong, ...rest].slice(0, count);
+      return sortQuizQuestionsByType([...wrong, ...rest].slice(0, count));
     }
-    return shuffle(pool).slice(0, count);
+    return sortQuizQuestionsByType(shuffle(pool).slice(0, count));
   }
   createQuiz(spaceId, config, opts = {}) {
     this.getSpace(spaceId);
@@ -60222,6 +60221,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         throw new LearnError("NOT_ENOUGH_QUESTIONS", `\u53EF\u7528\u9898\u76EE\u4E0D\u8DB3\uFF1A\u9700\u8981 ${count} \u9053\uFF0C\u76EE\u524D\u53EA\u6709 ${questions.length} \u9053\u3002`, { requested: count, available: questions.length });
       }
       questions = questions.slice(0, count);
+      questions = sortQuizQuestionsByType(questions);
     } else {
       questions = this.selectQuizQuestions(spaceId, config);
       if (questions.length < count) {
@@ -65189,7 +65189,7 @@ function chunkSourceText(text, targetChars = 2500, overlapChars = 250) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.16.0";
+var APP_VERSION = "0.17.0";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 var SUBJECTIVE_QUESTION_TYPES = ["short", "calculation", "essay"];

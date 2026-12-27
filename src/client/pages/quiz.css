@@ -1446,6 +1446,10 @@
 
 .dsl-quiz-sheet-card {
   padding: 16px;
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 .dsl-quiz-sheet-head {
@@ -1480,6 +1484,45 @@
   color: var(--dsl-muted);
   font-size: 11.5px;
   line-height: 1.5;
+}
+
+.dsl-quiz-sheet-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.dsl-quiz-sheet-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dsl-quiz-sheet-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dsl-quiz-sheet-section-title {
+  margin: 0;
+  color: var(--dsl-ink-2);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.dsl-quiz-sheet-section-count {
+  flex: none;
+  color: var(--dsl-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .dsl-quiz-legend-dot {
@@ -2432,6 +2475,12 @@
     overflow-x: auto;
     padding: 2px 2px 8px;
     scrollbar-width: thin;
+  }
+  .dsl-quiz-mobile-sheet-body .dsl-quiz-sheet-sections {
+    gap: 10px;
+  }
+  .dsl-quiz-mobile-sheet-body .dsl-quiz-sheet-section-head {
+    padding: 0 2px;
   }
   .dsl-quiz-mobile-sheet-body .dsl-quiz-sheet-cell {
     flex: 0 0 40px;

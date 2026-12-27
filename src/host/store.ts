@@ -52,6 +52,19 @@ interface ImportDeleteContentResult {
 }
 
 const QUESTION_TYPE_ORDER: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
+const QUESTION_TYPE_RANK = new Map(QUESTION_TYPE_ORDER.map((type, index) => [type, index]))
+
+/** Stable type grouping for quiz delivery. Unknown legacy types stay last. */
+function sortQuizQuestionsByType(questions: Question[]): Question[] {
+  return questions
+    .map((question, index) => ({ question, index }))
+    .sort((a, b) => {
+      const rankA = QUESTION_TYPE_RANK.get(a.question.type) ?? QUESTION_TYPE_ORDER.length
+      const rankB = QUESTION_TYPE_RANK.get(b.question.type) ?? QUESTION_TYPE_ORDER.length
+      return rankA - rankB || a.index - b.index
+    })
+    .map(entry => entry.question)
+}
 const MAX_IMPORT_CHUNK_FAILURES = 20
 const DAY_MS = 86_400_000
 
@@ -2205,7 +2218,6 @@ export class LearnStore {
       if (total < 1) throw new LearnError('BAD_REQUEST', '请至少为一个题型选择数量。')
       if (total > 60) throw new LearnError('BAD_REQUEST', '总题量不能超过 60 道。')
       const chosen: Question[] = []
-      const chosenWrongIds = new Set<string>()
       for (const type of QUESTION_TYPE_ORDER) {
         const quota = Math.max(0, Math.min(30, Math.trunc(Number(config.typeCounts[type]) || 0)))
         if (quota <= 0) continue
@@ -2215,23 +2227,15 @@ export class LearnStore {
           : shuffle(typePool)
         const typeChosen = ordered.slice(0, quota)
         chosen.push(...typeChosen)
-        if (config.wrongFirst) {
-          for (const q of typeChosen) if (q.stats?.wrong.unresolved) chosenWrongIds.add(q.id)
-        }
       }
-      if (config.wrongFirst) {
-        const wrong = chosen.filter(q => chosenWrongIds.has(q.id))
-        const rest = chosen.filter(q => !chosenWrongIds.has(q.id))
-        return [...shuffle(wrong), ...shuffle(rest)].slice(0, count)
-      }
-      return chosen.slice(0, count)
+      return sortQuizQuestionsByType(chosen).slice(0, count)
     }
     if (config.wrongFirst) {
       const wrong = shuffle(pool.filter(q => q.stats?.wrong.unresolved))
       const rest = shuffle(pool.filter(q => !q.stats?.wrong.unresolved))
-      return [...wrong, ...rest].slice(0, count)
+      return sortQuizQuestionsByType([...wrong, ...rest].slice(0, count))
     }
-    return shuffle(pool).slice(0, count)
+    return sortQuizQuestionsByType(shuffle(pool).slice(0, count))
   }
 
   createQuiz(spaceId: string, config: QuizConfig, opts: { questionIds?: string[]; title?: string } = {}): Quiz {
@@ -2245,6 +2249,7 @@ export class LearnStore {
         throw new LearnError('NOT_ENOUGH_QUESTIONS', `可用题目不足：需要 ${count} 道，目前只有 ${questions.length} 道。`, { requested: count, available: questions.length })
       }
       questions = questions.slice(0, count)
+      questions = sortQuizQuestionsByType(questions)
     } else {
       questions = this.selectQuizQuestions(spaceId, config)
       if (questions.length < count) {

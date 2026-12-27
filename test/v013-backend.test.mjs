@@ -164,7 +164,7 @@ function makeQuestion(h, key, overrides = {}) {
   })
 }
 
-test('selectQuizQuestions excludes conflicts/missing, filters by origin, and puts unresolved wrong questions first globally', () => {
+test('selectQuizQuestions excludes conflicts/missing, filters by origin, and keeps wrong-first within each type group', () => {
   const h = makeHarness()
   try {
     const qSingleOk = makeQuestion(h, 'single-ok', { content: '单选普通', answerSource: 'material' })
@@ -186,8 +186,8 @@ test('selectQuizQuestions excludes conflicts/missing, filters by origin, and put
       count: 2, timeLimitSec: 0, mode: 'basic', wrongFirst: true, typeCounts: { single: 1, multiple: 1 }, questionOrigin: 'mixed',
     }, [qOriginal.id, qAi.id])
     assert.deepEqual(picked.map(q => q.type).sort(), ['multiple', 'single'])
-    assert.equal(picked[0].id, qMultipleWrong.id, 'wrong multiple must lead globally even though single comes first in type order')
-    assert.equal(picked[1].id, qSingleOk.id)
+    assert.equal(picked[0].id, qSingleOk.id, 'single type must lead before multiple in type order')
+    assert.equal(picked[1].id, qMultipleWrong.id, 'wrong-first still applies inside the multiple group')
     assert.ok(picked.every(q => q.answerSource !== 'ai_conflict' && q.answerSource !== 'missing' && q.answerStatus !== 'conflict'))
 
     const mixed = h.store.selectQuizQuestions(h.space.id, { count: 100, timeLimitSec: 0, mode: 'smart', questionOrigin: 'mixed' })

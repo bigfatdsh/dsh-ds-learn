@@ -1,6 +1,30 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.16.0）**：当前版本是「原文修复 + 取消每日 AI 次数上限 + 真实 AI 花费估算」（`package.json` / `APP_VERSION` = 0.16.0），离线 **467/467** 通过；真实库 v12：questions 600 / quizzes 3 / attempts 14 / ai_jobs 456 / pending 0 / missing 0 / conflict 0；最新批 241 题全部 active、enrichment done 54/54；**本轮在真实库多次执行 `imports.repairSource` 并写入数据（非只读）**。每日次数上限已移除（不再有 `AI_BUDGET_EXCEEDED` 阻断；`dailyAiLimit=0` 不再关闭 AI）；`ai.budget` 现为 usedToday 456 + estimatedCost 1.446095（估算非账单，resetAt 2026-12-27T16:00:00Z）。v0.16.0 已重载插件（`application:"applied"`，version 0.16.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效；本文件旧章节保留。
+> **当前状态指引（2026-12-27，v0.17.0）**：当前版本是「测验题型顺序与答题卡分组」（`package.json` / `APP_VERSION` = 0.17.0），离线 **474/474** 通过；新测验按固定题型顺序（single → multiple → true_false → fill → numeric → short → calculation → essay）稳定排序，答题卡按题型分组；旧/进行中测验不改顺序。**本轮只改代码与界面，真实库未写入**：仍约 questions 600 / quizzes 3 / attempts 14 / ai_jobs 456 / pending 0 / missing 0 / conflict 0；`ai.budget` 仍 usedToday 456 / estimatedCost 1.446095；`app.bootstrap` runtime version 0.17.0。v0.16.0 的 `application:"applied"` 历史保留；页面刷新后生效；本文件旧章节保留。
+
+## v0.17.0 — 2026-12-27（测验题型顺序与答题卡分组；`package.json` / `APP_VERSION` = 0.17.0）
+
+**结论先行**：离线 **474/474** 通过；仅代码/构建/runtime 加载（`app.bootstrap` 0.17.0），**真实库本轮未写入**（约 600 题 / 3 测验 / 14 attempts / 456 jobs；pending 0 / missing 0 / conflict 0；`ai.budget` 仍 usedToday 456 / estimatedCost 1.446095）。新创建测验按题型顺序；旧/进行中测验不改顺序。
+
+### 已执行离线证据（2026-12-27 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **474/474** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 31.1s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 新增 `test/quiz-type-order.test.mjs`（4）：canonical order（所有采样路径）、`typeCounts`、`wrongFirst` 组内优先、显式 `questionIds` 组内原顺序、旧 quiz `quiz_items.position` 不改；新增 `test/client-quiz-sheet-types.test.mjs`（3）：分组/标签/aria/section 源码契约；更新 `test/v013-backend.test.mjs` 旧“wrong multiple globally first”断言为“single type first, wrong multiple inside multiple group”。
+- 474 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，0 次真实 provider 调用）。独立 UI 审查 PASS；P1（桌面长答题卡内部滚动已修、旧题序测试已补）已修；共享常量 host/client 双份维护为低风险，已由双份测试保持一致。
+
+### 行为与边界
+
+- `store.ts` 新增稳定 `sortQuizQuestionsByType`：`single → multiple → true_false → fill → numeric → short → calculation → essay`（未知题型末尾、保持组内相对顺序）；`selectQuizQuestions` 所有路径（普通随机、`wrongFirst`、`typeCounts`）最终稳定排序；`wrongFirst` 仅在相同题型组内优先；`typeCounts` 配额/数量不变；`createQuiz` 显式 `questionIds`（含 AI 变体补足）也按题型稳定排序。
+- 旧测验/历史 `getQuiz` 仍按 `quiz_items.position` 原序，不迁移、不重排；仅新创建测验按题型顺序。
+- 新 `src/client/pages/quiz-sheet.ts`（`groupQuestionsByType` / `QUIZ_TYPE_LABEL` / `QUIZ_TYPE_ORDER`）：按题型分组、保留全局 index、只显示有题型的组；桌面+移动答题卡组头显示题型名 + `N 题 · 已答 x / 未答 y`；题号按钮保持全局题号与 `is-current`/已答/标记状态，`aria-label` 含题型；桌面 `.dsl-quiz-sheet-card` 增加 `max-height` / `overflow-y:auto`（60 题 / 8 题型底部可达）；移动端保留横向滚动并增加分组间距。
+- 已知：进行中/历史测验不改顺序；题目主区仍显示当前题 Badge + 全局第 N 题；题型顺序固定、缺类自动跳过；host/client 常量双份维护（双份测试保持一致）。
+- 当前状态：runtime version 0.17.0（`app.bootstrap`）；本轮无真实库写入；v0.16 `application:"applied"` 与旧版本历史保留；页面刷新后生效。
 
 ## v0.16.0 — 2026-12-27（原文修复 + 取消每日 AI 次数上限 + 真实 AI 花费估算；`package.json` / `APP_VERSION` = 0.16.0）
 

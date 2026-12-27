@@ -11,6 +11,7 @@ import { Icon, type IconName } from '../icons.tsx'
 import { MathText, plainPreview } from '../math.tsx'
 import { formatMs } from '../../shared/util.ts'
 import quizCss from './quiz.css'
+import { groupQuestionsByType } from './quiz-sheet.ts'
 
 type Difficulty = NonNullable<QuizConfig['difficulty']>
 type QuestionOrigin = NonNullable<QuizConfig['questionOrigin']>
@@ -1951,6 +1952,7 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
   const currentResultHint = answerHint
   const uploadedCount = currentImages.length
 
+  const sheetGroups = React.useMemo(() => groupQuestionsByType(questions), [questions])
   const sheetContent = (
     <>
       <div className="dsl-quiz-sheet-head">
@@ -1960,25 +1962,42 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
         </div>
         <span className="dsl-quiz-sheet-legend"><i className="dsl-quiz-legend-dot is-answered" aria-hidden="true" />已答</span>
       </div>
-      <div className="dsl-quiz-sheet-grid" role="group" aria-label="题号导航">
-        {questions.map((item, index) => {
-          const answered = hasAnswer(answers[item.id])
-          const isCurrent = index === currentIndex
-          const isFlagged = Boolean(flagged[item.id])
+      <div className="dsl-quiz-sheet-sections" role="group" aria-label="按题型分类的题号导航">
+        {sheetGroups.map(group => {
+          const groupAnswered = group.rows.filter(row => hasAnswer(answers[row.item.id])).length
+          const groupUnanswered = group.rows.length - groupAnswered
           return (
-            <button
-              key={item.id}
-              type="button"
-              data-quiz-index={index}
-              className={cx('dsl-quiz-sheet-cell', answered && 'is-answered', isCurrent && 'is-current', isFlagged && 'is-flagged')}
-              aria-label={`第 ${index + 1} 题，${answered ? '已答' : '未答'}${isFlagged ? '，已标记' : ''}`}
-              aria-current={isCurrent ? 'step' : undefined}
-              onClick={() => goToQuestion(index)}
-            >
-              <span className="dsl-quiz-sheet-cell-num">{index + 1}</span>
-              {isFlagged && <span className="dsl-quiz-sheet-cell-flag" aria-hidden="true"><Icon name="flag" size={10} strokeWidth={2.5} /></span>}
-              {answered && !isCurrent && <span className="dsl-quiz-sheet-cell-check" aria-hidden="true"><Icon name="check" size={10} strokeWidth={3} /></span>}
-            </button>
+            <section key={group.type} className="dsl-quiz-sheet-section" aria-label={`${group.label}题号`}>
+              <div className="dsl-quiz-sheet-section-head">
+                <h3 className="dsl-quiz-sheet-section-title">{group.label}</h3>
+                <span className="dsl-quiz-sheet-section-count">
+                  {group.rows.length} 题 · 已答 {groupAnswered} / 未答 {groupUnanswered}
+                </span>
+              </div>
+              <div className="dsl-quiz-sheet-grid" role="group" aria-label={`${group.label}题号导航`}>
+                {group.rows.map(row => {
+                  const { item, index } = row
+                  const answered = hasAnswer(answers[item.id])
+                  const isCurrent = index === currentIndex
+                  const isFlagged = Boolean(flagged[item.id])
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-quiz-index={index}
+                      className={cx('dsl-quiz-sheet-cell', answered && 'is-answered', isCurrent && 'is-current', isFlagged && 'is-flagged')}
+                      aria-label={`${group.label} 第 ${index + 1} 题，${answered ? '已答' : '未答'}${isFlagged ? '，已标记' : ''}`}
+                      aria-current={isCurrent ? 'step' : undefined}
+                      onClick={() => goToQuestion(index)}
+                    >
+                      <span className="dsl-quiz-sheet-cell-num">{index + 1}</span>
+                      {isFlagged && <span className="dsl-quiz-sheet-cell-flag" aria-hidden="true"><Icon name="flag" size={10} strokeWidth={2.5} /></span>}
+                      {answered && !isCurrent && <span className="dsl-quiz-sheet-cell-check" aria-hidden="true"><Icon name="check" size={10} strokeWidth={3} /></span>}
+                    </button>
+                  )
+                })}
+              </div>
+            </section>
           )
         })}
       </div>
