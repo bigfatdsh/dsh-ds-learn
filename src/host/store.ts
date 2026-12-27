@@ -625,6 +625,12 @@ export class LearnStore {
     }
     if (row.session_id) q.sessionId = row.session_id
     if (row.parent_question_id) q.parentQuestionId = row.parent_question_id
+    if (row.answer_source) q.answerSource = row.answer_source
+    if (row.answer_status) q.answerStatus = row.answer_status
+    if (row.answer_confidence !== null && row.answer_confidence !== undefined) q.answerConfidence = Number(row.answer_confidence)
+    if (row.answer_verified_at) q.answerVerifiedAt = row.answer_verified_at
+    if (row.answer_reasoning) q.answerReasoning = row.answer_reasoning
+    if (row.answer_draft) q.answerDraft = row.answer_draft
     if (stats) q.stats = stats
     return q
   }
@@ -735,13 +741,18 @@ export class LearnStore {
     this.tx(() => {
       this.run(
         `INSERT INTO questions(id, space_id, session_id, content, type, options, answer, answer_text, explanation, subject, tags,
-           difficulty, source, ai_generated, parent_question_id, fingerprint, status, auto_gradable, created_at, updated_at, version)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+           difficulty, source, ai_generated, parent_question_id, fingerprint, status, auto_gradable,
+           answer_source, answer_status, answer_confidence, answer_verified_at, answer_reasoning, answer_draft,
+           created_at, updated_at, version)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         id, input.spaceId, input.sessionId ?? null, n.content, n.type, JSON.stringify(n.options), JSON.stringify(n.answer), n.answerText,
         String(input.explanation ?? '').trim(), subject, JSON.stringify(tags), difficulty, JSON.stringify(source),
         aiGenerated ? 1 : 0, input.parentQuestionId ?? null, fp,
         input.status ?? (n.autoGradable || n.type === 'short' || n.type === 'essay' || n.type === 'calculation' ? 'active' : 'needs_review'),
-        n.autoGradable ? 1 : 0, now, now,
+        n.autoGradable ? 1 : 0,
+        input.answerSource ?? null, input.answerStatus ?? null, input.answerConfidence ?? null, input.answerVerifiedAt ?? null,
+        input.answerReasoning ?? null, input.answerDraft ?? null,
+        now, now,
       )
       const nodeSource: SourceRef = input.sessionId && !source.sessionId ? { ...source, sessionId: input.sessionId } : source
       const nodeIds = this.resolveKnowledgeNodes(input.spaceId, input.knowledgeNodeIds, input.knowledgeTitles, nodeSource, aiGenerated)
@@ -773,6 +784,13 @@ export class LearnStore {
       sessionId: patch.sessionId ?? existing.sessionId,
       status: patch.status ?? existing.status,
     }
+    const answerEdited = patch.answer !== undefined || patch.answerText !== undefined
+    mergedInput.answerSource = patch.answerSource ?? (answerEdited ? 'manual' : existing.answerSource) ?? null
+    mergedInput.answerStatus = patch.answerStatus ?? (answerEdited ? 'ready' : existing.answerStatus) ?? null
+    mergedInput.answerConfidence = patch.answerConfidence ?? (answerEdited ? undefined : existing.answerConfidence) ?? null
+    mergedInput.answerVerifiedAt = patch.answerVerifiedAt ?? (answerEdited ? undefined : existing.answerVerifiedAt) ?? null
+    mergedInput.answerReasoning = patch.answerReasoning ?? (answerEdited ? undefined : existing.answerReasoning) ?? null
+    mergedInput.answerDraft = patch.answerDraft ?? (answerEdited ? undefined : existing.answerDraft) ?? null
     const n = normalizeQuestionCore(mergedInput)
     const fp = questionFingerprint(n)
     const now = nowIso()
@@ -780,12 +798,16 @@ export class LearnStore {
       this.run(
         `UPDATE questions SET content=?, type=?, options=?, answer=?, answer_text=?, explanation=?, subject=?, tags=?, session_id=?,
            difficulty=?, source=?, ai_generated=?, parent_question_id=?, fingerprint=?, status=?, auto_gradable=?,
+           answer_source=?, answer_status=?, answer_confidence=?, answer_verified_at=?, answer_reasoning=?, answer_draft=?,
            updated_at=?, version=version+1 WHERE id=? AND space_id=?`,
         n.content, n.type, JSON.stringify(n.options), JSON.stringify(n.answer), n.answerText,
         String(mergedInput.explanation ?? '').trim(), String(mergedInput.subject ?? '').trim(),
         JSON.stringify(normalizeTags(mergedInput.tags)), mergedInput.sessionId ?? null, clampDifficulty(mergedInput.difficulty),
         JSON.stringify(mergedInput.source ?? { kind: 'manual' }), mergedInput.aiGenerated ? 1 : 0,
-        mergedInput.parentQuestionId ?? null, fp, mergedInput.status, n.autoGradable ? 1 : 0, now, id, spaceId,
+        mergedInput.parentQuestionId ?? null, fp, mergedInput.status, n.autoGradable ? 1 : 0,
+        mergedInput.answerSource ?? null, mergedInput.answerStatus ?? null, mergedInput.answerConfidence ?? null,
+        mergedInput.answerVerifiedAt ?? null, mergedInput.answerReasoning ?? null, mergedInput.answerDraft ?? null,
+        now, id, spaceId,
       )
       if (patch.knowledgeNodeIds !== undefined || patch.knowledgeTitles !== undefined) {
         this.run('DELETE FROM question_nodes WHERE question_id=?', id)

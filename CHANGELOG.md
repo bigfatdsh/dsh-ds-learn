@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 — 2026-12-27
+
+导入缺答案题目的 AI 双解补答与校验。
+
+- **答案来源与状态字段**：DB 迁移 v3 为 questions 增加 `answer_source`（material / ai_generated / ai_verified / ai_conflict / manual / missing）、`answer_status`（ready / needs_review / conflict）、`answer_confidence`、`answer_verified_at`、`answer_reasoning`、`answer_draft`。`createQuestion`/`updateQuestion`/`questionFromRow` 完整持久化；人工编辑答案会把来源改为 manual；材料答案绝不覆盖。
+- **AI 提取标记**：`ai.analyzeImport` 给每个原题写入 `answerSource=material`（材料有答案）或 `missing`（允许缺答案，status needs_review）以及 `source.chunkIndex`；相似题为 `ai_generated`。
+- **两次独立 AI 补答**：新增 `LearnAI.answerQuestions()`（仅依据该题所在分块原文 + 题目自身，绝不提供第一遍答案或其它题答案；要求无法确定时 `solvable=false`，禁止编造），`service.fillMissingAnswers()` 先跑独立解 A、再跑独立解 B；客观题按题型归一比较（单选/判断/多选集合/填空 accepted 交集/数值容差），主观题由新增 `judgeAnswerAgreement()` 第三方复核核心结论/关键步骤是否一致。只有双解一致且严格格式校验通过才写入答案 → `ai_verified`、`ready`、置信度取较小值；客观题 status=active，主观题保留 needs_review 并标 AI 参考答案；冲突 → `ai_conflict`、`conflict`、不写 answer/answerText、保存两次候选到 answerDraft、warning 禁止自动判分；无法确定/调用失败/预算不足 → 仍 missing，warning 说明，绝不用本地规则猜。每批 30 题，与提取分块上下文绑定；审核作业计入每日 AI 上限。
+- **UI**：导入预览与题库详情显示「材料答案 / AI 补答 · 已校验 / AI 补答 · 冲突 / 缺答案 / 人工答案」徽标；已校验补答在预览显示 AI 推导摘要；冲突与未补答案会随 warnings 显示。知识库导入的自动出题同样走这套补答逻辑，仍全部进待确认。
+- **测试**：`test/import-ai.test.mjs` 新增双解一致（fill 验证 → ai_verified/active）、双解冲突（不写答案、ai_conflict/answerDraft）、SQLite 持久化与人工编辑转 manual、`allowIncomplete`；tsc 0；47/47 测试通过；build 与 44 项门禁通过，安装 0.4.0。
+- **边界**：补答仍同步执行（大量缺答案题会较慢，后台可暂停队列未实现）；主观题/证明题即使双解一致仍只是 AI 参考答案，建议人工复核；依赖缺失图形的题模型应返回 solvable=false，不会硬编答案；无答案原题可先导入但不会进入自动判分直到 verified/人工补充。
+
 ## 0.3.1 — 2026-12-27
 
 修复「导入很多题却只有四道题」：根因与导入完整性修复。

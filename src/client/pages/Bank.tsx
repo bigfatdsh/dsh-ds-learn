@@ -849,6 +849,9 @@ function QuestionCard({
             {question.subject || '未分类'}
           </span>
           <Badge tone={origin.tone} icon={origin.icon} title={origin.detail}>{origin.label}</Badge>
+          {question.answerSource === 'ai_verified' ? <Badge tone="success" icon="check" title="答案由 AI 两次独立解答一致后补齐">AI 补答 · 已校验</Badge> : null}
+          {question.answerSource === 'ai_conflict' ? <Badge tone="error" icon="alert" title="两次独立 AI 解答不一致，未写入答案，不用于自动判分">AI 补答 · 冲突</Badge> : null}
+          {question.answerSource === 'missing' ? <Badge tone="warning" icon="edit">缺答案</Badge> : null}
           {question.status === 'needs_review' ? <Badge tone="warning" icon="flag">待确认</Badge> : null}
           {question.status === 'archived' ? <Badge>已归档</Badge> : null}
           {wrongMode ? (

@@ -253,6 +253,15 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_doc ON knowledge_chunks(doc_id, ordinal);
   `,
+  `
+  -- v3: answer provenance and AI-answer verification state
+  ALTER TABLE questions ADD COLUMN answer_source TEXT;
+  ALTER TABLE questions ADD COLUMN answer_status TEXT;
+  ALTER TABLE questions ADD COLUMN answer_confidence REAL;
+  ALTER TABLE questions ADD COLUMN answer_verified_at TEXT;
+  ALTER TABLE questions ADD COLUMN answer_reasoning TEXT;
+  ALTER TABLE questions ADD COLUMN answer_draft TEXT;
+  `,
 ]
 
 export function openDatabase(file: string): Db {

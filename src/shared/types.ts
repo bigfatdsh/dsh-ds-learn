@@ -31,7 +31,12 @@ export interface SourceRef {
   url?: string
   note?: string
   at?: ISODate
+  /** Original AI chunk this proposal came from (import pipeline context lookup). */
+  chunkIndex?: number
 }
+
+export type AnswerSource = 'material' | 'ai_generated' | 'ai_verified' | 'ai_conflict' | 'manual' | 'missing'
+export type AnswerStatus = 'ready' | 'needs_review' | 'conflict'
 
 export interface QuestionOption {
   key: string
@@ -71,6 +76,14 @@ export interface QuestionInput {
   aiGenerated?: boolean
   parentQuestionId?: string
   status?: QuestionStatus
+  /** Provenance of the current answer (never overwrite a material answer with AI). */
+  answerSource?: AnswerSource
+  answerStatus?: AnswerStatus
+  answerConfidence?: number
+  answerVerifiedAt?: ISODate
+  answerReasoning?: string
+  /** JSON of conflicting AI attempts; never used as the graded answer. */
+  answerDraft?: string
 }
 
 export interface WrongState {
@@ -109,6 +122,12 @@ export interface Question {
   source: SourceRef
   aiGenerated: boolean
   parentQuestionId?: string
+  answerSource?: AnswerSource
+  answerStatus?: AnswerStatus
+  answerConfidence?: number
+  answerVerifiedAt?: ISODate
+  answerReasoning?: string
+  answerDraft?: string
   fingerprint: string
   status: QuestionStatus
   autoGradable: boolean

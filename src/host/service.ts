@@ -12,16 +12,18 @@ import { clamp, normalizeTags, nowIso, pickSubjectColor } from '../shared/util.t
 import { LearnError, LearnStore } from './store.ts'
 import { LearnAI } from './ai.ts'
 import { resolveInputText } from './importer.ts'
-import { chunkSourceText } from './chunking.ts'
+import { chunkSourceText, type TextChunk } from './chunking.ts'
 
 export interface WorkspaceBridge {
   ensure(space: Space): Promise<string | null>
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.3.1'
+export const APP_VERSION = '0.4.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
+const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
+const ANSWER_BATCH_SIZE = 30
 function typeLabel(t: QuestionType): string {
   return ({ single: '单选', multiple: '多选', true_false: '判断', fill: '填空', numeric: '数值', short: '简答', calculation: '计算', essay: '论述' } as Record<QuestionType, string>)[t]
 }
@@ -244,6 +246,144 @@ export class LearnService {
     return this.store.setQuizAnalysis(spaceId, quizId, analysis)
   }
 
+  private answerTextKey(value: unknown): string {
+    return String(value ?? '').replace(/\s+/g, '').toLowerCase()
+  }
+
+  private objectiveAnswersAgree(type: QuestionType, first: QuestionInput, second: QuestionInput): boolean {
+    const a: any = first.answer ?? {}
+    const b: any = second.answer ?? {}
+    if (type === 'single' || type === 'true_false') {
+      const x = String(a.choice ?? '').trim().toLowerCase()
+      return Boolean(x) && x === String(b.choice ?? '').trim().toLowerCase()
+    }
+    if (type === 'multiple') {
+      const x = [...new Set((Array.isArray(a.choice) ? a.choice : []).map((v: any) => String(v).toUpperCase()))].sort()
+      const y = [...new Set((Array.isArray(b.choice) ? b.choice : []).map((v: any) => String(v).toUpperCase()))].sort()
+      return x.length >= 2 && x.length === y.length && x.every((v, i) => v === y[i])
+    }
+    if (type === 'fill') {
+      const x = new Set((Array.isArray(a.accepted) ? a.accepted : []).map((v: any) => this.answerTextKey(v)).filter(Boolean))
+      const y = new Set((Array.isArray(b.accepted) ? b.accepted : []).map((v: any) => this.answerTextKey(v)).filter(Boolean))
+      return x.size > 0 && [...x].some(v => y.has(v))
+    }
+    if (type === 'numeric') {
+      const x = Number(a.value)
+      const y = Number(b.value)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return false
+      const tolA = Number.isFinite(Number(a.tolerance)) ? Math.abs(Number(a.tolerance)) : 0.01
+      const tolB = Number.isFinite(Number(b.tolerance)) ? Math.abs(Number(b.tolerance)) : 0.01
+      const tolerance = Math.max(1e-9, Math.min(tolA, tolB))
+      return Math.abs(x - y) <= tolerance + 1e-12
+    }
+    return false
+  }
+
+  /**
+   * Fill answers missing from source material using TWO independent AI solves.
+   * Official/material answers are never touched. Only agreement passes become ai_verified;
+   * disagreement is kept as ai_conflict with no answer written; unsolved stays missing.
+   */
+  private async fillMissingAnswers(input: {
+    spaceId: string; sourceName: string; questions: ImportProposalQuestion[]; chunks: TextChunk[]; fullText: string
+  }): Promise<{ filled: number; conflicts: number; unresolved: number; lastError: string }> {
+    const candidates = input.questions.filter(q =>
+      (q.answerSource === 'missing' || (!q.answerSource && q.status === 'needs_review')) && Boolean(q.type))
+    let filled = 0
+    let conflicts = 0
+    let unresolved = 0
+    let lastError = ''
+    if (candidates.length === 0) return { filled, conflicts, unresolved, lastError }
+    const groups = new Map<number, ImportProposalQuestion[]>()
+    for (const q of candidates) {
+      const rawIndex = q.source?.chunkIndex
+      const index = typeof rawIndex === 'number' && rawIndex >= 0 && rawIndex < input.chunks.length ? rawIndex : -1
+      const arr = groups.get(index)
+      if (arr) arr.push(q); else groups.set(index, [q])
+    }
+    let aborted = false
+    for (const [chunkIndex, group] of [...groups.entries()].sort((a, b) => a[0] - b[0])) {
+      const context = chunkIndex >= 0 ? input.chunks[chunkIndex]!.text : input.fullText.slice(0, 8000)
+      for (let offset = 0; offset < group.length; offset += ANSWER_BATCH_SIZE) {
+        if (aborted) { unresolved += Math.min(ANSWER_BATCH_SIZE, group.length - offset); continue }
+        const batch = group.slice(offset, offset + ANSWER_BATCH_SIZE)
+        const items = batch.map(q => ({
+          id: q.key, content: q.content, type: q.type as QuestionType,
+          options: (q.options ?? []).map(o => ({ key: o.key, text: o.text })), subject: q.subject || undefined,
+        }))
+        let passA: Awaited<ReturnType<LearnAI['answerQuestions']>>
+        let passB: Awaited<ReturnType<LearnAI['answerQuestions']>>
+        try {
+          passA = await this.ai.answerQuestions({ spaceId: input.spaceId, sourceName: input.sourceName, context, items, passLabel: '独立解 A' })
+          passB = await this.ai.answerQuestions({ spaceId: input.spaceId, sourceName: input.sourceName, context, items, passLabel: '独立解 B' })
+        } catch (error: any) {
+          lastError = String(error?.message ?? error).slice(0, 240)
+          unresolved += batch.length
+          if (/BUDGET|AI_DISABLED|AI_UNAVAILABLE|AI_TIMEOUT/i.test(lastError)) aborted = true
+          continue
+        }
+        const mapA = new Map(passA.data.map(a => [a.id, a]))
+        const mapB = new Map(passB.data.map(a => [a.id, a]))
+        for (const q of batch) {
+          const first = mapA.get(q.key)
+          const second = mapB.get(q.key)
+          if (!first?.solvable || !second?.solvable || !first.answer || !second.answer) { unresolved += 1; continue }
+          const subjective = SUBJECTIVE_QUESTION_TYPES.includes(q.type as QuestionType)
+          let agree = false
+          let judgeReason = ''
+          if (subjective) {
+            const textA = first.answer.answerText || String((first.answer.answer as any)?.reference ?? '') || first.reasoning || ''
+            const textB = second.answer.answerText || String((second.answer.answer as any)?.reference ?? '') || second.reasoning || ''
+            if (textA.trim() && textB.trim()) {
+              try {
+                const judged = await this.ai.judgeAnswerAgreement({ spaceId: input.spaceId, content: q.content, type: q.type as QuestionType, first: textA, second: textB })
+                agree = judged.data.agree
+                judgeReason = judged.data.reason
+              } catch (error: any) {
+                lastError = String(error?.message ?? error).slice(0, 240)
+                unresolved += 1
+                continue
+              }
+            }
+          } else {
+            agree = this.objectiveAnswersAgree(q.type as QuestionType, first.answer, second.answer)
+          }
+          const confidence = Math.round(Math.max(0, Math.min(first.confidence, second.confidence)) * 100) / 100
+          if (agree) {
+            q.answer = first.answer.answer
+            q.answerText = first.answer.answerText || first.reasoning?.slice(0, 200) || ''
+            q.explanation = q.explanation?.trim() ? q.explanation : (first.answer.explanation || first.reasoning || '')
+            q.status = subjective ? 'needs_review' : 'active'
+            q.answerSource = 'ai_verified'
+            q.answerStatus = 'ready'
+            q.answerConfidence = confidence
+            q.answerVerifiedAt = nowIso()
+            q.answerReasoning = first.reasoning || first.answer.explanation || ''
+            delete q.answerDraft
+            q.warning = subjective
+              ? `答案由 AI 两次独立解答一致后补齐（AI 参考答案，置信度 ${Math.round(confidence * 100)}%）；建议人工复核。`
+              : undefined
+            filled += 1
+          } else {
+            q.status = 'needs_review'
+            q.answerSource = 'ai_conflict'
+            q.answerStatus = 'conflict'
+            q.answerConfidence = confidence
+            q.answerVerifiedAt = nowIso()
+            q.warning = `两次独立 AI 解答不一致，已进入待复核；不用于自动判分。${judgeReason ? ` 复核意见：${judgeReason}` : ''}`
+            q.answerDraft = JSON.stringify({
+              first: { answer: first.answer.answer, answerText: first.answer.answerText, confidence: first.confidence, evidence: first.evidence, reasoning: first.reasoning },
+              second: { answer: second.answer.answer, answerText: second.answer.answerText, confidence: second.confidence, evidence: second.evidence, reasoning: second.reasoning },
+              judgeReason: judgeReason || undefined,
+            }).slice(0, 6000)
+            conflicts += 1
+          }
+        }
+      }
+    }
+    return { filled, conflicts, unresolved, lastError }
+  }
+
   private async analyzeImportText(input: { spaceId: string; name: string; kind: 'file' | 'share' | 'text'; text: string }): Promise<{
     summary: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]; questions: ImportProposalQuestion[]
     coverage: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }; warnings: string[]
@@ -322,9 +462,18 @@ export class LearnService {
       warnings.push(`有 ${coverage.failedChunks.length}/${chunks.length} 块未完成模型分析（第 ${coverage.failedChunks.map(i => i + 1).join('、')} 块）；未解析部分没有用本地规则替代，可重新导入或在模型恢复后重试。${lastError ? ` 最后错误：${lastError}` : ''}`)
     }
     if (coverage.analyzedChunks === 0) warnings.push('AI 分析未成功：原文已保留，但尚未生成题目或知识点。')
-    const summary = coverage.analyzedChunks > 0
+    let summary = coverage.analyzedChunks > 0
       ? `AI 已分析 ${coverage.analyzedChunks}/${chunks.length} 块。${summaries.join(' ').slice(0, 700)}`
       : 'AI 尚未完成解析。'
+    if (questions.some(q => q.answerSource === 'missing')) {
+      const fill = await this.fillMissingAnswers({
+        spaceId: input.spaceId, sourceName: input.name, questions, chunks,
+        fullText: chunks.map(chunk => chunk.text).join('\n\n'),
+      })
+      if (fill.filled > 0) summary += ` AI 已补答 ${fill.filled} 道缺答案题（两次独立解答一致）。`
+      if (fill.conflicts > 0) warnings.push(`${fill.conflicts} 道缺答案题两次独立 AI 解答不一致，已标记待复核，未写入答案。`)
+      if (fill.unresolved > 0) warnings.push(`${fill.unresolved} 道缺答案题 AI 未能可靠补答，保持待确认，可人工补充。${fill.lastError ? ` 最后错误：${fill.lastError}` : ''}`)
+    }
     return { summary, nodes, edges, questions, coverage, warnings }
   }
 

@@ -105,3 +105,114 @@ test('AI normalization keeps unanswered source questions for review but never ac
   assert.equal(multi.status, 'needs_review')
   assert.equal(normalize({ content: '多选', type: 'multiple', options: [{ key: 'A', text: 'x' }, { key: 'B', text: 'y' }], answer: { choice: ['A'] } }), null)
 })
+
+function answerFillFake(secondAccepted) {
+  const passes = []
+  return {
+    passes,
+    ai: {
+      status: async () => ({ available: true }),
+      analyzeImport: async (input) => ({
+        jobId: 'job-extract',
+        data: {
+          summary: '带无答案题的块', nodes: [], edges: [],
+          questions: [{
+            key: 'qAI1', spaceId: input.spaceId, content: '填空题：2 的平方根中正的近似值是多少？', type: 'fill', options: [],
+            answer: { type: 'fill', accepted: [] }, answerText: '', difficulty: 1, subject: '数学', tags: [],
+            aiGenerated: true, selected: true, status: 'needs_review',
+            answerSource: 'missing', answerStatus: 'needs_review',
+            source: { kind: 'file', fileName: input.sourceName, chunkIndex: input.chunk?.index ?? 0 },
+            warning: '材料原题缺少答案',
+          }],
+        },
+      }),
+      answerQuestions: async (input) => {
+        const pass = input.passLabel?.includes(' A') ? 'A' : 'B'
+        passes.push(pass)
+        const accepted = pass === 'A' ? ['1.414'] : secondAccepted
+        return {
+          jobId: `job-answer-${pass}`,
+          data: input.items.map(item => ({
+            id: item.id, solvable: true, confidence: 0.9, evidence: '原文上下文',
+            reasoning: `${pass} 的推导`, error: undefined,
+            answer: {
+              spaceId: '', content: item.content, type: 'fill', options: [],
+              answer: { type: 'fill', accepted }, answerText: accepted[0] ?? '',
+              explanation: `${pass} 的解析`, aiGenerated: true, status: 'active',
+            },
+          })),
+        }
+      },
+      judgeAnswerAgreement: async () => ({ jobId: 'j', data: { agree: true, reason: '一致' } }),
+    },
+  }
+}
+
+test('missing source answers are filled only when two independent AI solves agree (ai_verified)', async () => {
+  const { service, cleanup } = makeService()
+  try {
+    const fake = answerFillFake(['1.414'])
+    service.ai = fake.ai
+    const boot = await service.dispatch('app.bootstrap', {})
+    const preview = await service.dispatch('imports.preview', { spaceId: boot.spaces[0].id, text: '无答案的填空复习题。'.repeat(20), fileName: 'fill.md' })
+    assert.deepEqual(fake.passes, ['A', 'B'])
+    assert.equal(preview.questions.length, 1)
+    const q = preview.questions[0]
+    assert.equal(q.answerSource, 'ai_verified')
+    assert.equal(q.answerStatus, 'ready')
+    assert.equal(q.status, 'active')
+    assert.deepEqual(q.answer.accepted, ['1.414'])
+    assert.equal(q.answerText, '1.414')
+    assert.equal(q.answerReasoning, 'A 的推导')
+    assert.ok(preview.summary.includes('AI 已补答 1 道缺答案题'))
+  } finally { cleanup() }
+})
+
+test('conflicting independent AI solves are stored as ai_conflict with no graded answer', async () => {
+  const { service, cleanup } = makeService()
+  try {
+    const fake = answerFillFake(['9.9'])
+    service.ai = fake.ai
+    const boot = await service.dispatch('app.bootstrap', {})
+    const preview = await service.dispatch('imports.preview', { spaceId: boot.spaces[0].id, text: '无答案的填空复习题。'.repeat(20), fileName: 'fill.md' })
+    const q = preview.questions[0]
+    assert.equal(q.answerSource, 'ai_conflict')
+    assert.equal(q.answerStatus, 'conflict')
+    assert.equal(q.status, 'needs_review')
+    assert.equal(q.answerText, '')
+    assert.deepEqual(q.answer.accepted, [])
+    const draft = JSON.parse(q.answerDraft)
+    assert.deepEqual(draft.first.answer.accepted, ['1.414'])
+    assert.deepEqual(draft.second.answer.accepted, ['9.9'])
+    assert.match(q.warning, /两次独立 AI 解答不一致/)
+    assert.ok(preview.warnings.some(w => /两次独立 AI 解答不一致/.test(w)))
+  } finally { cleanup() }
+})
+
+test('answer provenance survives SQLite persistence and a manual answer edit becomes manual', async () => {
+  const { service, cleanup } = makeService()
+  try {
+    const boot = await service.dispatch('app.bootstrap', {})
+    const spaceId = boot.spaces[0].id
+    const created = service.store.createQuestion({
+      spaceId, content: '1+1=?', type: 'numeric', answer: { type: 'numeric', value: 2 }, answerText: '2',
+      answerSource: 'ai_verified', answerStatus: 'ready', answerConfidence: 0.91, answerVerifiedAt: '2026-12-27T04:30:00.000Z', answerReasoning: '加法',
+    })
+    const saved = service.store.getQuestion(spaceId, created.id)
+    assert.equal(saved.answerSource, 'ai_verified')
+    assert.equal(saved.answerStatus, 'ready')
+    assert.equal(saved.answerConfidence, 0.91)
+    assert.equal(saved.answerReasoning, '加法')
+    const edited = service.store.updateQuestion(spaceId, created.id, { answerText: '两', answer: { type: 'numeric', value: 2 } })
+    assert.equal(edited.answerSource, 'manual')
+    assert.equal(edited.answerStatus, 'ready')
+    const conflicted = service.store.createQuestion({
+      spaceId, content: '1+2=?', type: 'numeric', answer: { type: 'numeric', value: 3 }, answerSource: 'ai_conflict', answerStatus: 'conflict',
+      answerDraft: '{"first":1,"second":2}',
+    })
+    const draft = service.store.getQuestion(spaceId, conflicted.id)
+    assert.equal(draft.answerSource, 'ai_conflict')
+    assert.equal(draft.answerStatus, 'conflict')
+    assert.match(draft.answerDraft, /first/)
+  } finally { cleanup() }
+})

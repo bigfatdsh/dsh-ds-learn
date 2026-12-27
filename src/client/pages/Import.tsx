@@ -138,6 +138,15 @@ function engineMeta(engine: ImportPreview['engine']): { label: string; tone: Bad
   return { label: '旧版本地规则数据', tone: 'info', icon: 'file', title: '旧版本导入留下的本地规则解析数据；新导入不再使用本地语义解析。' }
 }
 
+function answerSourceMeta(source: ImportProposalQuestion['answerSource']): { label: string; tone: BadgeTone; icon: IconName; title: string } | null {
+  if (source === 'ai_verified') return { label: 'AI 补答 · 已校验', tone: 'success', icon: 'check', title: '答案缺失，由 AI 在相同原文上下文下两次独立解答，结果一致且通过题型校验。' }
+  if (source === 'ai_conflict') return { label: 'AI 补答 · 冲突', tone: 'error', icon: 'alert', title: '两次独立 AI 解答不一致；没有写入答案，不用于自动判分，请人工复核。' }
+  if (source === 'missing') return { label: '缺答案', tone: 'warning', icon: 'edit', title: '材料没有提供答案，等待 AI 补答或人工补充。' }
+  if (source === 'material') return { label: '材料答案', tone: 'neutral', icon: 'file', title: '答案来自导入材料原文，AI 不会覆盖它。' }
+  if (source === 'manual') return { label: '人工答案', tone: 'neutral', icon: 'edit', title: '答案由人工编辑填写。' }
+  return null
+}
+
 function emptySelection(): PreviewSelection {
   return { questions: new Set<string>(), nodes: new Set<string>(), edges: new Set<string>() }
 }
@@ -344,6 +353,7 @@ function QuestionPick({ question, checked, onToggle }: {
   question: ImportProposalQuestion; checked: boolean; onToggle: (checked: boolean) => void
 }) {
   const typeLabel = QUESTION_TYPE_LABEL[String(question.type ?? '')] ?? '题目'
+  const answerMeta = answerSourceMeta(question.answerSource)
   return (
     <label className={cx('dsl-import-pick', checked && 'is-checked')}>
       <input
@@ -357,6 +367,7 @@ function QuestionPick({ question, checked, onToggle }: {
         <div className="dsl-import-pick-meta">
           <span className="dsl-import-key dsl-mono">{question.key}</span>
           <Badge tone="info">{typeLabel}</Badge>
+          {answerMeta ? <Badge tone={answerMeta.tone} icon={answerMeta.icon} title={answerMeta.title}>{answerMeta.label}</Badge> : null}
           {typeof question.confidence === 'number' ? (
             <span className={cx('dsl-import-confidence', question.confidence < 0.6 && 'is-low')}>
               置信度 {Math.round(question.confidence * 100)}%
@@ -388,6 +399,12 @@ function QuestionPick({ question, checked, onToggle }: {
             <div className="dsl-import-answer-row">
               <span className="dsl-import-answer-label">解析</span>
               <span className="dsl-import-answer-value">{plainPreview(question.explanation, 150)}</span>
+            </div>
+          ) : null}
+          {question.answerSource === 'ai_verified' && question.answerReasoning ? (
+            <div className="dsl-import-answer-row">
+              <span className="dsl-import-answer-label">AI 推导</span>
+              <span className="dsl-import-answer-value">{plainPreview(question.answerReasoning, 150)}</span>
             </div>
           ) : null}
         </div>

@@ -122,3 +122,12 @@
 - 根因：a) 0.3.0 提示词仍写「最多 8 道原题 + 5 道相似题」且只提取带答案完整题，复习题 PDF 多数无答案 → 模型仅提取 4 题；b) `normalizeVariant` 严格校验拒绝无答案的填空/数值/主观题（无答案解析则返回 null）；c) PDF 抽取未按坐标还原行，公式与题号文字乱序，模型难以读懂。不是分块丢失：该 PDF 抽取 5062 字只占 1/2 块（0.3.0 cap 7000）。
 - 修复：提示词改为全量提取（包括无答案/只有题干/计算证明题）并禁止编造答案；similarQuestions 最多 10 道且必须有答案；每块上限 80 原题/20 相似/32 节点/48 边、maxTokens 8000；`allowIncomplete` 仅用于源题，缺答案 → needs_review + 提示补充答案，生成变式仍严格拒绝；chunk 默认 2500 字/250 重叠；PDF 改用 `extractTextItems` 按 y 降序、x 升序重建行（纯格式解码），实测同一 PDF 文本长度 5062 字、可读题干/题号恢复、3 块。
 - 测试：新增 `allowIncomplete` 源题/严格生成题用例；tsc 0；44/44 通过；build 与 44 项门禁通过后重新安装 0.3.1。真实模型重新导入后的题量需由用户 DSH 账号验收。
+
+## 0.4.0 缺答案 AI 双解补答（2026-12-27）
+
+- DB：迁移 v3 给 questions 增加 answer_source/answer_status/answer_confidence/answer_verified_at/answer_reasoning/answer_draft；Store 的 questionFromRow/createQuestion/updateQuestion 持久化这些字段；人工编辑答案转 answer_source=manual，材料来源不被 AI 覆盖。
+- AI 提取：analyzeImport 源题标 answerSource=material/missing + source.chunkIndex，相似题标 ai_generated；无答案原题为 missing + needs_review。
+- 双解：LearnAI.answerQuestions 只看该题分块原文与题目自身（不包含第一遍答案）；service.fillMissingAnswers 顺序调用独立解 A/B（每批 30 题），客观题按题型归一比较，主观题用 judgeAnswerAgreement 比较；一致且严格 normalizeVariant 通过才 ai_verified（保存答案、answerReasoning、取较小置信度；客观 active，主观 needs_review）；冲突 ai_conflict + answerDraft + 不写答案；无法确定/失败/预算不足保持 missing。调用失败/预算匹配后中止剩余批次；summary/warnings 回报补答/冲突/未补数量。
+- UI：Import 预览 badge 「材料答案 / AI 补答 · 已校验 / AI 补答 · 冲突 / 缺答案 / 人工答案」+ AI 推导；Bank 详情显示同样来源 badge。
+- 测试：import-ai 双解一致验证 → ai_verified/active；双解冲突 → ai_conflict、不写答案、answerDraft；SQLite 持久化 + 人工编辑 → manual；allowIncomplete 源题/严格生成题；tsc 0；47/47 通过；build 与 44 项门禁通过。
+- 未做/边界：补答是同步执行（未做后台可暂停队列）；真实模型补答准确率、两次一致率与主观题裁判效果需真实账号验收；依赖图形/公式保真仍受限；verified 主观题仍为 AI 参考答案、建议人工复核。0.3.1 的 PDF 文本重排、提示词全量提取（无答案也提取）保留。
