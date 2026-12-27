@@ -35,7 +35,7 @@ export interface SourceRef {
   chunkIndex?: number
 }
 
-export type AnswerSource = 'material' | 'material_matched' | 'knowledge_matched' | 'ai_generated' | 'ai_verified' | 'ai_conflict' | 'manual' | 'missing'
+export type AnswerSource = 'material' | 'material_matched' | 'knowledge_matched' | 'ai_generated' | 'ai_verified' | 'ai_conflict' | 'ai_adjudicated' | 'manual' | 'missing'
 export type AnswerStatus = 'ready' | 'needs_review' | 'conflict'
 
 export interface QuestionOption {
@@ -746,6 +746,21 @@ export interface QuestionDeleteResult {
   ok: true
   questionId: string
   detachedChildren: number
+}
+
+export interface AutoConfirmResult {
+  /** Questions examined in the current active-tag scope. */
+  scanned: number
+  /** Already AI-verified questions marked active without extra AI calls. */
+  confirmed: number
+  /** Previously conflicting questions resolved and marked active by AI review. */
+  adjudicated: number
+  /** Conflicts still pending review. */
+  remaining: number
+  failed: number
+  confirmedIds: string[]
+  remainingIds: string[]
+  messages: string[]
 }
 
 export interface KnowledgeDeleteImpact {

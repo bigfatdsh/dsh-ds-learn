@@ -1,6 +1,37 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.13.0）**：当前版本是「全模块稳定 + 测验来源选择」（`package.json` / `APP_VERSION` = 0.13.0），离线 **382/382** 通过；真实库已迁至 v11（integrity ok、142 题 / 71 相似 / 17 冲突 / 1 资料 / **quizzes 0 / attempts 0** / jobs 101），**本次没有真实调用模型做测验组卷或判分**。真实 v10→v11 迁移与 142 题快照副本通过 fake AI 验证；真实模型批改/分析质量未验证。v0.13.0 已安装（`application:"applied"`，version 0.13.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。v0.12 的 17 个 `ai_conflict` 仍需人工复核；本文件旧章节保留。
+> **当前状态指引（2026-12-27，v0.14.0）**：当前版本是「待确认 AI 一键自动确认」（`package.json` / `APP_VERSION` = 0.14.0），离线 **407/407** 通过；**真实库已实际执行自动确认（有 AI 调用并写入真实数据，非只读）**：运行前 28 个 needs_review（14 ai_verified + 14 ai_conflict）经两次运行后仍余 1 个 `ai_conflict`（`q_af5cda52…`）待人工复核；最终 142 题 = active 70 / needs_review 1，来源 ai_adjudicated 13、ai_verified 41、material 13、manual 3、ai_generated 71。版本/迁移无变化（仍 v11）；真实库仍无 quizzes/attempts（0/0）。v0.14.0 已安装（`application:"applied"`，version 0.14.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。本文件旧章节保留。
+
+## v0.14.0 — 2026-12-27（待确认 AI 一键自动确认；`package.json` / `APP_VERSION` = 0.14.0）
+
+**结论先行**：离线 **407/407** 通过；**真实库已执行 AI 自动确认并写入真实数据**（有真实 AI 调用，不是只读）：28 个待确认经第 1 次自动确认（14 确认 / 9 裁决 / 5 失败 / 5 剩余）与第 2 次对剩余 5 的重试（4 裁决 / 1 剩余 / 0 失败）后，仍余 **1** 个 `ai_conflict`（`q_af5cda52…`）保留 draft 待人工复核。**没有把所有待确认强行清零**。版本/迁移无变化（仍 v11）。
+
+### 已执行离线证据（2026-12-27 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **407/407** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 25.6s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 新增离线测试：`test/ai-conflict-review.test.mjs`（4）、`test/client-bank-auto-confirm.test.mjs`（11）、`test/v014-auto-confirm.test.mjs`（9）及 `test/service-enrichment.test.mjs` 主观题 confidence 阈值回归。
+- 覆盖：Bank 入口/计数不受筛选影响、两段弹窗与默认开启冲突复核、执行期锁/失败刷新/结果警告、阶段 A 免 AI 批量确认、阶段 B `reviewConflictingAnswers`（独立解题/严格校验/低置信与失败保留）、`ai_adjudicated`、后续主观题 confidence>=0.85 直接 active、enrichment 统计与状态收敛、并发互斥（同参数共享、不同参数 `AUTO_CONFIRM_BUSY`、与 `imports.enrich`/`imports.retryConflicts` 互斥）。
+- 独立后端/测试审查通过；UI 审查无 P0/P1；后端 P1 `includeConflicts` 并发已修并测试；版本/迁移无变化（仍 v11）。
+
+### 真实运行（2026-12-27，真实 AI 调用与真实写入，非只读）
+
+- 运行前 28 个 `needs_review` = 14 个 `ai_verified` 计算题 + 14 个 `ai_conflict`。操作前本机 SQLite 备份：`/tmp/dslearn-v014-pre-autoconfirm-20261227-195831.sqlite`。
+- 第 1 次 `questions.autoConfirm`：scanned 28、confirmed 14、adjudicated 9、remaining 5、failed 5（一批 5 题模型输出不可解析 JSON，旧 draft 保留）。
+- 第 2 次对剩余 5 重试：adjudicated 4、remaining 1、failed 0。
+- 最终真实库只读核对：142 题；`active` 来源 `ai_adjudicated` 13、`ai_verified` 41、`material` 13、`manual` 3、`ai_generated` 71；`needs_review` 仅 `ai_conflict` 1（`q_af5cda52-10a9-460c-9aa8-7b9f8ba9df98`，有 `answerDraft`，未强行确认）。enrichment 收敛为 `partial` / `retryable`（answers total55 / filled54 / conflicts1 / unresolved0）。
+- AI jobs 105（done 85 / failed 20 / running 0），今日 105/500；`question.conflict_review` 4（3 done / 1 failed）、`question.auto_confirm` audit 3、`question.conflict.adjudicate` audit 13；仍无 quizzes / attempts。
+
+### 安装与边界
+
+- v0.14.0 已构建并通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装：`application:"applied"`，version 0.14.0；profile `node_modules/dsh-ds-learn` 指向当前仓库；`list_plugins` 中 `include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`；当前运行实例已加载新 host；页面刷新后生效。
+- 最后 1 道真实冲突仍需人工复核（可采用候选/手动编辑/后续再试）；AI 裁决可能失败，失败批保留原状/旧 draft；AI 复核不自动 repair JSON（失败需重试）；真实模型质量只在这 28 题上实际跑过，不等于普遍准确率保证。
+- v0.13 的其他边界保留（真实模型批改/分析质量未验证、客观题无 errorTags、backup 无恢复、页面索引编辑后仍保守保留 indexOnly/前缀、`callsUsed` 可为逻辑计数、旧 settings autoCapture 字段遗留、`sessions.organize` 需显式 text/无 UI 按钮等）。
 
 ## v0.13.0 — 2026-12-27（全模块稳定 + 测验来源选择；`package.json` / `APP_VERSION` = 0.13.0）
 

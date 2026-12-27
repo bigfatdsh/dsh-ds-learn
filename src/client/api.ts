@@ -72,6 +72,7 @@ export const api = {
   getQuestionDeleteImpact: (spaceId: string, id: string) => rpc('questions.deleteImpact', { spaceId, id }),
   deleteQuestion: (spaceId: string, id: string) => rpc('questions.delete', { spaceId, id }),
   adoptConflictAnswer: (spaceId: string, id: string, candidate: 'first' | 'second') => rpc('questions.adoptConflict', { spaceId, id, candidate }),
+  autoConfirmQuestions: (spaceId: string, includeConflicts = true) => rpc('questions.autoConfirm', { spaceId, includeConflicts }),
   attempt: (spaceId: string, input: AttemptInput) => rpc('questions.attempt', { spaceId, input }),
   createQuiz: (spaceId: string, config: QuizConfig) => rpc('quizzes.create', { spaceId, config }),
   getQuiz: (spaceId: string, id: string) => rpc('quizzes.get', { spaceId, id }),

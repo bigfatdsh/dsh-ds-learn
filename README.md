@@ -3,7 +3,7 @@
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
 - **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.13.0（全模块稳定 + 测验来源选择；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复）
+- **当前版本**：0.14.0（待确认 AI 一键自动确认；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -12,7 +12,7 @@
 | 模块 | 能力 |
 |---|---|
 | 会话与标签 | **会话是学习单元**：所有导师会话进入同一个学习工作区，不再按科目新建工作区。每个会话可打多个标签（数学、高数…）；顶栏按标签聚合范围，多个带同一标签的会话共用题库与知识树（同名知识点合并，题目保留来源会话）。顶栏「会话标签」可管理所有历史/新会话的标签；v0.13.0 起自动整理重试 2 次、幂等去重与失败审计，手动 `sessions.organize` 需显式 text（无 UI 按钮）。 |
-| 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）；支持归档/恢复与永久删除（作答/测验引用阻断，子变题保留）；v0.12.0 起 file/share/text 来源原题 `ai_generated=0`，AI 相似子题以 `parentQuestionId` 关联原题。 |
+| 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）；支持归档/恢复与永久删除（作答/测验引用阻断，子变题保留）；v0.12.0 起 file/share/text 来源原题 `ai_generated=0`，AI 相似子题以 `parentQuestionId` 关联原题；v0.14.0 起待确认页支持「AI 一键自动确认」（已校验题免 AI 批量确认 + 可选 AI 复核冲突题，结果 `ai_adjudicated` 显示「AI 复核确认」）。 |
 | 错题库 | 不是题目副本，而是由作答证据派生的视图：答错自动进入，答对可恢复为「已攻克」；红色身份主题；支持待攻克/已攻克筛选与错题小测。 |
 | 测验 | 创建：选当前标签范围、**按题型填数量**（单选/多选/判断/填空/数值/简答/计算/论述，各 0–20、合计 1–60）、限时、基础/智能模式、错题优先。基础模式只出可自动判分的客观题；智能模式可用主观题，并按缺少的题型让 AI 生成相似变式补齐；题型不足时会明确提示，不偷偷改题型。支持自动保存草稿、断点继续、服务端截止时间、到点自动交卷；v0.13.0 起支持来源选择（原题 / AI / 混合，默认混合；原题模式禁 AI 补题、严格 quota），冲突/缺答案题不进入新卷、不送 AI，空答不计作答/错题/掌握度（报告带 `unansweredCount`）。 |
 | 知识树 | Canvas 自动布局 + 缩放/平移/适应画面、搜索定位、会话筛选、节点/关系绘制、节点抽屉、附知识点分组、编辑/新增、关联关系、待确认节点确认或移除、掌握度证据链；导入统一跳转导入中心（不再在知识树内嵌分享链接导入）；v0.11.0 起支持节点/关系删除（影响模态、子节点上移、清测验快照引用、保留作答与审计）；v0.13.0 起待确认边可确认/编辑/拒绝/删除，节点范围可清除。 |
@@ -51,7 +51,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源（真实批 `imp_c33da686…` 已补全至 done）；v0.13.0 全模块稳定与测验来源选择（真实库已迁至 v11，仍无 quizzes / attempts；见「v0.13.0：全模块稳定与测验来源选择」）。v0.13.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.13.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源（真实批 `imp_c33da686…` 已补全至 done）；v0.13.0 全模块稳定与测验来源选择；v0.14.0 新增待确认 AI 一键自动确认（真实库执行后仍余 1 个 `ai_conflict` 待人工复核；见「待确认 AI 一键自动确认（v0.14.0）」）。v0.14.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.14.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
 
 ### 关键路径（已启用）
 
@@ -172,6 +172,30 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - 真实 v10→v11 迁移副本无损（旧 19 张表旧列逐行一致、v11 加 `quizzes.draft_meta`）；真实 142 题快照副本：count-only 5 basic 成功、三种来源、冲突/missing 选中 0、空答 attempts 0 / unanswered 4；真实库只读 `user_version=11`、integrity ok、142 题 / 71 相似 / 17 冲突 / 1 资料 / **quizzes 0 / attempts 0** / jobs 101。**未真实调用模型做测验组卷/判分**，真实模型批改/分析质量未验证。
 - 剩余边界：客观题无 errorTags（不伪造）；讲义顺序重复生成仍可新建（并发单飞已做）；backup 无恢复（UI 明示）；页面索引正文编辑后仍保守保留 indexOnly/前缀；`callsUsed` 可为逻辑计数；旧设置 autoCapture 字段遗留但 UI 已移除；`sessions.organize` 无历史正文读取须显式传 text、无 UI 按钮。
 
+## 待确认 AI 一键自动确认（v0.14.0）
+
+> v0.14.0 在真实库上执行过自动确认（**有 AI 调用并写入真实数据，不是只读**）：操作前本机 SQLite 备份 `/tmp/dslearn-v014-pre-autoconfirm-20261227-195831.sqlite`。最终仍有 1 道 `ai_conflict` 保留人工复核（`q_af5cda52…`），**没有把所有待确认题强行清零**。
+
+### 入口与流程
+
+- Bank 待确认 tab 顶部新增「AI 一键自动确认（待处理 N 题）」；N 是当前标签范围全部待确认题数，不受搜索/科目/题型筛选影响；为 0 不显示入口。弹窗两段：第 1 段批量确认已校验题（不扣 AI）；第 2 段是可关闭的「同时 AI 复核冲突题」（默认开启，会消耗每日额度）。执行中锁定按钮/选项防重复；失败/超时也刷新；无进度或仍有剩余时不显示绿色成功；结果 toast/警告并刷新待确认列表/计数/详情。
+- 后端 `questions.autoConfirm`（RPC/API，`includeConflicts?`）：scope = 当前 space + activeTag 的 `needs_review`。
+  - **阶段 A**：`ai_verified` + `answerStatus=ready` + `confidence>=0.85` + 有答案 → 批量 `active`，保留原 `answerSource`，不调用 AI。
+  - **阶段 B（仅 includeConflicts）**：`ai_conflict` → `reviewConflictingAnswers`（独立解题，明确 A/B 都可能错、不盲从，`reasoningEffort:'off'`，`batchId`/`runId` 归属，`maxTokens` 自适应、无自动 repair）。仅 `resolved=true` + `confidence>=0.85` + 通过严格格式校验 → `answerSource='ai_adjudicated'`、`answerStatus=ready`、清 `answerDraft`、`status=active`，写 `question.conflict.adjudicate` 审计；低置信/未解决/失败保留旧 `ai_conflict`+draft，不强行确认。
+  - 返回 `scanned`/`confirmed`/`adjudicated`/`remaining`/`failed` 与 id/messages；汇总/逐题审计；同步收敛 enrichment 统计与 `state`/`retryable`/`error`/`message`；冲突复核并发互斥：同参数共享 in-flight promise，不同 `includeConflicts` 模式返回 `AUTO_CONFIRM_BUSY`；与 `imports.enrich` / `imports.retryConflicts` 互斥，避免重复扣 AI。
+- 新增 `answerSource='ai_adjudicated'`，Bank/Import 显示「AI 复核确认」；后续导入双解一致的主观题 `confidence>=0.85` 直接 `active`、`<0.85` 才 `needs_review`（客观题继续 `active`，冲突继续待复核）；`answers.filled` 统计含 `ai_verified`+`ai_adjudicated`，`conflicts` 只算剩余冲突。
+
+### 真实运行（2026-12-27，真实库写入已发生）
+
+- 运行前 28 个 `needs_review` = 14 个 `ai_verified`（计算题）+ 14 个 `ai_conflict`。第一次 `questions.autoConfirm`：scanned 28、confirmed 14、adjudicated 9、remaining 5、failed 5（一批 5 题模型输出不可解析 JSON，旧 draft 保留）；第二次对剩余 5 重试：adjudicated 4、remaining 1、failed 0。
+- 最终真实库：142 题中 `active` 为 `ai_adjudicated` 13、`ai_verified` 41、`material` 13、`manual` 3、`ai_generated` 71；`needs_review` 仅 `ai_conflict` 1（`q_af5cda52…`，保留 draft，未强行确认）。enrichment 收敛为 `partial`/`retryable`（answers total 55 / filled 54 / conflicts 1 / unresolved 0）。
+- AI jobs 105（done 85 / failed 20 / running 0；今日 105/500）；`question.conflict_review` 4（3 done / 1 failed）、`question.auto_confirm` 审计 3、`question.conflict.adjudicate` 审计 13。**最后 1 题仍无法可靠自动确定，需人工复核/采用候选/手动编辑/后续再试。**
+
+### 验证与边界
+
+- 离线：`tsc --noEmit` exit 0；`node --test` **407/407**；build 成功；`check` 45/45；独立后端/测试审查通过，UI 审查无 P0/P1；后端 P1 `includeConflicts` 并发已修并测试；版本/迁移无变化（仍 v11）。
+- 边界：最后 1 道真实冲突仍需人工；AI 裁决可能失败，失败批保留原状；AI 复核不自动 repair JSON（失败需重试）；真实模型质量只在这 28 题上实际跑过，不等于普遍准确率保证。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -193,7 +217,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用且 `dailyAiLimit > 0`（默认 30 次/日）；额度用尽或模型不可用时页面会如实提示，不回退本地文本识别，也不会生成假题目。导入启动与重试在额度为 0 时会被拒绝并显示重置时间；单纯代码判分的客观题仍可正常作答。智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.13.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **382/382** 通过（新增 `test/v013-*.test.mjs`、`test/ai-quiz-variants.test.mjs`、`test/client-quiz-state.test.mjs`、`test/client-conflict-answer.test.mjs`、`test/client-knowledge-edit.test.mjs`、`test/client-settings-ui.test.mjs`、`test/session-organizer.test.mjs`、`test/client-graph-edge-actions.test.mjs` 等）。**真实 v10→v11 迁移副本**：旧 19 表旧列逐行一致，v11 加 `quizzes.draft_meta`；真实 142 题快照副本（fake AI）：count-only 5 basic 成功、三种来源、冲突/missing 选中 0、空答 attempts 0 / unanswered 4。**真实库只读**：`user_version=11`、`integrity_check=ok`；142 题 / 71 相似 / 17 冲突 / 1 资料 / **quizzes 0 / attempts 0** / jobs 101——**没有真实调用模型做测验组卷/判分**，真实模型批改/分析质量未验证。**v0.12.0 真实补全**（`imp_c33da686…`：最终 142 题、71 原题 + 71 子题、17 冲突无答案）与 **v0.10.0 真实 provider 6/6**（`imp_9714…`）保留为历史；v0.13.0 已安装（`application:"applied"`，version 0.13.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.14.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **407/407** 通过（新增 `test/ai-conflict-review.test.mjs`、`test/client-bank-auto-confirm.test.mjs`、`test/v014-auto-confirm.test.mjs` 及 enrichment 回归）。**v0.14.0 真实自动确认（已写入真实库）**：运行前 28 个 needs_review（14 ai_verified + 14 ai_conflict）；第 1 次自动确认 scanned 28 / confirmed 14 / adjudicated 9 / remaining 5 / failed 5（坏 JSON 批保留旧 draft），第 2 次对剩余 5 重试 adjudicated 4 / remaining 1 / failed 0；最终真实库 142 题：`active` 为 ai_adjudicated 13、ai_verified 41、material 13、manual 3、ai_generated 71；`needs_review` 仅 ai_conflict 1（`q_af5cda52…`，保留 draft）；enrichment partial/retryable（answers total55 filled54 conflicts1 unresolved0）；AI jobs 105（done85/failed20/running0，今日105/500）；真实库 `user_version=11`、integrity ok、quizzes 0 / attempts 0。**v0.13.0 的离线/副本验证**（382/382、v10→v11 迁移、142 题快照副本 fake AI）与 **v0.12.0 真实补全**、**v0.10.0 真实 provider 6/6** 保留为历史；v0.14.0 已安装（`application:"applied"`，version 0.14.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

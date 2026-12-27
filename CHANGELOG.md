@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.14.0 — 2026-12-27
+
+待确认 AI 一键自动确认：Bank 待确认页可一键批量确认已校验题，并可选 AI 独立复核冲突题；新增 `ai_adjudicated` 来源与审计。**真实库已执行自动确认（真实 AI 调用与写入），最终仍余 1 个冲突待人工复核；离线 407/407。**
+
+### 入口与流程
+
+- Bank 待确认 tab 顶部「AI 一键自动确认（待处理 N 题）」：N 是当前 activeTag 全部待确认数，不受搜索/科目/题型筛选影响；0 时隐藏。弹窗两段：已校验题直接批量确认（不扣 AI）+ 可关闭的“同时 AI 复核冲突题”（默认开启，会消耗每日额度）。执行期间防重复/选项不可改；失败或超时也刷新；无进度或仍有剩余不显示绿色成功；结果 toast/警告，刷新列表/计数/详情。
+- `questions.autoConfirm`（RPC/API，`includeConflicts?`）：scope = 当前 space + activeTag 的 `needs_review`。
+  - 阶段 A：`ai_verified` + `answerStatus=ready` + `confidence>=0.85` + 有答案 → 批量 `active`，保留原 `answerSource`，不调用 AI。
+  - 阶段 B：`ai_conflict` → 新增 `reviewConflictingAnswers`（独立解题，A/B 都可能错、不盲从，reasoning off，batchId/runId 归属，maxTokens 自适应，无 repair）；仅 `resolved=true` + `confidence>=0.85` + 严格格式校验通过 → `answerSource='ai_adjudicated'`、`answerStatus=ready`、清 `answerDraft`、`active`，写 `question.conflict.adjudicate` 审计；低置信/未解决/失败保留旧 `ai_conflict`+draft。
+  - 返回 `scanned`/`confirmed`/`adjudicated`/`remaining`/`failed` + ids/messages；汇总/逐题审计；收敛 enrichment 统计与 state/retryable/error/message；冲突复核并发互斥（同参数共享 in-flight promise，不同 mode 返回 `AUTO_CONFIRM_BUSY`，与 `imports.enrich`/`imports.retryConflicts` 互斥，避免重复扣 AI）。
+- 新枚举 `answerSource='ai_adjudicated'`，Bank/Import 显示「AI 复核确认」；后续导入：双解一致的主观题 confidence>=0.85 直接 active，<0.85 才 needs_review；objective 继续 active，conflict 继续待复核；`answers.filled` 含 ai_verified+ai_adjudicated，`conflicts` 只算剩余冲突。
+
+### 真实运行（2026-12-27，真实库发生写入，非只读）
+
+- 运行前 28 个 needs_review = 14 ai_verified 计算 + 14 ai_conflict。第一次 `questions.autoConfirm`：scanned 28、confirmed 14、adjudicated 9、remaining 5、failed 5（一批 5 题模型输出不可解析 JSON，旧 draft 保留）；第二次对剩余 5 重试：adjudicated 4、remaining 1、failed 0。
+- 最终真实库 142 题：active ai_adjudicated 13、ai_verified 41、material 13、manual 3、ai_generated 71；needs_review 仅 ai_conflict 1（`q_af5cda52…`，保留 draft）；enrichment partial/retryable（answers total55 filled54 conflicts1 unresolved0）。
+- AI jobs 105（done 85 / failed 20 / running 0），今日 105/500；`question.conflict_review` jobs 4（3 done / 1 failed）、`question.auto_confirm` audit 3、`question.conflict.adjudicate` audit 13。操作前本机 SQLite 备份：`/tmp/dslearn-v014-pre-autoconfirm-20261227-195831.sqlite`。
+
+### 验证
+
+- 已执行：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **407/407** 通过（0 fail/skip/cancel/todo，约 25.6s）；build 成功；check **45/45**。新增 `test/ai-conflict-review.test.mjs`（4）、`test/client-bank-auto-confirm.test.mjs`（11）、`test/v014-auto-confirm.test.mjs`（9）及 enrichment 回归（主观题 confidence 阈值）。
+- 独立后端/测试审查通过；UI 审查无 P0/P1；后端 P1 `includeConflicts` 并发已修（不同参数 `AUTO_CONFIRM_BUSY`、与 enrich/retry 互斥）并有测试；版本/迁移无变化（仍 v11）。
+- 安装：v0.14.0 已构建并通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.14.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+
+### 剩余边界
+
+- 最后 1 道真实冲突（`q_af5cda52…`）仍需人工复核（可采用候选/手动编辑/后续再试）。
+- AI 裁决可能失败（失败批保留原状/旧 draft）；AI 复核不自动 repair JSON；真实模型质量只在这次 28 题上实际跑过，不等于普遍保证。
+- v0.13 其他边界保留（真实模型批改/分析质量未验证、客观题无 errorTags、backup 无恢复等）。
+
 ## 0.13.0 — 2026-12-27
 
 全模块稳定 + 测验来源选择：测验可按原题/AI/混合组卷并严格 quota；冲突/缺答案题隔离与人工采用；判分/分析/草稿恢复、AI 变式、工具、知识库/讲义、备份、Today/Reports、图谱/组织的一轮稳定修复。**离线 382/382；真实 v10→v11 迁移与 142 题快照副本验证通过；未真实调用模型做测验组卷/判分；真实库仍无 quizzes/attempts。**

@@ -4,7 +4,7 @@ import type {
   LlmStatus, NodeDetail, Question, QuestionInput, QuestionListResult, Quiz, QuizConfig, QuizDraftMeta, QuizSubmission,
   ReportPayload, Settings, Space, TodayPayload, SessionMeta, KnowledgeDoc, KnowledgeDocSummary,
   KnowledgeImportResult, KnowledgeSearchHit, ImportJobState, ImportDeleteImpact, ImportDeleteResult,
-  QuestionDeleteImpact, QuestionDeleteResult, KnowledgeDeleteImpact, KnowledgeDeleteResult,
+  QuestionDeleteImpact, QuestionDeleteResult, KnowledgeDeleteImpact, KnowledgeDeleteResult, AutoConfirmResult,
   GraphNodeDeleteImpact, GraphEdgeDeleteImpact,
 } from './types.ts'
 
@@ -54,6 +54,7 @@ export interface LearnRpc {
   'questions.deleteImpact': { params: { spaceId: string; id: string }; result: QuestionDeleteImpact }
   'questions.delete': { params: { spaceId: string; id: string }; result: QuestionDeleteResult }
   'questions.adoptConflict': { params: { spaceId: string; id: string; candidate: 'first' | 'second' }; result: Question }
+  'questions.autoConfirm': { params: { spaceId: string; includeConflicts?: boolean }; result: AutoConfirmResult }
   'questions.attempt': { params: { spaceId: string; input: AttemptInput }; result: Attempt }
   'quizzes.create': { params: { spaceId: string; config: QuizConfig }; result: Quiz }
   'quizzes.get': { params: { spaceId: string; id: string }; result: Quiz }

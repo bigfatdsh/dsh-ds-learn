@@ -1,6 +1,6 @@
 import React from 'react'
 import type {
-  AnswerSpec, Question, QuestionDeleteImpact, QuestionInput, QuestionOption, QuestionType, SourceRef,
+  AnswerSpec, AutoConfirmResult, Question, QuestionDeleteImpact, QuestionInput, QuestionOption, QuestionType, SourceRef,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
@@ -380,6 +380,56 @@ function parseConflictDraft(raw: unknown): ConflictDraftView {
   }
 }
 // CONFLICT_HELPERS_END
+
+// AUTO_CONFIRM_HELPERS_START
+function autoConfirmButtonLabel(pendingTotal: number | null): string {
+  if (pendingTotal === null || !Number.isFinite(pendingTotal)) return 'AI 一键自动确认'
+  return `AI 一键自动确认（待处理 ${Math.max(0, Math.trunc(pendingTotal))} 题）`
+}
+
+function autoConfirmReady(pendingTotal: number | null, pendingCountLoading: boolean): boolean {
+  return !pendingCountLoading && pendingTotal !== null && Number.isFinite(pendingTotal) && pendingTotal > 0
+}
+
+function autoConfirmCount(value: unknown): number {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? Math.max(0, Math.trunc(parsed)) : 0
+}
+
+function autoConfirmSummary(result: Pick<AutoConfirmResult, 'confirmed' | 'adjudicated' | 'remaining'>): string {
+  return `已自动确认 ${autoConfirmCount(result.confirmed)} 题，AI 裁决解决 ${autoConfirmCount(result.adjudicated)} 题，仍待确认 ${autoConfirmCount(result.remaining)} 题`
+}
+
+function autoConfirmNoProgress(result: Pick<AutoConfirmResult, 'confirmed' | 'adjudicated' | 'remaining'>): boolean {
+  return autoConfirmCount(result.confirmed) + autoConfirmCount(result.adjudicated) === 0
+    && autoConfirmCount(result.remaining) > 0
+}
+
+function autoConfirmWarnings(result: Pick<AutoConfirmResult, 'failed' | 'messages'>): string[] {
+  const warnings: string[] = []
+  const failed = autoConfirmCount(result.failed)
+  if (failed > 0) warnings.push(`有 ${failed} 题处理失败，可稍后重试。`)
+  if (Array.isArray(result.messages)) {
+    for (const raw of result.messages) {
+      const message = typeof raw === 'string' ? raw.trim() : ''
+      // The backend always ends messages with a success summary. The dialog has
+      // its own summary notice, so only surface the actionable/warning messages.
+      if (!message || /^自动确认完成[:：]/.test(message) || warnings.includes(message)) continue
+      warnings.push(message)
+    }
+  }
+  return warnings
+}
+
+function isAutoConfirmResult(value: unknown): value is AutoConfirmResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  if (!['confirmed', 'adjudicated', 'remaining'].every(key => typeof record[key] === 'number' && Number.isFinite(record[key]))) return false
+  return ['confirmedIds', 'remainingIds'].every(key => (
+    Array.isArray(record[key]) && (record[key] as unknown[]).every(item => typeof item === 'string')
+  ))
+}
+// AUTO_CONFIRM_HELPERS_END
 
 interface EditorFormState {
   type: QuestionType
@@ -1013,6 +1063,7 @@ function QuestionCard({
           {question.answerSource === 'material_matched' ? <Badge tone="success" icon="link" title="按题号/章节匹配同一份文件的答案区">文件答案区 · 已匹配</Badge> : null}
           {question.answerSource === 'knowledge_matched' ? <Badge tone="success" icon="book" title="从已有知识库检索并确认是同一道题的答案">知识库匹配</Badge> : null}
           {question.answerSource === 'ai_verified' ? <Badge tone="success" icon="check" title="答案由 AI 两次独立解答一致后补齐">AI 补答 · 已校验</Badge> : null}
+          {question.answerSource === 'ai_adjudicated' ? <Badge tone="success" icon="sparkles" title="AI 复核裁决高置信确认，可人工编辑">AI 复核确认</Badge> : null}
           {question.answerSource === 'ai_conflict' ? <Badge tone="error" icon="alert" title="两次独立 AI 解答不一致，未写入答案，不用于自动判分">AI 补答 · 冲突</Badge> : null}
           {question.answerSource === 'missing' ? <Badge tone="warning" icon="edit">缺答案</Badge> : null}
           {question.status === 'needs_review' ? <Badge tone="warning" icon="flag">待确认</Badge> : null}
@@ -1293,6 +1344,7 @@ function QuestionDetailDrawer({
           <Badge className="dsl-bank-type-badge">{TYPE_LABEL[question.type]}</Badge>
           <span className={cx('dsl-bank-detail-subject', !question.subject && 'is-empty')}>{question.subject || '未分类'}</span>
           <Badge tone={origin.tone} icon={origin.icon} title={origin.detail}>{origin.label}</Badge>
+          {question.answerSource === 'ai_adjudicated' ? <Badge tone="success" icon="sparkles" title="AI 复核裁决高置信确认，可人工编辑">AI 复核确认</Badge> : null}
           {question.status === 'needs_review' ? <Badge tone="warning" icon="flag">待确认</Badge> : null}
           {question.status === 'archived' ? <Badge>已归档</Badge> : null}
           {wrongMode && question.stats?.wrong?.everWrong ? (
@@ -1666,21 +1718,66 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
   const [archiveBusyId, setArchiveBusyId] = React.useState<string | null>(null)
   const [questionDelete, setQuestionDelete] = React.useState<QuestionDeleteState | null>(null)
   const [conflictAdopting, setConflictAdopting] = React.useState<{ questionId: string; candidate: ConflictCandidateKey } | null>(null)
+  const [pendingTotal, setPendingTotal] = React.useState<number | null>(null)
+  const [pendingCountLoading, setPendingCountLoading] = React.useState(false)
+  const [pendingCountError, setPendingCountError] = React.useState<string | null>(null)
+  const [autoConfirmOpen, setAutoConfirmOpen] = React.useState(false)
+  const [autoConfirmIncludeConflicts, setAutoConfirmIncludeConflicts] = React.useState(true)
+  const [autoConfirmBusy, setAutoConfirmBusy] = React.useState(false)
+  const [autoConfirmError, setAutoConfirmError] = React.useState<string | null>(null)
+  const [autoConfirmResult, setAutoConfirmResult] = React.useState<AutoConfirmResult | null>(null)
   const graphSequence = React.useRef(0)
   const questionDeleteSeqRef = React.useRef(0)
   const questionDeleteLockRef = React.useRef(false)
   const conflictAdoptSeqRef = React.useRef(0)
   const conflictAdoptLockRef = React.useRef<string | null>(null)
+  const autoConfirmSeqRef = React.useRef(0)
+  const autoConfirmLockRef = React.useRef(false)
+  const pendingCountSeqRef = React.useRef(0)
+  const spaceIdRef = React.useRef(spaceId)
+  spaceIdRef.current = spaceId
 
   React.useEffect(() => {
     setConflictAdopting(null)
+    setAutoConfirmOpen(false)
+    setAutoConfirmBusy(false)
+    setAutoConfirmError(null)
+    setAutoConfirmResult(null)
+    setAutoConfirmIncludeConflicts(true)
+    autoConfirmLockRef.current = false
     return () => {
       questionDeleteSeqRef.current += 1
       questionDeleteLockRef.current = false
       conflictAdoptSeqRef.current += 1
       conflictAdoptLockRef.current = null
+      autoConfirmSeqRef.current += 1
+      autoConfirmLockRef.current = false
     }
   }, [spaceId])
+
+  React.useEffect(() => {
+    const seq = ++pendingCountSeqRef.current
+    if (wrongMode) {
+      setPendingTotal(null)
+      setPendingCountError(null)
+      setPendingCountLoading(false)
+      return
+    }
+    let cancelled = false
+    setPendingCountLoading(true)
+    setPendingCountError(null)
+    api.listQuestions(spaceId, { view: 'needs_review', limit: 1 }).then(result => {
+      if (cancelled || seq !== pendingCountSeqRef.current) return
+      setPendingTotal(Number.isFinite(result.total) ? result.total : result.items.length)
+    }).catch(err => {
+      if (cancelled || seq !== pendingCountSeqRef.current) return
+      setPendingCountError(errorMessage(err, '读取待确认数量失败，请刷新重试。'))
+      setPendingTotal(null)
+    }).finally(() => {
+      if (!cancelled && seq === pendingCountSeqRef.current) setPendingCountLoading(false)
+    })
+    return () => { cancelled = true }
+  }, [spaceId, refreshKey, wrongMode])
 
   React.useEffect(() => {
     const next = searchInput.trim()
@@ -1899,6 +1996,67 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
       }
     }
   }, [detailBusy, invalidate, rememberSubjects, spaceId, toast])
+
+  const openAutoConfirm = () => {
+    if (autoConfirmLockRef.current || !autoConfirmReady(pendingTotal, pendingCountLoading)) return
+    setAutoConfirmIncludeConflicts(true)
+    setAutoConfirmError(null)
+    setAutoConfirmResult(null)
+    setAutoConfirmOpen(true)
+  }
+
+  const closeAutoConfirm = () => {
+    if (autoConfirmBusy || autoConfirmLockRef.current) return
+    setAutoConfirmOpen(false)
+    setAutoConfirmError(null)
+    setAutoConfirmResult(null)
+  }
+
+  const runAutoConfirm = async () => {
+    if (autoConfirmLockRef.current || autoConfirmBusy || !autoConfirmReady(pendingTotal, pendingCountLoading)) return
+    const requestSpaceId = spaceId
+    const seq = ++autoConfirmSeqRef.current
+    const includeConflicts = autoConfirmIncludeConflicts
+    autoConfirmLockRef.current = true
+    setAutoConfirmBusy(true)
+    setAutoConfirmError(null)
+    const openedDetail = detail
+    try {
+      const result = await api.autoConfirmQuestions(requestSpaceId, includeConflicts)
+      if (seq !== autoConfirmSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      if (!isAutoConfirmResult(result)) throw new Error('自动确认返回结果异常，请重试。')
+      setAutoConfirmResult(result)
+      const summary = autoConfirmSummary(result)
+      const warnings = autoConfirmWarnings(result)
+      const noProgress = autoConfirmNoProgress(result)
+      toast(summary, warnings.length > 0 || noProgress ? 'info' : 'success')
+      if (warnings.length > 0) {
+        const more = warnings.length > 2 ? `，另有 ${warnings.length - 2} 条警告` : ''
+        toast(`自动确认警告：${warnings.slice(0, 2).join('；')}${more}`, 'error')
+      }
+      invalidate()
+      if (openedDetail) {
+        const detailId = openedDetail.id
+        api.getQuestion(requestSpaceId, detailId).then(fresh => {
+          if (seq !== autoConfirmSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+          setDetail(prev => prev && prev.id === fresh.id ? fresh : prev)
+        }).catch(() => undefined)
+      }
+    } catch (err: any) {
+      if (seq !== autoConfirmSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      const message = errorMessage(err, '自动确认失败，请重试。')
+      setAutoConfirmError(message)
+      toast(message, 'error')
+      // A network error/timeout may still have confirmed some questions on the
+      // server; always refresh the pending list and count before offering retry.
+      invalidate()
+    } finally {
+      if (seq === autoConfirmSeqRef.current && spaceIdRef.current === requestSpaceId) {
+        autoConfirmLockRef.current = false
+        setAutoConfirmBusy(false)
+      }
+    }
+  }
 
   const loadQuestionDeleteImpact = React.useCallback((question: Question, restoreDetail: boolean) => {
     const seq = ++questionDeleteSeqRef.current
@@ -2161,6 +2319,9 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
     ...tab,
     count: showWrongCounts ? (tab.value === 'pending' ? pendingItems.length : recoveredItems.length) : undefined,
   }))
+  const showAutoConfirmEntry = !wrongMode && bankTab === 'needs_review' && pendingTotal !== null && pendingTotal > 0
+  const autoConfirmWarningList = autoConfirmResult ? autoConfirmWarnings(autoConfirmResult) : []
+  const autoConfirmNoProgressResult = autoConfirmResult ? autoConfirmNoProgress(autoConfirmResult) : false
 
   return (
     <div className={cx('dsl-bank', wrongMode && 'dsl-bank--wrong')} data-state={state}>
@@ -2201,6 +2362,42 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
           {wrongMode ? '错题小测会优先抽取待攻克题目' : '按题型、科目与关键词快速定位题目'}
         </span>
       </div>
+
+      {!wrongMode && bankTab === 'needs_review' && pendingCountError ? (
+        <InlineNotice
+          tone="error"
+          icon="alert"
+          action={<Button size="sm" variant="secondary" icon="refresh" onClick={() => invalidate()}>重试</Button>}
+        >
+          待确认统计暂不可用：{pendingCountError}
+        </InlineNotice>
+      ) : null}
+
+      {showAutoConfirmEntry ? (
+        <section className="dsl-bank-auto-entry" aria-labelledby="dsl-bank-auto-entry-title">
+          <div className="dsl-bank-auto-entry-main">
+            <span className="dsl-bank-auto-entry-icon" aria-hidden="true"><Icon name="sparkles" size={18} /></span>
+            <div>
+              <h2 id="dsl-bank-auto-entry-title" className="dsl-bank-auto-entry-title">AI 一键自动确认</h2>
+              <p className="dsl-bank-auto-entry-copy">
+                处理当前标签下全部待确认题（{pendingTotal} 题），不受下方搜索、科目、题型筛选影响。已通过 AI 双解校验的题直接确认；冲突题可选 AI 复核，只有高置信且通过校验才会自动确认。
+              </p>
+            </div>
+          </div>
+          <div className="dsl-bank-auto-entry-actions">
+            <Button
+              variant="primary"
+              icon="sparkles"
+              onClick={openAutoConfirm}
+              disabled={!autoConfirmReady(pendingTotal, pendingCountLoading)}
+              title="处理当前标签下全部待确认题，不受搜索、科目、题型筛选影响"
+            >
+              {autoConfirmButtonLabel(pendingTotal)}
+            </Button>
+            <span className="dsl-bank-auto-entry-note">默认同时 AI 复核冲突题，可在弹窗中关闭</span>
+          </div>
+        </section>
+      ) : null}
 
       <div className="dsl-bank-toolbar">
         <div className="dsl-bank-toolbar-top">
@@ -2339,6 +2536,80 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
           </div>
         ) : null}
       </div>
+
+      <Modal
+        open={autoConfirmOpen}
+        onClose={closeAutoConfirm}
+        title="AI 一键自动确认"
+        description="只处理当前标签下全部待确认题，不受搜索、科目、题型筛选影响。"
+        icon="sparkles"
+        size="md"
+        footer={autoConfirmResult ? (
+          <Button variant="secondary" onClick={closeAutoConfirm}>关闭</Button>
+        ) : (
+          <>
+            <Button variant="secondary" onClick={closeAutoConfirm} disabled={autoConfirmBusy}>取消</Button>
+            <Button
+              variant="primary"
+              icon={autoConfirmError ? 'refresh' : 'sparkles'}
+              loading={autoConfirmBusy}
+              disabled={autoConfirmBusy || !autoConfirmReady(pendingTotal, pendingCountLoading)}
+              onClick={() => void runAutoConfirm()}
+            >
+              {autoConfirmError ? '重试自动确认' : (autoConfirmIncludeConflicts ? '开始自动确认' : '仅确认已校验题')}
+            </Button>
+          </>
+        )}
+      >
+        {autoConfirmResult ? (
+          <div className="dsl-bank-auto-body">
+            <InlineNotice
+              tone={autoConfirmWarningList.length > 0 ? 'warn' : autoConfirmNoProgressResult ? 'info' : 'success'}
+              icon={autoConfirmWarningList.length > 0 ? 'alert' : autoConfirmNoProgressResult ? 'info' : 'check'}
+            >
+              {autoConfirmNoProgressResult ? '本次未自动确认题目；' : ''}{autoConfirmSummary(autoConfirmResult)}
+            </InlineNotice>
+            {autoConfirmWarningList.length > 0 ? (
+              <div className="dsl-bank-auto-warnings" role="alert">
+                {autoConfirmWarningList.map((warning, index) => (
+                  <div key={`${index}-${warning}`}><Icon name="alert" size={14} /><span>{warning}</span></div>
+                ))}
+              </div>
+            ) : null}
+            <p className="dsl-bank-auto-muted">正在刷新当前标签下的待确认列表与计数；仍待确认的题目可逐个打开查看。</p>
+          </div>
+        ) : (
+          <div className="dsl-bank-auto-body">
+            <div className="dsl-bank-auto-stage">
+              <h3>已通过 AI 双解校验的题</h3>
+              <p>直接确认并转正，不再额外调用 AI，也不消耗每日 AI 额度。</p>
+            </div>
+            <div className={cx('dsl-bank-auto-stage', !autoConfirmIncludeConflicts && 'is-skipped')}>
+              <h3>冲突题（AI 复核裁决）</h3>
+              <p>AI 复核会消耗每日 AI 额度；只有高置信且通过校验才会写入答案并自动确认，其余继续保留待确认。</p>
+            </div>
+            <label className={cx('dsl-bank-auto-option', autoConfirmBusy && 'is-disabled')}>
+              <input
+                type="checkbox"
+                checked={autoConfirmIncludeConflicts}
+                onChange={event => setAutoConfirmIncludeConflicts(event.target.checked)}
+                disabled={autoConfirmBusy}
+              />
+              <span>
+                <strong>同时 AI 复核冲突题</strong>
+                <small>默认开启；关闭后仅确认已校验题，冲突题保持原样且不调用 AI。</small>
+              </span>
+            </label>
+            <div className="dsl-bank-auto-count">
+              当前标签下待确认：<strong>{pendingTotal ?? '—'} 题</strong>（不随下方搜索、科目、题型筛选变化）
+            </div>
+            <InlineNotice tone="warn" icon="clock">
+              执行可能需要一点时间，请勿重复点击；处理期间按钮与关闭操作会被禁用。只有高置信且通过校验的冲突裁决才会自动确认，其余保留待确认。
+            </InlineNotice>
+            {autoConfirmError ? <InlineNotice tone="error" icon="alert">{autoConfirmError}</InlineNotice> : null}
+          </div>
+        )}
+      </Modal>
 
       {detail ? (
         <QuestionDetailDrawer

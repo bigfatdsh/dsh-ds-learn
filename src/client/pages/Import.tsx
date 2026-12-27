@@ -157,6 +157,7 @@ function engineMeta(engine: ImportPreview['engine']): { label: string; tone: Bad
 
 function answerSourceMeta(source: ImportProposalQuestion['answerSource']): { label: string; tone: BadgeTone; icon: IconName; title: string } | null {
   if (source === 'ai_verified') return { label: 'AI 补答 · 已校验', tone: 'success', icon: 'check', title: '答案缺失，由 AI 在相同原文上下文下两次独立解答，结果一致且通过题型校验。' }
+  if (source === 'ai_adjudicated') return { label: 'AI 复核确认', tone: 'success', icon: 'sparkles', title: 'AI 复核裁决高置信确认，已通过校验并写入答案；可人工编辑。' }
   if (source === 'ai_conflict') return { label: 'AI 补答 · 冲突', tone: 'error', icon: 'alert', title: '两次独立 AI 解答不一致；没有写入答案，不用于自动判分，请人工复核。' }
   if (source === 'material_matched') return { label: '文件答案区 · 已匹配', tone: 'success', icon: 'link', title: '按题号/章节自动匹配同一份文件答案区的条目，并已通过题型格式校验。' }
   if (source === 'knowledge_matched') return { label: '知识库匹配', tone: 'success', icon: 'book', title: '从已有知识库检索并确认是同一道题的答案，附原文出处。' }

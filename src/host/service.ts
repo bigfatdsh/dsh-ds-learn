@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import type {
-  AttemptAnswer, BootstrapPayload, FileInfo, ImportPreview, ImportCommitResult, KnowledgeEdgeInput,
+  AttemptAnswer, AutoConfirmResult, BootstrapPayload, FileInfo, ImportPreview, ImportCommitResult, KnowledgeEdgeInput,
   KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizDraftMeta, QuizResultItem, QuizSubmission, Space, TodayPayload,
   QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
   ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
@@ -32,14 +32,48 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.13.0'
+export const APP_VERSION = '0.14.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
 const ANSWER_BATCH_SIZE = 30
 const MIN_STRUCTURED_SPLIT_CHARS = 600
+const AUTO_CONFIRM_CONFIDENCE = 0.85
+const CONFLICT_REVIEW_BATCH_SIZE = 5
 function typeLabel(t: QuestionType): string {
   return ({ single: '单选', multiple: '多选', true_false: '判断', fill: '填空', numeric: '数值', short: '简答', calculation: '计算', essay: '论述' } as Record<QuestionType, string>)[t]
+}
+
+function answerSpecHasContent(answer: unknown): boolean {
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) return false
+  const spec: any = answer
+  if (Array.isArray(spec.choice)) {
+    if (spec.choice.some((value: unknown) => String(value).trim() !== '')) return true
+  } else if (typeof spec.choice === 'string' && spec.choice.trim() !== '') {
+    return true
+  }
+  if (Array.isArray(spec.accepted) && spec.accepted.some((value: unknown) => String(value).trim() !== '')) return true
+  if (typeof spec.reference === 'string' && spec.reference.trim() !== '') return true
+  return typeof spec.value === 'number' && Number.isFinite(spec.value)
+}
+
+function answerSpecDisplayText(answer: unknown): string {
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) return ''
+  const spec: any = answer
+  if (Array.isArray(spec.choice)) return spec.choice.join('、')
+  if (spec.choice !== undefined && spec.choice !== null) return String(spec.choice)
+  if (Array.isArray(spec.accepted) && spec.accepted.length > 0) return spec.accepted.join('、')
+  if (typeof spec.reference === 'string' && spec.reference.trim()) return spec.reference.trim()
+  if (spec.value !== undefined && spec.value !== null) return `${spec.value}${spec.unit ? ` ${spec.unit}` : ''}`
+  return ''
+}
+
+function isVerifiedAutoConfirmCandidate(question: Question): boolean {
+  if (question.status !== 'needs_review') return false
+  if (question.answerSource !== 'ai_verified' || question.answerStatus !== 'ready') return false
+  const confidence = Number(question.answerConfidence)
+  if (!Number.isFinite(confidence) || confidence < AUTO_CONFIRM_CONFIDENCE) return false
+  return Boolean(String(question.answerText ?? '').trim()) || answerSpecHasContent(question.answer)
 }
 
 function importErrorMessage(error: unknown): string {
@@ -213,6 +247,7 @@ export class LearnService {
   private handoutTasks = new Map<string, Promise<KnowledgeDoc>>()
   private importJobHandles = new Map<string, { promise: Promise<void>; pauseRequested: boolean; cancelRequested: boolean }>()
   private importEnrichmentHandles = new Map<string, Promise<void>>()
+  private questionAutoConfirmHandles = new Map<string, { includeConflicts: boolean; promise: Promise<AutoConfirmResult> }>()
   private sessionOrganizeTasks = new Map<string, Promise<SessionOrganizeResult>>()
 
   constructor(ctx: any, store: LearnStore, dataDir: string, bridge?: WorkspaceBridge) {
@@ -390,6 +425,222 @@ export class LearnService {
     try {
       this.store.recordAudit(spaceId, 'ai.warning', summary.replace(/\s+/g, ' ').slice(0, 400), diff, entity, entityId)
     } catch { /* a diagnostic warning must not replace the original success or failure */ }
+  }
+
+  private autoConfirmQuestions(spaceId: string, includeConflicts: boolean): Promise<AutoConfirmResult> {
+    const running = this.questionAutoConfirmHandles.get(spaceId)
+    if (running) {
+      if (running.includeConflicts === includeConflicts) return running.promise
+      throw new LearnError('AUTO_CONFIRM_BUSY', 'AI 自动确认正在以不同选项运行，请等待完成。')
+    }
+    const pendingBatchIds = new Set<string>()
+    for (const question of this.store.listQuestions(spaceId, { view: 'needs_review', limit: 100000 } as any).items) {
+      const batchId = (question.source as any)?.batchId
+      if (typeof batchId === 'string' && batchId.trim()) pendingBatchIds.add(batchId.trim())
+    }
+    for (const batchId of pendingBatchIds) {
+      if (this.importEnrichmentHandles.has(batchId)) {
+        throw new LearnError('IMPORT_BUSY', '导入 AI 补全正在后台进行，请等待完成后再自动确认。')
+      }
+    }
+    const task = this.autoConfirmQuestionsInner(spaceId, includeConflicts).finally(() => {
+      if (this.questionAutoConfirmHandles.get(spaceId)?.promise === task) this.questionAutoConfirmHandles.delete(spaceId)
+    })
+    this.questionAutoConfirmHandles.set(spaceId, { includeConflicts, promise: task })
+    return task
+  }
+
+  private async autoConfirmQuestionsInner(spaceId: string, includeConflicts: boolean): Promise<AutoConfirmResult> {
+    const messages: string[] = []
+    let failed = 0
+    let confirmedIds: string[] = []
+    const adjudicatedIds: string[] = []
+    const scannedQuestions = this.store.listQuestions(spaceId, { view: 'needs_review', limit: 100000 } as any).items
+    const scanned = scannedQuestions.length
+    const verifiedCandidates = scannedQuestions.filter(isVerifiedAutoConfirmCandidate)
+    if (verifiedCandidates.length > 0) {
+      try {
+        this.store.withTransaction(() => {
+          const ids: string[] = []
+          for (const candidate of verifiedCandidates) {
+            let fresh: Question
+            try { fresh = this.store.getQuestion(spaceId, candidate.id) } catch { continue }
+            if (!isVerifiedAutoConfirmCandidate(fresh)) continue
+            this.store.updateQuestion(spaceId, fresh.id, { status: 'active' })
+            ids.push(fresh.id)
+          }
+          this.store.recordAudit(
+            spaceId, 'question.auto_confirm', `自动确认 ${ids.length} 道高置信 AI 验证题`,
+            { phase: 'verified', confirmedIds: ids, scanned }, 'question', '',
+          )
+          confirmedIds = ids
+        })
+      } catch (error: any) {
+        confirmedIds = []
+        failed += verifiedCandidates.length
+        messages.push(`高置信已验证题自动确认失败：${String(error?.message ?? error).slice(0, 160)}`)
+      }
+    }
+
+    if (includeConflicts) {
+      const conflictQuestions = scannedQuestions.filter(q => q.status === 'needs_review' && q.answerSource === 'ai_conflict')
+      const prepared: Array<{ question: Question; draft: any; batchId: string }> = []
+      let invalidDrafts = 0
+      for (const question of conflictQuestions) {
+        let draft: any = null
+        try { draft = JSON.parse(question.answerDraft ?? '') } catch { draft = null }
+        if (!draft || typeof draft !== 'object' || Array.isArray(draft)) { invalidDrafts += 1; failed += 1; continue }
+        const rawBatchId = (question.source as any)?.batchId
+        const batchId = typeof rawBatchId === 'string' ? rawBatchId.trim() : ''
+        prepared.push({ question, draft, batchId })
+      }
+      if (invalidDrafts > 0) messages.push(`有 ${invalidDrafts} 道冲突题缺少可解析的冲突草稿，未执行 AI 复核。`)
+      const groups = new Map<string, typeof prepared>()
+      for (const entry of prepared) {
+        const group = groups.get(entry.batchId) ?? []
+        group.push(entry)
+        groups.set(entry.batchId, group)
+      }
+      const runId = `auto_confirm_${randomUUID()}`
+      outer: for (const [batchId, entries] of groups) {
+        let sourceName = String((entries[0]?.question.source as any)?.fileName ?? '').trim() || '待确认复核'
+        if (batchId) {
+          try { sourceName = this.store.getImportBatch(spaceId, batchId).sourceName || sourceName } catch { /* use fallback */ }
+        }
+        for (let offset = 0; offset < entries.length; offset += CONFLICT_REVIEW_BATCH_SIZE) {
+          const chunk = entries.slice(offset, offset + CONFLICT_REVIEW_BATCH_SIZE)
+          const items = chunk.map(({ question, draft }) => ({
+            id: question.id, content: question.content, type: question.type, options: question.options,
+            subject: question.subject || undefined, first: draft.first, second: draft.second,
+            judgeReason: typeof draft.judgeReason === 'string' ? draft.judgeReason : undefined,
+          }))
+          let resolutions: any[] = []
+          try {
+            const response = await this.ai.reviewConflictingAnswers({
+              spaceId, items, ...(batchId ? { batchId } : {}), runId, sourceName,
+            })
+            resolutions = Array.isArray(response?.data) ? response.data : []
+          } catch (error: any) {
+            failed += chunk.length
+            messages.push(`AI 复核 ${chunk.length} 道冲突题失败：${importErrorMessage(error).slice(0, 160)}`)
+            if (isAiStopError(error)) break outer
+            continue
+          }
+          const byId = new Map(resolutions.map((item: any) => [String(item?.id ?? ''), item]))
+          for (const { question } of chunk) {
+            const resolution: any = byId.get(question.id)
+            if (!resolution || resolution.resolved !== true) continue
+            const confidence = Number(resolution.confidence)
+            if (!Number.isFinite(confidence) || confidence < AUTO_CONFIRM_CONFIDENCE) continue
+            if (!answerSpecHasContent(resolution.answer)) continue
+            const answerText = String(resolution.answerText ?? '').trim() || answerSpecDisplayText(resolution.answer)
+            if (!answerText) continue
+            let fresh: Question
+            try { fresh = this.store.getQuestion(spaceId, question.id) } catch { continue }
+            if (fresh.status === 'archived' || fresh.status !== 'needs_review' || fresh.updatedAt !== question.updatedAt
+              || fresh.answerSource !== 'ai_conflict') continue
+            try {
+              this.store.withTransaction(() => {
+                this.store.updateQuestion(spaceId, fresh.id, {
+                  answer: resolution.answer,
+                  answerText,
+                  explanation: fresh.explanation?.trim()
+                    ? fresh.explanation
+                    : (String(resolution.explanation ?? '').trim() || String(resolution.reason ?? '').trim()),
+                  answerSource: 'ai_adjudicated',
+                  answerStatus: 'ready',
+                  answerConfidence: Math.round(confidence * 100) / 100,
+                  answerVerifiedAt: nowIso(),
+                  answerReasoning: String(resolution.reason ?? '').trim() || String(resolution.explanation ?? '').trim(),
+                  answerDraft: '',
+                  status: 'active',
+                })
+                this.store.recordAudit(
+                  spaceId, 'question.conflict.adjudicate', `AI 复核采纳冲突题答案：${fresh.content.replace(/\s+/g, ' ').slice(0, 80)}`,
+                  {
+                    questionId: fresh.id, batchId: batchId || undefined, confidence: Math.round(confidence * 100) / 100,
+                    reason: String(resolution.reason ?? '').slice(0, 300),
+                  },
+                  'question', fresh.id,
+                )
+              })
+              adjudicatedIds.push(fresh.id)
+            } catch (error: any) {
+              failed += 1
+              messages.push(`采纳冲突题 ${fresh.id} 的复核答案失败：${String(error?.message ?? error).slice(0, 160)}`)
+            }
+          }
+        }
+      }
+    }
+
+    const involvedBatchIds = new Set<string>()
+    for (const questionId of [...confirmedIds, ...adjudicatedIds]) {
+      try {
+        const question = this.store.getQuestion(spaceId, questionId)
+        const batchId = (question.source as any)?.batchId
+        if (typeof batchId === 'string' && batchId.trim()) involvedBatchIds.add(batchId.trim())
+      } catch { /* question disappeared after confirmation */ }
+    }
+    for (const batchId of involvedBatchIds) {
+      try {
+        const batch = this.store.getImportBatch(spaceId, batchId)
+        if (!batch.enrichment) continue
+        const recomputed = this.recomputeImportEnrichmentStats(spaceId, batchId, batch.enrichment)
+        const enrichment = recomputed.enrichment
+        const activeOwned = this.store.listImportOwnedQuestions(spaceId, batchId).filter(q => q.status !== 'archived')
+        const remainingConflicts = activeOwned.filter(q => q.answerSource === 'ai_conflict').length
+        const remainingTotal = recomputed.remainingClassification + recomputed.remainingAnswers
+          + remainingConflicts + recomputed.remainingSimilar
+        const syncedAt = nowIso()
+        enrichment.updatedAt = syncedAt
+        enrichment.finishedAt = syncedAt
+        enrichment.stage = 'done'
+        if (remainingTotal === 0) {
+          enrichment.state = 'done'
+          enrichment.retryable = false
+          enrichment.error = undefined
+          enrichment.budgetBlocked = false
+          if (enrichment.classification) enrichment.classification.error = undefined
+          if (enrichment.answers) enrichment.answers.error = undefined
+          if (enrichment.similar) enrichment.similar.error = undefined
+          enrichment.message = '自动确认后所有补全项已完成。'
+        } else {
+          enrichment.state = 'partial'
+          enrichment.retryable = true
+          enrichment.error = undefined
+          enrichment.message = `自动确认后仍有 ${remainingTotal} 项待处理（分类缺项 ${recomputed.remainingClassification}、缺答案 ${recomputed.remainingAnswers}、冲突 ${remainingConflicts}、相似题缺口 ${recomputed.remainingSimilar}），可稍后重试。`
+        }
+        this.store.setImportEnrichment(spaceId, batchId, enrichment)
+      } catch (error: any) {
+        if (String(error?.code ?? '') === 'IMPORT_NOT_FOUND') continue
+        messages.push(`刷新导入补全统计失败（${batchId}）：${String(error?.message ?? error).slice(0, 160)}`)
+      }
+    }
+
+    let remainingIds: string[] = []
+    try {
+      remainingIds = this.store.listQuestions(spaceId, { view: 'needs_review', limit: 100000 } as any).items.map(q => q.id)
+    } catch (error: any) {
+      messages.push(`重新读取待确认题失败：${String(error?.message ?? error).slice(0, 160)}`)
+    }
+    const confirmed = confirmedIds.length
+    const adjudicated = adjudicatedIds.length
+    const remaining = remainingIds.length
+    const summary = `自动确认完成：扫描 ${scanned} 道，确认 ${confirmed} 道，复核采纳 ${adjudicated} 道，仍待确认 ${remaining} 道。`
+    messages.push(summary)
+    try {
+      this.store.recordAudit(spaceId, 'question.auto_confirm', summary, {
+        confirmed, adjudicated, failed, remaining, scanned, includeConflicts,
+        confirmedIds: [...confirmedIds], adjudicatedIds: [...adjudicatedIds], remainingIds: [...remainingIds],
+      }, 'question', '')
+    } catch (error: any) {
+      messages.push(`自动确认汇总审计写入失败：${String(error?.message ?? error).slice(0, 160)}`)
+    }
+    return {
+      scanned, confirmed, adjudicated, remaining, failed,
+      confirmedIds: [...confirmedIds], remainingIds: [...remainingIds], messages,
+    }
   }
 
   private async createQuiz(spaceId: string, config: QuizConfig): Promise<Quiz> {
@@ -774,14 +1025,15 @@ export class LearnService {
           q.answer = first.answer.answer
           q.answerText = first.answer.answerText || first.reasoning?.slice(0, 200) || ''
           q.explanation = q.explanation?.trim() ? q.explanation : (first.answer.explanation || first.reasoning || '')
-          q.status = subjective ? 'needs_review' : 'active'
+          const lowConfidenceSubjective = subjective && confidence < 0.85
+          q.status = lowConfidenceSubjective ? 'needs_review' : 'active'
           q.answerSource = 'ai_verified'
           q.answerStatus = 'ready'
           q.answerConfidence = confidence
           q.answerVerifiedAt = nowIso()
           q.answerReasoning = first.reasoning || first.answer.explanation || ''
           delete q.answerDraft
-          q.warning = subjective
+          q.warning = lowConfidenceSubjective
             ? `答案由 AI 两次独立解答一致后补齐（AI 参考答案，置信度 ${Math.round(confidence * 100)}%）；建议人工复核。`
             : undefined
           filled += 1
@@ -985,7 +1237,7 @@ export class LearnService {
 
   private countImportAnswerStates(questions: ImportProposalQuestion[]): { answered: number; conflicts: number; unanswered: number; matchedFile: number; matchedKnowledge: number } {
     return {
-      answered: questions.filter(q => q.answerSource === 'ai_verified').length,
+      answered: questions.filter(q => q.answerSource === 'ai_verified' || q.answerSource === 'ai_adjudicated').length,
       conflicts: questions.filter(q => q.answerSource === 'ai_conflict').length,
       unanswered: questions.filter(q => q.answerSource === 'missing').length,
       matchedFile: questions.filter(q => q.answerSource === 'material_matched').length,
@@ -997,7 +1249,7 @@ export class LearnService {
     const sig = (q: ImportProposalQuestion) => `${q.type ?? ''}|${String(q.content ?? '').replace(/\s+/g, '').toLowerCase()}`
     const old = new Map<string, ImportProposalQuestion>()
     for (const q of prior.questions ?? []) {
-      if (['ai_verified', 'ai_conflict', 'material_matched', 'knowledge_matched'].includes(String(q.answerSource))) old.set(sig(q), q)
+      if (['ai_verified', 'ai_adjudicated', 'ai_conflict', 'material_matched', 'knowledge_matched'].includes(String(q.answerSource))) old.set(sig(q), q)
     }
     for (const q of next.questions) {
       const prev = old.get(sig(q))
@@ -2488,6 +2740,10 @@ export class LearnService {
       if (manual) throw new LearnError('IMPORT_BUSY', 'AI 补全正在后台进行…', { batchId })
       return batch
     }
+    if (this.questionAutoConfirmHandles.has(spaceId)) {
+      if (manual) throw new LearnError('IMPORT_BUSY', 'AI 自动确认正在后台进行，请等待完成后再补全。', { batchId })
+      return batch
+    }
     const originals = this.store.listImportOwnedQuestions(spaceId, batchId).filter(q => q.status !== 'archived')
     if (originals.length === 0 && !batch.enrichment) return batch
     const previous = batch.enrichment
@@ -2550,6 +2806,9 @@ export class LearnService {
     }
     if (this.importEnrichmentHandles.has(batchId)) {
       throw new LearnError('IMPORT_BUSY', 'AI 补全正在后台进行…', { batchId })
+    }
+    if (this.questionAutoConfirmHandles.has(spaceId)) {
+      throw new LearnError('IMPORT_BUSY', 'AI 自动确认正在后台进行，请等待完成后再重试冲突。', { batchId })
     }
     let selectedIds: string[] | undefined
     if (questionIds !== undefined) {
@@ -2630,7 +2889,7 @@ export class LearnService {
       skipped: 0,
     }
     if (classification.failed === 0) classification.error = undefined
-    const filled = fresh.filter(q => q.answerSource === 'ai_verified').length
+    const filled = fresh.filter(q => q.answerSource === 'ai_verified' || q.answerSource === 'ai_adjudicated').length
     const conflicts = fresh.filter(q => q.answerSource === 'ai_conflict').length
     const unresolved = fresh.filter(q => q.answerSource === 'missing').length
     const answers = {
@@ -3141,7 +3400,7 @@ export class LearnService {
               answerConfidence: confidence,
               answerVerifiedAt: nowIso(),
               answerReasoning: first.reasoning || first.answer.explanation || '',
-              status: subjective ? 'needs_review' : 'active',
+              status: subjective && confidence < 0.85 ? 'needs_review' : 'active',
             })
             state.answers!.filled = (state.answers!.filled ?? 0) + 1
           } else {
@@ -3370,6 +3629,10 @@ export class LearnService {
           throw new LearnError('BAD_REQUEST', '候选答案只能是 first 或 second。')
         }
         return this.store.adoptConflictAnswer(spaceId, String(p.id ?? ''), candidate)
+      }
+      case 'questions.autoConfirm': {
+        const spaceId = this.getSpaceId(p)
+        return this.autoConfirmQuestions(spaceId, p.includeConflicts !== false)
       }
       case 'questions.attempt': {
         const spaceId = this.getSpaceId(p)

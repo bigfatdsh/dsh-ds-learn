@@ -315,7 +315,7 @@ test('answer enrichment handles agreement, conflict, unsolvable items and subjec
     assert.match(conflicted.answerDraft, /"second"/)
     assert.equal(unsolvable.answerSource, 'missing')
     assert.equal(subjective.answerSource, 'ai_verified')
-    assert.equal(subjective.status, 'needs_review')
+    assert.equal(subjective.status, 'active')
     assert.equal(subjective.answer.reference, '参考要点')
 
     await h.service.dispatch('imports.enrich', { spaceId: h.space.id, batchId, similarPerQuestion: 0 })
@@ -1233,6 +1233,41 @@ test('a previously archived question is excluded from initial totals and is neve
     assert.equal(fake.calls.classify.length, 0)
     assert.equal(fake.calls.answers.length, 0)
     assert.equal(fake.calls.similar.length, 0)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('subjective enrichment auto-activates only at confidence >= 0.85 and leaves lower confidence for review', async () => {
+  const h = makeHarness()
+  try {
+    const batchId = 'imp_enrich_subjective_confidence'
+    commitDirectly(h, [
+      previewQuestion(h, 'H', { content: '高置信主观题', type: 'short', options: [], subject: '数学', explanation: '已有解析' }),
+      previewQuestion(h, 'L', { content: '低置信主观题', type: 'short', options: [], subject: '数学', explanation: '已有解析' }),
+    ], { batchId })
+    const fake = makeFakeAI({
+      answer: (input) => ({
+        jobId: `answer-${input.passLabel}`,
+        data: input.items.map(item => attempt(input, item, answerSpec('short', 'A'), {
+          confidence: item.content === '高置信主观题' ? 0.9 : 0.82,
+          answerText: '参考要点',
+        })),
+      }),
+    })
+    h.service.ai = fake.ai
+    await h.service.dispatch('imports.enrich', { spaceId: h.space.id, batchId, similarPerQuestion: 0 })
+    const finalBatch = await waitEnrichment(h, batchId)
+    assert.equal(finalBatch.enrichment.state, 'done')
+    const owned = ownedByContent(h, batchId)
+    const high = owned.get('高置信主观题')
+    const low = owned.get('低置信主观题')
+    assert.equal(high.answerSource, 'ai_verified')
+    assert.equal(high.answerConfidence, 0.9)
+    assert.equal(high.status, 'active')
+    assert.equal(low.answerSource, 'ai_verified')
+    assert.equal(low.answerConfidence, 0.82)
+    assert.equal(low.status, 'needs_review')
   } finally {
     h.cleanup()
   }
