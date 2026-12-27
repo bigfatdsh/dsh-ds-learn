@@ -1,6 +1,35 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.17.0）**：当前版本是「测验题型顺序与答题卡分组」（`package.json` / `APP_VERSION` = 0.17.0），离线 **474/474** 通过；新测验按固定题型顺序（single → multiple → true_false → fill → numeric → short → calculation → essay）稳定排序，答题卡按题型分组；旧/进行中测验不改顺序。**本轮只改代码与界面，真实库未写入**：仍约 questions 600 / quizzes 3 / attempts 14 / ai_jobs 456 / pending 0 / missing 0 / conflict 0；`ai.budget` 仍 usedToday 456 / estimatedCost 1.446095；`app.bootstrap` runtime version 0.17.0。v0.16.0 的 `application:"applied"` 历史保留；页面刷新后生效；本文件旧章节保留。
+> **当前状态指引（2026-12-27，v0.18.0）**：当前版本是「会话标签全局管理」（`package.json` / `APP_VERSION` = 0.18.0），离线 **490/490** 通过；新增 `tags.usage` / `tags.rename` / `tags.delete` 与「管理标签」UI（重命名/合并/删除所有内容引用及未提交 import proposals/chunks）。**本轮只做只读 probe，未写真实标签数据**：真实库 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；activeTag=`数学`，tags=`[数学, 政治经济学]`；usage 数学 1 session / 114 questions / 1 doc / 10 nodes / 1 quiz，政治经济学 1 / 454 / 1 / 5 / 3 quizzes。runtime probe version=0.18.0（plugin manager 显示 restart-required，但 runtime 已加载 0.18.0），页面刷新后生效；本文件旧章节保留。
+
+## v0.18.0 — 2026-12-27（会话标签全局管理；`package.json` / `APP_VERSION` = 0.18.0）
+
+**结论先行**：离线 **490/490** 通过；新增全局标签 usage / 重命名合并 / 删除（含未提交 import proposals/chunks 迁移），解决“会话标签无法删除、改会话标签内容不继承”。**本轮仅只读 probe，未写真实标签数据**：真实库 600 题 / 4 quizzes（usage 1+3，可能含用户新做）/ 19 attempts / 459 ai_jobs；activeTag=`数学`，tags=`[数学, 政治经济学]`；runtime probe version=0.18.0。
+
+### 已执行离线证据（2026-12-27 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **490/490** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 29.7s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 490 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，0 次真实 provider 调用）。新增 `test/tag-management.test.mjs`（2：当前 space usage、rename/merge/delete、审计、跨 space 隔离、未提交 import proposals/documentPlan/nodes/import_chunks.analysis 迁移防止旧标签复活）与 `test/client-tag-management.test.mjs`（14：usage 文案、空/同名校验、合并提示、删除二次确认、忙碌锁/ESC/关闭、刷新时序、activeTag 切换、新会话继承/失败 toast、同步 ref lock、无额度耦合）。
+- 后端复审 P1（未提交 import proposal/chunk 旧标签复活）已修并测试；UI 复审 P1（busy 关闭 / 保存竞态 / 新会话静默失败 / 文案）已修。
+
+### 真实只读 probe（2026-12-27，未写入）
+
+- 真实库：user_version=12、integrity ok；600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；本轮未改真实数据。
+- activeTag=`数学`，tags=`[数学, 政治经济学]`；usage 只读核对：数学 1 session / 114 questions / 1 doc / 10 nodes / 1 quiz；政治经济学 1 / 454 / 1 / 5 / 3 quizzes。
+- 方案 A 语义：标签是当前学习区全局范围；`tagSession` 只改会话成员、不迁移内容；内容改名/删除走全局「管理标签」；删除解除关联但保留内容；仅当前 space，标签归属按内容 tags / quiz config 而非 sessionId 所有权。
+- 安装：v0.18.0 已安装（plugin manager 显示 restart-required，但 runtime probe version = 0.18.0）；页面刷新后生效。
+
+### 安装与边界
+
+- 会话标签 Modal 的「管理标签」→ `TagManagerModal` 显示 `N 会话 · N 题 · N 资料 · N 知识点 · N 测验`；重命名/删除均有校验、loading/error/retry/防重、busy 禁止关闭/返回/ESC，成功后 `refreshSpaces` + reload 草稿/usage。
+- chip × 只“从该会话移出”；保存会话标签时若 activeTag 被移除则自动切到新标签/清空；新会话继承最新 activeTag；`saveSessionTags` ref lock + 保存中禁用输入/加标签/建议/保存；新会话 tagSession 失败 toast。
+- 边界：本次未改变真实标签数据；v0.17 及更早历史保留。
 
 ## v0.17.0 — 2026-12-27（测验题型顺序与答题卡分组；`package.json` / `APP_VERSION` = 0.17.0）
 

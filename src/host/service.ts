@@ -37,7 +37,7 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.17.0'
+export const APP_VERSION = '0.18.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -4125,6 +4125,9 @@ export class LearnService {
     switch (method) {
       case 'app.bootstrap': return this.bootstrap()
       case 'tags.select': return { activeTag: this.store.setActiveTag(String(p.tag ?? '')) }
+      case 'tags.usage': return this.store.listTagUsage(this.getSpaceId(p))
+      case 'tags.rename': return this.store.renameTag(this.getSpaceId(p), p.from, p.to)
+      case 'tags.delete': return this.store.deleteTag(this.getSpaceId(p), p.tag)
       case 'sessions.meta': return this.store.listSessionMeta(this.getSpaceId(p))
       case 'sessions.tag': return this.store.tagSession(this.getSpaceId(p), String(p.sessionId ?? ''), p.tags ?? [], p.title)
       case 'sessions.organize': return this.organizeSession({

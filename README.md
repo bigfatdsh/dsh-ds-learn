@@ -3,7 +3,7 @@
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
 - **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.17.0（测验题型顺序与答题卡分组；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费）
+- **当前版本**：0.18.0（标签全局管理、重命名/合并与删除；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费、v0.17 测验题型顺序与答题卡分组）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -11,7 +11,8 @@
 
 | 模块 | 能力 |
 |---|---|
-| 会话与标签 | **会话是学习单元**：所有导师会话进入同一个学习工作区，不再按科目新建工作区。每个会话可打多个标签（数学、高数…）；顶栏按标签聚合范围，多个带同一标签的会话共用题库与知识树（同名知识点合并，题目保留来源会话）。顶栏「会话标签」可管理所有历史/新会话的标签；v0.13.0 起自动整理重试 2 次、幂等去重与失败审计，手动 `sessions.organize` 需显式 text（无 UI 按钮）。 |
+| 会话与标签 | **会话是学习单元**：所有导师会话进入同一个学习工作区，不再按科目新建工作区。每个会话可打多个标签（数学、高数…）；顶栏按标签聚合范围，多个带同一标签的会话共用题库与知识树（同名知识点合并，题目保留来源会话）。顶栏「会话标签」可管理所有历史/新会话的标签；v0.13.0 起自动整理重试 2 次、幂等去重与失败审计，手动 `sessions.organize` 需显式 text（无 UI 按钮）；v0.18.0 起提供「管理标签」（usage / 重命名合并 / 删除，见「标签管理（v0.18.0）」），chip × 仅“从该会话移出”。 |
+| 标签管理（v0.18.0） | 当前学习区全局标签管理：`tags.usage` 返回每个标签的 sessions/questions/docs/nodes/quizzes 引用数；`tags.rename` 事务内迁移并去重（`session_meta.tags`、`questions.tags`、`knowledge_docs.tags`、`nodes.tags`、`quizzes.config.tag`、`settings.activeTag`，并迁移未提交 import proposals/chunks）；`tags.delete` 事务内移除所有引用（quiz config.tag 字段删除、activeTag 清空）；审计 `tag.rename` / `tag.delete`。标签是内容关联，不是 session 所有权。 |
 | 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）；支持归档/恢复与永久删除（作答/测验引用阻断，子变题保留）；v0.12.0 起 file/share/text 来源原题 `ai_generated=0`，AI 相似子题以 `parentQuestionId` 关联原题；v0.14.0 起待确认页支持「AI 一键自动确认」（已校验题免 AI 批量确认 + 可选 AI 复核冲突题，结果 `ai_adjudicated` 显示「AI 复核确认」）。 |
 | 错题库 | 不是题目副本，而是由作答证据派生的视图：答错自动进入，答对可恢复为「已攻克」；红色身份主题；支持待攻克/已攻克筛选与错题小测；v0.15.0 起错误定稿自动归类知识点并显示（见「错题知识点（v0.15.0）」）。 |
 | 错题知识点（v0.15.0） | 错误定稿（客观 code、AI 批改、人工改判、练习）自动入队 `question_knowledge_runs`；后台 worker 用 AI `classifyWrongKnowledge` 提炼高置信知识点，节点/别名统一去重（同 space、NFKC），写 `question_nodes`（origin=ai）；高置信 primary 自动建/复用并关联；改判正确不写入并取消队列；`questions.backfillWrongKnowledge` 可回填；Bank/今日/报告/知识树自动可见。 |
@@ -54,7 +55,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组（只有新创建测验按题型顺序，旧/进行中测验不改顺序；见「测验题型顺序与答题卡分组（v0.17.0）」）。app.bootstrap runtime version 已为 0.17.0（已构建并加载；v0.16.0 的 `application:"applied"` 历史保留），页面刷新后生效。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组；v0.18.0 标签全局管理（顶栏会话标签内「管理标签」可重命名/合并/删除并迁移所有内容引用，见「标签管理（v0.18.0）」）。app.bootstrap runtime version 已为 0.18.0（runtime 已加载 0.18.0；plugin manager 显示 restart-required，但 probe version = 0.18.0），页面刷新后生效。
 
 ### 关键路径（已启用）
 
@@ -271,6 +272,35 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **限制**：题目主区仍显示当前题 Badge + 全局第 N 题；题型顺序固定，缺类自动跳过；共享题型常量在 host/client 两份维护，已由双份测试保持一致（低风险）。
 - **验证**：`tsc --noEmit` exit 0；`node --test` **474/474**；build 成功；`check` 45/45；新增 `test/quiz-type-order.test.mjs`（4）、`test/client-quiz-sheet-types.test.mjs`（3）并更新 `test/v013-backend.test.mjs` 旧 wrongFirst 断言。**真实库本轮未写入**（仍约 600 题 / 3 测验 / 14 attempts / 456 jobs；`ai.budget` 约 usedToday456 / estimatedCost1.446095；`app.bootstrap` runtime version 0.17.0）。
 
+## 标签管理（v0.18.0）
+
+> v0.18.0 解决“会话标签无法删除、改会话标签后内容不继承”：`session_meta.tags` 与内容标签独立，`tagSession` 只更新会话成员；`listAllTags` 还包含 docs / activeTag；没有全局 rename/delete/migrate API，题目/资料也没有 sessionId；新会话继承 activeTag，不会随会话标签自动更新。方案 A 将标签作为**当前学习区全局范围**管理。**本轮只读 probe 真实库，未写标签数据。**
+
+### 后端与数据
+
+- `listTagUsage(spaceId)`：按当前 space 的 `session_meta.tags` ∪ `knowledge_docs.tags` ∪ `activeTag` 汇总，返回每个标签的 sessions/questions/docs/nodes/quizzes 计数，中文排序。
+- `renameTag(spaceId, from, to)`：事务内替换并去重 `session_meta.tags`、`questions.tags`、`knowledge_docs.tags`、`nodes.tags`、`quizzes.config.tag`、`settings.activeTag`；`to` 已存在则合并；审计 `tag.rename`。
+- `deleteTag(spaceId, tag)`：事务内从上述所有引用移除（`quizzes.config.tag` 字段删除）；若 `activeTag` 等于被删标签则清空；审计 `tag.delete`。
+- RPC：`tags.usage` / `tags.rename` / `tags.delete`。
+- 同步迁移当前 space 所有 `import_batches.proposal` 的 questions/nodes/documentPlan/root tags、`import_batches.document_plan.tags` 与 `import_chunks.analysis` 中 tags，避免待提交/暂停预览提交或续跑时旧标签复活；非法 JSON 安全跳过；跨 space 隔离。
+- `tagSession` 语义保持**只改成员**，不自动迁移内容。
+
+### UI
+
+- 顶栏「会话标签」Modal 新增「管理标签」入口；`TagManagerModal` 显示 usage（`N 会话 · N 题 · N 资料 · N 知识点 · N 测验`），支持 inline 重命名（空/同名禁用、目标已存在提示合并）、删除二次确认（不可恢复、内容保留仅解除关联）、loading/error/retry/防重；busy 时禁止关闭/返回/ESC；成功后 `refreshSpaces` + reload 会话草稿/usage。
+- 会话标签 chip × 文案改「从该会话移出」；Modal 说明“重命名会迁移所有引用，删除会移除引用；这里只调整会话归属，已有内容用管理标签”。
+- 保存会话标签后，若当前 activeTag 属于旧标签且被移除 → 自动切到新标签/清空；新对话继承最新 activeTag；`saveSessionTags` 同步 ref lock + 保存中禁用输入/加标签/建议/保存；新会话创建 `tagSession` 失败 toast、读取最新 activeTag。
+
+### 真实 probe 与验证
+
+- 只读真实库：activeTag=`数学`，tags=`[数学, 政治经济学]`；usage：数学 1 session / 114 questions / 1 doc / 10 nodes / 1 quiz；政治经济学 1 / 454 / 1 / 5 / 3 quizzes。当前库 600 题、4 quizzes（usage 1+3，可能含用户新做）、19 attempts、459 ai_jobs；**本轮未改真实数据**。
+- 离线：`tsc --noEmit` exit 0；`node --test` **490/490**；build 成功；`check` 45/45。新增 `test/tag-management.test.mjs`（2：usage/rename/merge/delete/audit/跨 space；未提交 import proposals/chunks 迁移）、`test/client-tag-management.test.mjs`（14）及契约回归；后端复审 P1（未提交 import proposal/chunk 旧标签复活）已修并测试；UI 复审 P1（busy 关闭/保存竞态/新会话静默失败/文案）已修。
+- 安装：v0.18.0 已安装（plugin manager 显示 restart-required，但 runtime probe version=0.18.0），页面刷新后生效。
+
+### 边界
+
+- 会话上移出标签只变更归属，不移动内容；内容改名/删除必须用全局「管理标签」；删除解除标签但保留内容；只对当前 space 操作；标签归属仍按内容 tags / quiz config，不是 sessionId 所有权。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -292,7 +322,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用；v0.16.0 起不再有每日 AI 次数上限，`dailyAiLimit`（含 0）不再关闭/限额 AI；模型不可用时页面如实提示，不回退本地文本识别、不生成假题目。`ai.budget`/设置「今日 AI 花费」只提供今日调用次数与估算人民币花费（按当前模型价格估算，实际账单以服务商为准）。单纯代码判分的客观题仍可正常作答；智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.17.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **474/474** 通过（新增 `test/quiz-type-order.test.mjs`、`test/client-quiz-sheet-types.test.mjs` 并更新旧 wrongFirst 断言）。**v0.17.0 只改代码与桌面/移动答题卡**：真实库本轮未写入（仍约 600 题 / 3 测验 / 14 attempts / 456 jobs；pending 0 / missing 0 / conflict 0；`ai.budget` usedToday456 / estimatedCost1.446095 不变）；`app.bootstrap` runtime version 0.17.0。**v0.16.0 真实原文修复/价格与 v0.15 及更早历史**保留；v0.17.0 已构建并加载（v0.16 的 `application:"applied"` / 0.16.0 历史保留），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.18.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **490/490** 通过（新增 `test/tag-management.test.mjs`、`test/client-tag-management.test.mjs` 及契约回归）。**v0.18.0 真实 probe（只读，未写标签数据）**：activeTag=数学，tags=[数学,政治经济学]；usage 数学 1 session / 114 questions / 1 doc / 10 nodes / 1 quiz，政治经济学 1 / 454 / 1 / 5 / 3 quizzes；真实库 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；**本轮未改真实数据**；runtime probe version=0.18.0（plugin manager 显示 restart-required 但 runtime 已加载），页面刷新后生效。**v0.17 题型顺序与 v0.16 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

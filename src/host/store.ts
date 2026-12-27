@@ -8,6 +8,7 @@ import type {
   KnowledgeNode, KnowledgeNodeInput, MasteryEvidence, MasteryView, NodeDetail, NodeKind, Question, QuestionInput,
   ExplanationDoc, ExplanationResult, QuestionOption, QuestionStats, QuestionType, Quiz, QuizConfig, QuizDraftMeta,
   QuizMode, QuizQuestionView, QuizReport, WrongKnowledgeBackfillResult,
+  TagMutationCounts, TagMutationResult, TagUsage,
   QuizResultItem, QuizSubmission, QuizStatus, ReportPayload, Settings, SourceRef, Space, TodayPayload, WrongState,
   SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeChunk, KnowledgeSearchHit,
 } from '../shared/types.ts'
@@ -209,6 +210,54 @@ function knowledgeInputHash(question: Question): string {
     tags: [...new Set(question.tags.map(tag => String(tag).trim()).filter(Boolean))].sort(),
   }
   return createHash('sha256').update(stableJson(snapshot)).digest('hex')
+}
+
+function replaceTagInList(value: unknown, from: string, to: string): { tags: string[]; changed: boolean } {
+  const tags = normalizeTags(value)
+  if (!tags.includes(from)) return { tags, changed: false }
+  return { tags: normalizeTags(tags.map(tag => tag === from ? to : tag)), changed: true }
+}
+
+function removeTagFromList(value: unknown, tag: string): { tags: string[]; changed: boolean } {
+  const tags = normalizeTags(value)
+  if (!tags.includes(tag)) return { tags, changed: false }
+  return { tags: normalizeTags(tags.filter(item => item !== tag)), changed: true }
+}
+
+function normalizeTagInput(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'object') return ''
+  return normalizeTags([value])[0] ?? ''
+}
+
+function migrateProposalTags(value: unknown, mode: 'rename' | 'delete', from: string, to = ''): {
+  value: any
+  changed: boolean
+} {
+  if (!isRecord(value)) return { value, changed: false }
+  const target: any = value
+  let changed = false
+  const apply = (tags: unknown): string[] | undefined => {
+    const next = mode === 'rename' ? replaceTagInList(tags, from, to) : removeTagFromList(tags, from)
+    if (!next.changed) return undefined
+    changed = true
+    return next.tags
+  }
+  for (const field of ['questions', 'nodes'] as const) {
+    const list = target[field]
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (!isRecord(item)) continue
+      const next = apply(item.tags)
+      if (next !== undefined) item.tags = next
+    }
+  }
+  for (const holder of [target, target.documentPlan]) {
+    if (!isRecord(holder) || !Object.hasOwn(holder, 'tags')) continue
+    const next = apply(holder.tags)
+    if (next !== undefined) holder.tags = next
+  }
+  return { value: target, changed }
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -634,6 +683,144 @@ export class LearnStore {
     const active = this.getActiveTag()
     if (active) out.add(active)
     return [...out].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  }
+
+  listTagUsage(spaceId: string): TagUsage[] {
+    this.getSpace(spaceId)
+    const sessionRows = this.all<Row>('SELECT tags FROM session_meta WHERE space_id=?', spaceId)
+      .map(row => normalizeTags(json<string[]>(row.tags, [])))
+    const questionRows = this.all<Row>('SELECT tags FROM questions WHERE space_id=?', spaceId)
+      .map(row => normalizeTags(json<string[]>(row.tags, [])))
+    const docRows = this.all<Row>('SELECT tags FROM knowledge_docs WHERE space_id=?', spaceId)
+      .map(row => normalizeTags(json<string[]>(row.tags, [])))
+    const nodeRows = this.all<Row>('SELECT tags FROM nodes WHERE space_id=?', spaceId)
+      .map(row => normalizeTags(json<string[]>(row.tags, [])))
+    const quizTags = this.all<Row>('SELECT config FROM quizzes WHERE space_id=?', spaceId)
+      .map(row => {
+        const config = json<Record<string, unknown>>(row.config, {})
+        return typeof config?.tag === 'string' ? normalizeTags([config.tag])[0] ?? '' : ''
+      })
+      .filter(Boolean)
+    const sourceTags = new Set<string>()
+    for (const tags of sessionRows) for (const tag of tags) sourceTags.add(tag)
+    for (const tags of docRows) for (const tag of tags) sourceTags.add(tag)
+    const activeTag = this.getActiveTag()
+    if (activeTag) sourceTags.add(activeTag)
+    return [...sourceTags]
+      .sort((a, b) => a.localeCompare(b, 'zh-CN'))
+      .map(tag => ({
+        tag,
+        sessions: sessionRows.filter(tags => tags.includes(tag)).length,
+        questions: questionRows.filter(tags => tags.includes(tag)).length,
+        docs: docRows.filter(tags => tags.includes(tag)).length,
+        nodes: nodeRows.filter(tags => tags.includes(tag)).length,
+        quizzes: quizTags.filter(item => item === tag).length,
+      }))
+  }
+
+  renameTag(spaceId: string, from: unknown, to: unknown): TagMutationResult {
+    this.getSpace(spaceId)
+    const fromTag = normalizeTagInput(from)
+    const toTag = normalizeTagInput(to)
+    if (!fromTag) throw new LearnError('BAD_REQUEST', '要重命名的标签不能为空。')
+    if (!toTag) throw new LearnError('BAD_REQUEST', '新标签不能为空。')
+    const emptyCounts = (): TagMutationCounts => ({ sessions: 0, questions: 0, docs: 0, nodes: 0, quizzes: 0 })
+    if (fromTag === toTag) {
+      return { ok: true, activeTag: this.getActiveTag(), counts: emptyCounts() }
+    }
+    const counts = emptyCounts()
+    this.tx(() => {
+      const tables: Array<[string, string, keyof TagMutationCounts]> = [
+        ['session_meta', 'session_id', 'sessions'],
+        ['questions', 'id', 'questions'],
+        ['knowledge_docs', 'id', 'docs'],
+        ['nodes', 'id', 'nodes'],
+      ]
+      for (const [table, key, field] of tables) {
+        const rows = this.all<Row>(`SELECT ${key} AS row_id, tags FROM ${table} WHERE space_id=?`, spaceId)
+        for (const row of rows) {
+          const next = replaceTagInList(json(row.tags, []), fromTag, toTag)
+          if (!next.changed) continue
+          this.run(`UPDATE ${table} SET tags=? WHERE ${key}=? AND space_id=?`, JSON.stringify(next.tags), row.row_id, spaceId)
+          counts[field] += 1
+        }
+      }
+      for (const row of this.all<Row>('SELECT id, config FROM quizzes WHERE space_id=?', spaceId)) {
+        const config = json<Record<string, unknown> | null>(row.config, null)
+        if (!config || typeof config !== 'object' || Array.isArray(config)) continue
+        if (String(config.tag ?? '').trim() !== fromTag) continue
+        config.tag = toTag
+        this.run('UPDATE quizzes SET config=? WHERE id=? AND space_id=?', JSON.stringify(config), row.id, spaceId)
+        counts.quizzes += 1
+      }
+      if (this.getActiveTag() === fromTag) this.setActiveTag(toTag)
+      this.migrateImportTagReferences(spaceId, 'rename', fromTag, toTag)
+      this.recordAudit(spaceId, 'tag.rename', `重命名标签「${fromTag}」→「${toTag}」`, {
+        old: fromTag, new: toTag, counts,
+      }, 'tag', toTag)
+    })
+    return { ok: true, counts, activeTag: this.getActiveTag() }
+  }
+
+  deleteTag(spaceId: string, tag: unknown): TagMutationResult {
+    this.getSpace(spaceId)
+    const target = normalizeTagInput(tag)
+    if (!target) throw new LearnError('BAD_REQUEST', '要删除的标签不能为空。')
+    const counts: TagMutationCounts = { sessions: 0, questions: 0, docs: 0, nodes: 0, quizzes: 0 }
+    this.tx(() => {
+      const tables: Array<[string, string, keyof TagMutationCounts]> = [
+        ['session_meta', 'session_id', 'sessions'],
+        ['questions', 'id', 'questions'],
+        ['knowledge_docs', 'id', 'docs'],
+        ['nodes', 'id', 'nodes'],
+      ]
+      for (const [table, key, field] of tables) {
+        const rows = this.all<Row>(`SELECT ${key} AS row_id, tags FROM ${table} WHERE space_id=?`, spaceId)
+        for (const row of rows) {
+          const next = removeTagFromList(json(row.tags, []), target)
+          if (!next.changed) continue
+          this.run(`UPDATE ${table} SET tags=? WHERE ${key}=? AND space_id=?`, JSON.stringify(next.tags), row.row_id, spaceId)
+          counts[field] += 1
+        }
+      }
+      for (const row of this.all<Row>('SELECT id, config FROM quizzes WHERE space_id=?', spaceId)) {
+        const config = json<Record<string, unknown> | null>(row.config, null)
+        if (!config || typeof config !== 'object' || Array.isArray(config)) continue
+        if (String(config.tag ?? '').trim() !== target) continue
+        delete config.tag
+        this.run('UPDATE quizzes SET config=? WHERE id=? AND space_id=?', JSON.stringify(config), row.id, spaceId)
+        counts.quizzes += 1
+      }
+      if (this.getActiveTag() === target) this.setActiveTag('')
+      this.migrateImportTagReferences(spaceId, 'delete', target)
+      this.recordAudit(spaceId, 'tag.delete', `删除标签「${target}」`, { tag: target, counts }, 'tag', target)
+    })
+    return { ok: true, counts, activeTag: this.getActiveTag() }
+  }
+
+  private migrateImportTagReferences(spaceId: string, mode: 'rename' | 'delete', from: string, to = ''): void {
+    const batchColumns = ['proposal', 'document_plan'] as const
+    for (const row of this.all<Row>('SELECT id, proposal, document_plan FROM import_batches WHERE space_id=?', spaceId)) {
+      for (const column of batchColumns) {
+        const parsed = json<Record<string, unknown> | null>(row[column], null)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+        const migrated = migrateProposalTags(parsed, mode, from, to)
+        if (!migrated.changed) continue
+        this.run(`UPDATE import_batches SET ${column}=? WHERE id=? AND space_id=?`, JSON.stringify(migrated.value), row.id, spaceId)
+      }
+    }
+    const chunks = this.all<Row>(
+      `SELECT c.id, c.analysis FROM import_chunks c
+       JOIN import_batches b ON b.id=c.batch_id WHERE b.space_id=?`,
+      spaceId,
+    )
+    for (const row of chunks) {
+      const parsed = json<Record<string, unknown> | null>(row.analysis, null)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      const migrated = migrateProposalTags(parsed, mode, from, to)
+      if (!migrated.changed) continue
+      this.run('UPDATE import_chunks SET analysis=? WHERE id=?', JSON.stringify(migrated.value), row.id)
+    }
   }
 
   sessionIdsForTag(spaceId: string, tag: string): Set<string> {

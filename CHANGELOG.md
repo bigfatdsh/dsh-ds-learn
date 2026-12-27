@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.18.0 — 2026-12-27
+
+会话标签全局管理：顶栏会话标签内新增「管理标签」，可查看 usage、重命名/合并、删除当前学习区所有引用（会话/Docs/题目/知识点/测验/activeTag 与未提交 import previews）；解决“会话标签无法删除、改会话标签内容不继承”。**离线 490/490；本轮只读 probe，未写真实标签数据。**
+
+### 根因与方案
+
+- 根因：`session_meta.tags` 与内容 tags（questions/docs/nodes/quizzes config.tag）独立；`tagSession` 只更新 session_meta；`listAllTags` 还包含 session_meta、docs、activeTag；无全局删除/改名/迁移 API；题目/资料无 sessionId；新会话继承 activeTag，不随改会话标签自动更新。方案 A：标签作为**当前学习区（workspace）全局范围**管理。
+
+### 后端
+
+- `listTagUsage(spaceId)`：按当前 space 的 `session_meta.tags` ∪ `knowledge_docs.tags` ∪ `activeTag` 汇总每个 tag 的 sessions/questions/docs/nodes/quizzes 计数，中文排序。
+- `renameTag(spaceId, from, to)`：事务内替换并去重 `session_meta.tags`、`questions.tags`、`knowledge_docs.tags`、`nodes.tags`、`quizzes.config.tag`、`settings.activeTag`；`to` 已存在则合并；审计 `tag.rename`。
+- `deleteTag(spaceId, tag)`：事务内从上述所有引用移除（`quizzes.config.tag` 字段删除）；`activeTag` 若等于被删标签则清空；审计 `tag.delete`。
+- RPC：`tags.usage` / `tags.rename` / `tags.delete`。
+- 同步迁移当前 space 所有 `import_batches.proposal` 的 questions/nodes/documentPlan/root tags、`import_batches.document_plan.tags` 与 `import_chunks.analysis` 中 tags，避免待提交/暂停预览提交或续跑时旧标签复活；非法 JSON 安全跳过；跨 space 隔离。
+- `tagSession` 语义保持**只改成员**，不自动迁移内容。
+
+### UI
+
+- 顶栏「会话标签」Modal 新增「管理标签」入口；`TagManagerModal` 显示 usage（`N 会话 · N 题 · N 资料 · N 知识点 · N 测验`），支持 inline 重命名（空/同名禁用、目标已存在提示合并）、删除二次确认（不可恢复、内容保留仅解除关联）、loading/error/retry/防重；busy 时禁止关闭/返回/ESC；成功后 `refreshSpaces` + reload 会话草稿/usage。
+- 会话标签 chip × 文案改「从该会话移出」；Modal 说明“重命名会迁移所有引用，删除会移除引用；这里只调整会话归属，已有内容用管理标签”。
+- 保存会话标签后，若当前 activeTag 属于旧标签且被移除 → 自动切到新标签/清空；新对话继承最新 activeTag；`saveSessionTags` 同步 ref lock + 保存中禁用输入/加标签/建议/保存；新会话创建 `tagSession` 失败 toast、读取最新 activeTag。
+
+### 验证
+
+- 已执行：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **490/490** 通过（0 fail/skip/cancel/todo，约 29.7s）；build 成功；check **45/45**。新增 `test/tag-management.test.mjs`（2：usage/rename/merge/delete/audit/跨 space；未提交 import proposals/chunks 迁移）、`test/client-tag-management.test.mjs`（14）及契约回归。
+- 后端复审 P1（未提交 import proposal/chunk 旧标签复活）已修并测试；UI 复审 P1（busy 关闭 / 保存竞态 / 新会话静默失败 / 文案）已修。
+- 真实库只读 probe：activeTag=`数学`，tags=`[数学, 政治经济学]`；usage：数学 1 session / 114 questions / 1 doc / 10 nodes / 1 quiz；政治经济学 1 / 454 / 1 / 5 / 3 quizzes。当前库 600 题 / 4 quizzes（usage 1+3，可能含用户新做）/ 19 attempts / 459 ai_jobs；本轮未改真实数据。
+- 安装：v0.18.0 已安装（plugin manager 显示 restart-required，但 runtime probe version = 0.18.0），页面刷新后生效。
+
+### 已知边界
+
+- 会话上移出标签只变更归属，不移动内容；内容改名/删除必须用全局「管理标签」；删除解除标签但保留内容；只对当前 space 操作；标签归属仍按内容 tags / quiz config，不是 sessionId 所有权。
+
 ## 0.17.0 — 2026-12-27
 
 测验题型顺序与答题卡分组：新创建测验统一按题型顺序稳定排列，答题卡按题型分组并显示组内已答/未答；旧/进行中测验不改顺序。**离线 474/474；真实库本轮未写入。**

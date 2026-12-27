@@ -81,6 +81,9 @@ export const api = {
     rpc('questions.backfillWrongKnowledge', { spaceId, ...(limit ? { limit } : {}) })
   ),
   repairImportSource: (spaceId: string, batchId: string) => rpc('imports.repairSource', { spaceId, batchId }),
+  listTagUsage: (spaceId: string) => rpc('tags.usage', { spaceId }),
+  renameTag: (spaceId: string, from: string, to: string) => rpc('tags.rename', { spaceId, from, to }),
+  deleteTag: (spaceId: string, tag: string) => rpc('tags.delete', { spaceId, tag }),
   attempt: (spaceId: string, input: AttemptInput) => rpc('questions.attempt', { spaceId, input }),
   createQuiz: (spaceId: string, config: QuizConfig) => rpc('quizzes.create', { spaceId, config }),
   getQuiz: (spaceId: string, id: string) => rpc('quizzes.get', { spaceId, id }),

@@ -15,7 +15,7 @@ import { ImportPage } from './pages/Import.tsx'
 import { KnowledgePage } from './pages/Knowledge.tsx'
 import { ReportsPage } from './pages/Reports.tsx'
 import { SettingsPage } from './pages/Settings.tsx'
-import type { SessionMeta } from '../shared/types.ts'
+import type { SessionMeta, TagUsage } from '../shared/types.ts'
 
 // ── transport: DSH's authenticated same-origin fetch bridge ──────────────────
 const transport = async (method: string, params: any): Promise<any> => {
@@ -72,6 +72,43 @@ function sameTagList(a: string[], b: string[]): boolean {
   const set = new Set(a)
   return b.every(tag => set.has(tag))
 }
+
+// TAG_MANAGEMENT_HELPERS_START
+function tagUsageSummary(usage: TagUsage): string {
+  const count = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.trunc(value))
+    : 0
+  return `${count(usage.sessions)} 个会话 · ${count(usage.questions)} 道题 · ${count(usage.docs)} 份资料 · ${count(usage.nodes)} 个知识点 · ${count(usage.quizzes)} 场测验`
+}
+
+function tagRenameDraftError(from: string, draft: string): string | null {
+  const original = from.trim()
+  const next = draft.trim()
+  if (!next) return '请输入新的标签名。'
+  if (next === original) return '新标签名不能与原标签相同。'
+  return null
+}
+
+function tagRenameWillMerge(existingTags: string[], from: string, draft: string): boolean {
+  const original = from.trim()
+  const next = draft.trim()
+  return Boolean(next && next !== original && existingTags.some(tag => tag === next))
+}
+
+function nextActiveTagAfterSessionTagChange(activeTag: string, previousTags: string[], nextTags: string[]): string | null {
+  const current = activeTag.trim()
+  if (!current || !previousTags.includes(current) || nextTags.includes(current)) return null
+  return nextTags.map(tag => tag.trim()).filter(Boolean)[0] ?? ''
+}
+
+function tagMutationErrorText(error: unknown, fallback: string): string {
+  if (error && typeof error === 'object' && 'message' in error) {
+    const message = String((error as { message?: unknown }).message ?? '').trim()
+    if (message) return message
+  }
+  return fallback
+}
+// TAG_MANAGEMENT_HELPERS_END
 function sessionTimeValue(value: unknown): number {
   if (typeof value === 'number' && Number.isFinite(value)) return value
   const parsed = Date.parse(String(value ?? ''))
@@ -197,18 +234,383 @@ class PageBoundary extends React.Component<{ children: React.ReactNode; resetKey
   }
 }
 
+function TagManagerModal({ open, spaceId, activeTag, onClose, onBack, onTagsChanged }: {
+  open: boolean
+  spaceId: string
+  activeTag: string
+  onClose: () => void
+  onBack?: () => void
+  onTagsChanged?: () => Promise<void> | void
+}) {
+  const dsl = useDsl()
+  const dslRef = React.useRef(dsl)
+  dslRef.current = dsl
+  const onTagsChangedRef = React.useRef(onTagsChanged)
+  onTagsChangedRef.current = onTagsChanged
+  const [usage, setUsage] = React.useState<TagUsage[] | null>(null)
+  const [loading, setLoading] = React.useState(true)
+  const [refreshing, setRefreshing] = React.useState(false)
+  const [loadError, setLoadError] = React.useState<string | null>(null)
+  const [renameTag, setRenameTag] = React.useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = React.useState('')
+  const [deleteTag, setDeleteTag] = React.useState<string | null>(null)
+  const [busyAction, setBusyAction] = React.useState<{ mode: 'rename' | 'delete'; tag: string } | null>(null)
+  const [actionError, setActionError] = React.useState<{ mode: 'rename' | 'delete'; tag: string; message: string } | null>(null)
+  const mountedRef = React.useRef(true)
+  const loadSeqRef = React.useRef(0)
+  const mutationLockRef = React.useRef(false)
+
+  React.useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      loadSeqRef.current += 1
+    }
+  }, [])
+
+  const loadUsage = React.useCallback(async (quiet = false) => {
+    const seq = ++loadSeqRef.current
+    if (quiet) setRefreshing(true)
+    else setLoading(true)
+    setLoadError(null)
+    try {
+      const next = await api.listTagUsage(spaceId)
+      if (!mountedRef.current || seq !== loadSeqRef.current) return
+      setUsage(Array.isArray(next) ? next : [])
+    } catch (error: any) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return
+      setLoadError(tagMutationErrorText(error, '读取标签用量失败，请重试。'))
+      if (!quiet) setUsage(null)
+    } finally {
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoading(false)
+        setRefreshing(false)
+      }
+    }
+  }, [spaceId])
+
+  React.useEffect(() => {
+    setUsage(null)
+    setRenameTag(null)
+    setDeleteTag(null)
+    setActionError(null)
+    setLoadError(null)
+    void loadUsage()
+  }, [loadUsage])
+
+  const afterTagMutation = async () => {
+    await dslRef.current.refreshSpaces()
+    await onTagsChangedRef.current?.()
+    await loadUsage(true)
+  }
+
+  const startRename = (tag: string) => {
+    if (mutationLockRef.current) return
+    setRenameTag(tag)
+    setRenameDraft(tag)
+    setDeleteTag(null)
+    setActionError(null)
+  }
+
+  const cancelRename = () => {
+    if (mutationLockRef.current) return
+    setRenameTag(null)
+    setRenameDraft('')
+    setActionError(null)
+  }
+
+  const submitRename = async (tag: string) => {
+    if (mutationLockRef.current) return
+    const validation = tagRenameDraftError(tag, renameDraft)
+    if (validation) return
+    const to = renameDraft.trim()
+    mutationLockRef.current = true
+    setBusyAction({ mode: 'rename', tag })
+    setActionError(null)
+    try {
+      await api.renameTag(spaceId, tag, to)
+      if (mountedRef.current) {
+        setRenameTag(null)
+        setRenameDraft('')
+        setDeleteTag(null)
+      }
+      dslRef.current.toast(`已重命名标签「${tag}」为「${to}」。`, 'success')
+      await afterTagMutation()
+    } catch (error: any) {
+      if (!mountedRef.current) return
+      setActionError({
+        mode: 'rename',
+        tag,
+        message: tagMutationErrorText(error, '重命名标签失败，请重试。'),
+      })
+    } finally {
+      mutationLockRef.current = false
+      if (mountedRef.current) setBusyAction(null)
+    }
+  }
+
+  const startDelete = (tag: string) => {
+    if (mutationLockRef.current) return
+    setDeleteTag(tag)
+    setRenameTag(null)
+    setRenameDraft('')
+    setActionError(null)
+  }
+
+  const cancelDelete = () => {
+    if (mutationLockRef.current) return
+    setDeleteTag(null)
+    setActionError(null)
+  }
+
+  const submitDelete = async (tag: string) => {
+    if (mutationLockRef.current) return
+    mutationLockRef.current = true
+    setBusyAction({ mode: 'delete', tag })
+    setActionError(null)
+    try {
+      await api.deleteTag(spaceId, tag)
+      if (mountedRef.current) {
+        setDeleteTag(null)
+        setRenameTag(null)
+      }
+      dslRef.current.toast(`已删除标签「${tag}」，相关内容已从该标签移出。`, 'success')
+      await afterTagMutation()
+    } catch (error: any) {
+      if (!mountedRef.current) return
+      setActionError({
+        mode: 'delete',
+        tag,
+        message: tagMutationErrorText(error, '删除标签失败，请重试。'),
+      })
+    } finally {
+      mutationLockRef.current = false
+      if (mountedRef.current) setBusyAction(null)
+    }
+  }
+
+  const busy = busyAction !== null
+
+  const requestClose = () => {
+    if (busy || mutationLockRef.current) return
+    onClose()
+  }
+
+  const requestBack = () => {
+    if (busy || mutationLockRef.current) return
+    onBack?.()
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={requestClose}
+      title="管理标签"
+      icon="settings"
+      size="lg"
+      description="重命名会迁移所有引用；删除会从所有内容/会话移除该标签，删除后不可恢复。"
+      footer={(
+        <>
+          {onBack ? <Button variant="secondary" disabled={busy} onClick={requestBack}>返回会话标签</Button> : null}
+          <Button variant="secondary" disabled={busy} onClick={requestClose}>关闭</Button>
+        </>
+      )}
+    >
+      <div className="dsl-tag-manager" aria-busy={loading || refreshing || busy || undefined}>
+        <div className="dsl-tag-manager-toolbar">
+          <div className="dsl-tag-manager-toolbar-text">
+            <span className="dsl-tag-manager-count">共 {usage?.length ?? 0} 个标签</span>
+            <span className="dsl-tag-manager-current">当前学习范围：{activeTag || '全部'}</span>
+          </div>
+          <div className="dsl-tag-manager-toolbar-actions">
+            {refreshing ? <span className="dsl-tag-manager-refreshing" role="status">正在刷新标签…</span> : null}
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="refresh"
+              loading={loading || refreshing}
+              disabled={loading || refreshing || busy}
+              onClick={() => void loadUsage(true)}
+            >
+              刷新
+            </Button>
+          </div>
+        </div>
+
+        {loadError ? (
+          <div className="dsl-tag-manager-error" role="alert">
+            <span>{loadError}</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="refresh"
+              loading={loading || refreshing}
+              onClick={() => void loadUsage(usage !== null)}
+            >
+              重试
+            </Button>
+          </div>
+        ) : null}
+
+        {loading && usage === null ? (
+          <div className="dsl-tag-manager-loading" role="status">正在读取标签用量…</div>
+        ) : usage && usage.length === 0 ? (
+          <div className="dsl-empty-quiet">还没有可管理的标签。可以先在会话里添加标签，再回来重命名或删除。</div>
+        ) : usage ? (
+          <div className="dsl-tag-manager-list" aria-busy={refreshing || undefined}>
+            {usage.map(entry => {
+              const editingRename = renameTag === entry.tag
+              const confirmingDelete = deleteTag === entry.tag
+              const validation = editingRename ? tagRenameDraftError(entry.tag, renameDraft) : null
+              const mergeRename = editingRename && tagRenameWillMerge(usage.map(item => item.tag), entry.tag, renameDraft)
+              const rowError = actionError && actionError.tag === entry.tag ? actionError : null
+              return (
+                <div key={entry.tag} className="dsl-tag-manager-row">
+                  <div className="dsl-tag-manager-row-top">
+                    <div className="dsl-tag-manager-row-main">
+                      <div className="dsl-tag-manager-tag">{entry.tag}</div>
+                      <div className="dsl-tag-manager-usage">{tagUsageSummary(entry)}</div>
+                    </div>
+                    {!editingRename && !confirmingDelete ? (
+                      <div className="dsl-tag-manager-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon="edit"
+                          disabled={busy || refreshing}
+                          aria-label={`重命名标签 ${entry.tag}`}
+                          onClick={() => startRename(entry.tag)}
+                        >
+                          重命名
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon="trash"
+                          disabled={busy || refreshing}
+                          aria-label={`删除标签 ${entry.tag}`}
+                          onClick={() => startDelete(entry.tag)}
+                        >
+                          删除
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {editingRename ? (
+                    <div className="dsl-tag-rename-editor">
+                      <div className="dsl-tag-rename-editor-row">
+                        <input
+                          className="dsl-input"
+                          aria-label={`重命名标签 ${entry.tag}`}
+                          value={renameDraft}
+                          autoFocus
+                          disabled={busy}
+                          onChange={event => {
+                            setRenameDraft(event.target.value)
+                            if (actionError?.mode === 'rename' && actionError.tag === entry.tag) setActionError(null)
+                          }}
+                          onKeyDown={event => {
+                            if (event.nativeEvent.isComposing || event.keyCode === 229) return
+                            if (event.key === 'Enter') {
+                              event.preventDefault()
+                              if (!validation && !busy) void submitRename(entry.tag)
+                            }
+                          }}
+                        />
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon="check"
+                          loading={busyAction?.mode === 'rename' && busyAction.tag === entry.tag}
+                          disabled={Boolean(validation) || busy}
+                          onClick={() => void submitRename(entry.tag)}
+                        >
+                          确认重命名
+                        </Button>
+                        <Button size="sm" variant="secondary" onClick={cancelRename} disabled={busy}>取消</Button>
+                      </div>
+                      {validation ? <div className="dsl-tag-rename-error">{validation}</div> : null}
+                      {mergeRename ? <div className="dsl-tag-rename-merge" role="status">将与已有标签合并</div> : null}
+                      {rowError?.mode === 'rename' ? (
+                        <div className="dsl-tag-manager-inline-error" role="alert">
+                          <span>{rowError.message}</span>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon="refresh"
+                            disabled={busy || Boolean(validation)}
+                            onClick={() => void submitRename(entry.tag)}
+                          >
+                            重试
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {confirmingDelete ? (
+                    <div className="dsl-tag-delete-confirm" role="alertdialog" aria-label={`确认删除标签 ${entry.tag}`}>
+                      <p className="dsl-tag-delete-confirm-copy">
+                        确定删除标签「{entry.tag}」吗？将影响：{tagUsageSummary(entry)}。
+                      </p>
+                      <p className="dsl-tag-delete-warning">
+                        此操作不可恢复；相关内容会从该标签移除（题目、资料等内容本身会保留，仅解除标签关联）。
+                      </p>
+                      <div className="dsl-tag-delete-actions">
+                        <Button size="sm" variant="secondary" onClick={cancelDelete} disabled={busy}>取消</Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          icon="trash"
+                          autoFocus
+                          loading={busyAction?.mode === 'delete' && busyAction.tag === entry.tag}
+                          disabled={busy}
+                          onClick={() => void submitDelete(entry.tag)}
+                        >
+                          确认删除
+                        </Button>
+                      </div>
+                      {rowError?.mode === 'delete' ? (
+                        <div className="dsl-tag-manager-inline-error" role="alert">
+                          <span>{rowError.message}</span>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon="refresh"
+                            disabled={busy}
+                            onClick={() => void submitDelete(entry.tag)}
+                          >
+                            重试
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })}
+          </div>
+        ) : null}
+      </div>
+    </Modal>
+  )
+}
+
 function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
   const dsl = useDsl()
   const view = dsl.view
   const dslRef = React.useRef(dsl)
   dslRef.current = dsl
   const chatSessionIdRef = React.useRef<string | null>(null)
+  const savingTagLockRef = React.useRef<string | null>(null)
   const creatingRef = React.useRef(false)
   const generationRef = React.useRef(0)
   const mountedRef = React.useRef(true)
   const [creatingChat, setCreatingChat] = React.useState(false)
   const [moreOpen, setMoreOpen] = React.useState(false)
   const [sessionManagerOpen, setSessionManagerOpen] = React.useState(false)
+  const [sessionManagerView, setSessionManagerView] = React.useState<'sessions' | 'tags'>('sessions')
   const [managerSessions, setManagerSessions] = React.useState<any[]>([])
   const [sessionMetaMap, setSessionMetaMap] = React.useState<Record<string, SessionMeta>>({})
   const [tagDrafts, setTagDrafts] = React.useState<Record<string, string>>({})
@@ -256,12 +658,13 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
     return rows
   }, [sessionsService, workspacesService])
 
-  const openSessionManager = React.useCallback(async () => {
-    setSessionManagerOpen(true)
+  const reloadSessionManagerData = React.useCallback(async () => {
     const rows = buildManagerSessions()
     setManagerSessions(rows)
+    const spaceId = dslRef.current.activeSpace.id
     try {
-      const metas = await api.listSessionMeta(dslRef.current.activeSpace.id)
+      const metas = await api.listSessionMeta(spaceId)
+      if (!mountedRef.current || dslRef.current.activeSpace.id !== spaceId) return
       const map: Record<string, SessionMeta> = {}
       for (const m of metas) map[m.sessionId] = m
       setSessionMetaMap(map)
@@ -269,28 +672,44 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
       for (const row of rows) drafts[row.id] = (map[row.id]?.tags ?? []).join('，')
       setTagDrafts(drafts)
     } catch (error: any) {
+      if (!mountedRef.current || dslRef.current.activeSpace.id !== spaceId) return
       dslRef.current.toast(error?.message ?? '读取会话标签失败。', 'error')
     }
   }, [buildManagerSessions])
 
+  const openSessionManager = React.useCallback(async () => {
+    setSessionManagerView('sessions')
+    setSessionManagerOpen(true)
+    await reloadSessionManagerData()
+  }, [reloadSessionManagerData])
+
   const saveSessionTags = React.useCallback(async (row: any) => {
     const id = String(row.id ?? '')
-    if (!id || savingTagId) return
+    if (!id || savingTagId || savingTagLockRef.current) return
+    savingTagLockRef.current = id
     const tags = parseTagDraft(tagDrafts[id])
     const title = sessionDisplayName(row, sessionMetaMap[id])
+    const previousTags = sessionMetaMap[id]?.tags ?? []
+    const activeBefore = dslRef.current.activeTag
     setSavingTagId(id)
     try {
       const meta = await api.tagSession(dslRef.current.activeSpace.id, id, tags, title)
+      const nextActive = nextActiveTagAfterSessionTagChange(activeBefore, previousTags, meta.tags ?? [])
       setSessionMetaMap(prev => ({ ...prev, [id]: meta }))
       setTagDrafts(prev => ({ ...prev, [id]: meta.tags.join('，') }))
+      if (nextActive !== null) await dslRef.current.selectTag(nextActive)
       await dslRef.current.refreshSpaces()
+      setManagerSessions(buildManagerSessions())
       dslRef.current.toast('会话标签已保存，题库与知识树会按标签聚合。', 'success')
     } catch (error: any) {
       dslRef.current.toast(error?.message ?? '保存会话标签失败。', 'error')
     } finally {
-      setSavingTagId('')
+      if (savingTagLockRef.current === id) {
+        savingTagLockRef.current = null
+        setSavingTagId('')
+      }
     }
-  }, [savingTagId, tagDrafts, sessionMetaMap])
+  }, [savingTagId, tagDrafts, sessionMetaMap, buildManagerSessions])
 
   React.useEffect(() => {
     mountedRef.current = true
@@ -368,9 +787,18 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
         chatSessionIdRef.current = target
         rememberTutorSession(activeAtStart, target)
         markTutorSession(target)
-        const tags = intent.tags && intent.tags.length > 0 ? [...new Set(intent.tags)] : (cur.activeTag ? [cur.activeTag] : [])
+        const latestActiveTag = dslRef.current.activeTag
+        const tags = intent.tags && intent.tags.length > 0
+          ? [...new Set(intent.tags)]
+          : (latestActiveTag ? [latestActiveTag] : [])
         const title = `${tags[0] || '学习'} · 导师对话 ${new Date().toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })}`
-        void api.tagSession(activeAtStart, target, tags, title).catch(() => { /* tagging is best-effort; session still opens */ })
+        void api.tagSession(activeAtStart, target, tags, title).catch((error: any) => {
+          if (!mountedRef.current) return
+          const message = error?.message
+            ? `新会话标签继承失败：${error.message}`
+            : '新会话标签继承失败，可在「会话标签」中手动添加。'
+          dslRef.current.toast(message, 'error')
+        })
         uiWorkspace.openSession(target)
         try {
           const remote = ctx.get?.('remote') ?? ctx.remote
@@ -545,9 +973,28 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
         </div>
       </Modal>
 
-      <Modal open={sessionManagerOpen} onClose={() => setSessionManagerOpen(false)} title="会话标签" icon="book" size="md"
-        description="会话是学习单元。给会话打上标签（例如：数学、高数），多个会话的题目、错题和知识树会在同一标签视图下聚合。">
+      {sessionManagerOpen && sessionManagerView === 'tags' ? (
+        <TagManagerModal
+          open
+          spaceId={dsl.activeSpace.id}
+          activeTag={dsl.activeTag}
+          onBack={() => setSessionManagerView('sessions')}
+          onClose={() => { setSessionManagerOpen(false); setSessionManagerView('sessions') }}
+          onTagsChanged={reloadSessionManagerData}
+        />
+      ) : null}
+
+      {sessionManagerOpen && sessionManagerView === 'sessions' ? (
+      <Modal open onClose={() => setSessionManagerOpen(false)} title="会话标签" icon="book" size="md"
+        description="会话是学习单元。给会话打上标签（例如：数学、高数），多个会话的题目、错题和知识树会在同一标签视图下聚合。这里只调整会话归属；新建题目/资料请用当前范围；已有内容改名/删除用『管理标签』，会迁移所有引用。">
         <div className="dsl-col">
+          <div className="dsl-session-manager-entry">
+            <div className="dsl-session-manager-entry-main">
+              <div className="dsl-session-manager-entry-title">重命名或删除已有标签</div>
+              <div className="dsl-session-manager-entry-desc">重命名会迁移所有引用；删除会从所有内容/会话移除该标签。</div>
+            </div>
+            <Button variant="secondary" size="sm" icon="settings" onClick={() => setSessionManagerView('tags')}>管理标签</Button>
+          </div>
           <div className="dsl-notice dsl-notice--info"><Icon name="info" size={16} /><div>一个会话可添加多个标签：点下方已有标签快速添加，或在输入框里输入后保存。保存后可在顶栏「学习范围」选择标签查看聚合题库与知识树；不选标签时显示全部。新对话会自动继承当前学习范围作为标签。</div></div>
           {managerSessions.length === 0 ? (
             <div className="dsl-empty-quiet">还没有可标记的导师会话。点击「新对话」或「AI 导师」开始一个会话后，再回来打标签。</div>
@@ -564,6 +1011,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
                 const knownTags = [...new Set([...dsl.tags, ...Object.values(sessionMetaMap).flatMap(item => item.tags)])]
                   .filter(tag => !currentTags.includes(tag)).slice(0, 8)
                 const addTag = (tag: string) => {
+                  if (savingTagId === id) return
                   setTagDrafts(prev => {
                     const next = parseTagDraft(prev[id])
                     if (!next.includes(tag)) next.push(tag)
@@ -571,6 +1019,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
                   })
                 }
                 const removeTag = (tag: string) => {
+                  if (savingTagId === id) return
                   setTagDrafts(prev => ({ ...prev, [id]: parseTagDraft(prev[id]).filter(item => item !== tag).join('，') }))
                 }
                 return (
@@ -586,7 +1035,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
                       {currentTags.length > 0 ? currentTags.map(tag => (
                         <span key={tag} className="dsl-session-tag-chip">
                           <span>{tag}</span>
-                          <button type="button" aria-label={`移除标签 ${tag}`} title={`移除标签 ${tag}`} onClick={() => removeTag(tag)} disabled={savingTagId === id}>
+                          <button type="button" aria-label={`从该会话移出 ${tag}`} title={`从该会话移出 ${tag}`} onClick={() => removeTag(tag)} disabled={savingTagId === id}>
                             <Icon name="close" size={11} />
                           </button>
                         </span>
@@ -594,6 +1043,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
                     </div>
                     <div className="dsl-session-row-edit">
                       <input className="dsl-input" aria-label={`添加 ${title} 的标签`} placeholder="添加标签，如：数学，高数（多个用逗号分隔）"
+                        disabled={savingTagId === id}
                         value={tagDrafts[id] ?? ''} onChange={e => setTagDrafts(prev => ({ ...prev, [id]: e.target.value }))}
                         onKeyDown={event => {
                           if (event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -602,7 +1052,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
                             if (dirty && !savingTagId) void saveSessionTags(row)
                           }
                         }} />
-                      <Button size="sm" variant={dirty ? 'primary' : 'secondary'} loading={savingTagId === id} disabled={!dirty || (!!savingTagId && savingTagId !== id)}
+                      <Button size="sm" variant={dirty ? 'primary' : 'secondary'} loading={savingTagId === id} disabled={!dirty || !!savingTagId}
                         onClick={() => void saveSessionTags(row)}>保存</Button>
                     </div>
                     {knownTags.length > 0 ? (
@@ -621,6 +1071,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
           )}
         </div>
       </Modal>
+      ) : null}
 
       <div className="dsl-toasts" aria-live="polite" aria-atomic="false">
         {dsl.toasts.map(t => (
@@ -756,4 +1207,10 @@ function LearnRoot({ ctx }: { ctx: any }): React.ReactElement {
 }
 
 // We export these for contract tests and the host docs.
-export const __test = { transport }
+export const __test = {
+  transport,
+  tagUsageSummary,
+  tagRenameDraftError,
+  nextActiveTagAfterSessionTagChange,
+  tagMutationErrorText,
+}

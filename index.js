@@ -58039,6 +58039,47 @@ function knowledgeInputHash(question) {
   };
   return createHash("sha256").update(stableJson(snapshot)).digest("hex");
 }
+function replaceTagInList(value, from, to2) {
+  const tags = normalizeTags(value);
+  if (!tags.includes(from)) return { tags, changed: false };
+  return { tags: normalizeTags(tags.map((tag) => tag === from ? to2 : tag)), changed: true };
+}
+function removeTagFromList(value, tag) {
+  const tags = normalizeTags(value);
+  if (!tags.includes(tag)) return { tags, changed: false };
+  return { tags: normalizeTags(tags.filter((item) => item !== tag)), changed: true };
+}
+function normalizeTagInput(value) {
+  if (value === null || value === void 0) return "";
+  if (typeof value === "object") return "";
+  return normalizeTags([value])[0] ?? "";
+}
+function migrateProposalTags(value, mode, from, to2 = "") {
+  if (!isRecord(value)) return { value, changed: false };
+  const target = value;
+  let changed = false;
+  const apply2 = (tags) => {
+    const next = mode === "rename" ? replaceTagInList(tags, from, to2) : removeTagFromList(tags, from);
+    if (!next.changed) return void 0;
+    changed = true;
+    return next.tags;
+  };
+  for (const field of ["questions", "nodes"]) {
+    const list = target[field];
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!isRecord(item)) continue;
+      const next = apply2(item.tags);
+      if (next !== void 0) item.tags = next;
+    }
+  }
+  for (const holder of [target, target.documentPlan]) {
+    if (!isRecord(holder) || !Object.hasOwn(holder, "tags")) continue;
+    const next = apply2(holder.tags);
+    if (next !== void 0) holder.tags = next;
+  }
+  return { value: target, changed };
+}
 function finiteNumber(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : void 0;
 }
@@ -58369,6 +58410,134 @@ var LearnStore = class {
     const active = this.getActiveTag();
     if (active) out.add(active);
     return [...out].sort((a2, b2) => a2.localeCompare(b2, "zh-CN"));
+  }
+  listTagUsage(spaceId) {
+    this.getSpace(spaceId);
+    const sessionRows = this.all("SELECT tags FROM session_meta WHERE space_id=?", spaceId).map((row) => normalizeTags(json(row.tags, [])));
+    const questionRows = this.all("SELECT tags FROM questions WHERE space_id=?", spaceId).map((row) => normalizeTags(json(row.tags, [])));
+    const docRows = this.all("SELECT tags FROM knowledge_docs WHERE space_id=?", spaceId).map((row) => normalizeTags(json(row.tags, [])));
+    const nodeRows = this.all("SELECT tags FROM nodes WHERE space_id=?", spaceId).map((row) => normalizeTags(json(row.tags, [])));
+    const quizTags = this.all("SELECT config FROM quizzes WHERE space_id=?", spaceId).map((row) => {
+      const config = json(row.config, {});
+      return typeof config?.tag === "string" ? normalizeTags([config.tag])[0] ?? "" : "";
+    }).filter(Boolean);
+    const sourceTags = /* @__PURE__ */ new Set();
+    for (const tags of sessionRows) for (const tag of tags) sourceTags.add(tag);
+    for (const tags of docRows) for (const tag of tags) sourceTags.add(tag);
+    const activeTag = this.getActiveTag();
+    if (activeTag) sourceTags.add(activeTag);
+    return [...sourceTags].sort((a2, b2) => a2.localeCompare(b2, "zh-CN")).map((tag) => ({
+      tag,
+      sessions: sessionRows.filter((tags) => tags.includes(tag)).length,
+      questions: questionRows.filter((tags) => tags.includes(tag)).length,
+      docs: docRows.filter((tags) => tags.includes(tag)).length,
+      nodes: nodeRows.filter((tags) => tags.includes(tag)).length,
+      quizzes: quizTags.filter((item) => item === tag).length
+    }));
+  }
+  renameTag(spaceId, from, to2) {
+    this.getSpace(spaceId);
+    const fromTag = normalizeTagInput(from);
+    const toTag = normalizeTagInput(to2);
+    if (!fromTag) throw new LearnError("BAD_REQUEST", "\u8981\u91CD\u547D\u540D\u7684\u6807\u7B7E\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    if (!toTag) throw new LearnError("BAD_REQUEST", "\u65B0\u6807\u7B7E\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    const emptyCounts = () => ({ sessions: 0, questions: 0, docs: 0, nodes: 0, quizzes: 0 });
+    if (fromTag === toTag) {
+      return { ok: true, activeTag: this.getActiveTag(), counts: emptyCounts() };
+    }
+    const counts = emptyCounts();
+    this.tx(() => {
+      const tables = [
+        ["session_meta", "session_id", "sessions"],
+        ["questions", "id", "questions"],
+        ["knowledge_docs", "id", "docs"],
+        ["nodes", "id", "nodes"]
+      ];
+      for (const [table, key, field] of tables) {
+        const rows = this.all(`SELECT ${key} AS row_id, tags FROM ${table} WHERE space_id=?`, spaceId);
+        for (const row of rows) {
+          const next = replaceTagInList(json(row.tags, []), fromTag, toTag);
+          if (!next.changed) continue;
+          this.run(`UPDATE ${table} SET tags=? WHERE ${key}=? AND space_id=?`, JSON.stringify(next.tags), row.row_id, spaceId);
+          counts[field] += 1;
+        }
+      }
+      for (const row of this.all("SELECT id, config FROM quizzes WHERE space_id=?", spaceId)) {
+        const config = json(row.config, null);
+        if (!config || typeof config !== "object" || Array.isArray(config)) continue;
+        if (String(config.tag ?? "").trim() !== fromTag) continue;
+        config.tag = toTag;
+        this.run("UPDATE quizzes SET config=? WHERE id=? AND space_id=?", JSON.stringify(config), row.id, spaceId);
+        counts.quizzes += 1;
+      }
+      if (this.getActiveTag() === fromTag) this.setActiveTag(toTag);
+      this.migrateImportTagReferences(spaceId, "rename", fromTag, toTag);
+      this.recordAudit(spaceId, "tag.rename", `\u91CD\u547D\u540D\u6807\u7B7E\u300C${fromTag}\u300D\u2192\u300C${toTag}\u300D`, {
+        old: fromTag,
+        new: toTag,
+        counts
+      }, "tag", toTag);
+    });
+    return { ok: true, counts, activeTag: this.getActiveTag() };
+  }
+  deleteTag(spaceId, tag) {
+    this.getSpace(spaceId);
+    const target = normalizeTagInput(tag);
+    if (!target) throw new LearnError("BAD_REQUEST", "\u8981\u5220\u9664\u7684\u6807\u7B7E\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    const counts = { sessions: 0, questions: 0, docs: 0, nodes: 0, quizzes: 0 };
+    this.tx(() => {
+      const tables = [
+        ["session_meta", "session_id", "sessions"],
+        ["questions", "id", "questions"],
+        ["knowledge_docs", "id", "docs"],
+        ["nodes", "id", "nodes"]
+      ];
+      for (const [table, key, field] of tables) {
+        const rows = this.all(`SELECT ${key} AS row_id, tags FROM ${table} WHERE space_id=?`, spaceId);
+        for (const row of rows) {
+          const next = removeTagFromList(json(row.tags, []), target);
+          if (!next.changed) continue;
+          this.run(`UPDATE ${table} SET tags=? WHERE ${key}=? AND space_id=?`, JSON.stringify(next.tags), row.row_id, spaceId);
+          counts[field] += 1;
+        }
+      }
+      for (const row of this.all("SELECT id, config FROM quizzes WHERE space_id=?", spaceId)) {
+        const config = json(row.config, null);
+        if (!config || typeof config !== "object" || Array.isArray(config)) continue;
+        if (String(config.tag ?? "").trim() !== target) continue;
+        delete config.tag;
+        this.run("UPDATE quizzes SET config=? WHERE id=? AND space_id=?", JSON.stringify(config), row.id, spaceId);
+        counts.quizzes += 1;
+      }
+      if (this.getActiveTag() === target) this.setActiveTag("");
+      this.migrateImportTagReferences(spaceId, "delete", target);
+      this.recordAudit(spaceId, "tag.delete", `\u5220\u9664\u6807\u7B7E\u300C${target}\u300D`, { tag: target, counts }, "tag", target);
+    });
+    return { ok: true, counts, activeTag: this.getActiveTag() };
+  }
+  migrateImportTagReferences(spaceId, mode, from, to2 = "") {
+    const batchColumns = ["proposal", "document_plan"];
+    for (const row of this.all("SELECT id, proposal, document_plan FROM import_batches WHERE space_id=?", spaceId)) {
+      for (const column of batchColumns) {
+        const parsed = json(row[column], null);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        const migrated = migrateProposalTags(parsed, mode, from, to2);
+        if (!migrated.changed) continue;
+        this.run(`UPDATE import_batches SET ${column}=? WHERE id=? AND space_id=?`, JSON.stringify(migrated.value), row.id, spaceId);
+      }
+    }
+    const chunks = this.all(
+      `SELECT c.id, c.analysis FROM import_chunks c
+       JOIN import_batches b ON b.id=c.batch_id WHERE b.space_id=?`,
+      spaceId
+    );
+    for (const row of chunks) {
+      const parsed = json(row.analysis, null);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const migrated = migrateProposalTags(parsed, mode, from, to2);
+      if (!migrated.changed) continue;
+      this.run("UPDATE import_chunks SET analysis=? WHERE id=?", JSON.stringify(migrated.value), row.id);
+    }
   }
   sessionIdsForTag(spaceId, tag) {
     const out = /* @__PURE__ */ new Set();
@@ -65189,7 +65358,7 @@ function chunkSourceText(text, targetChars = 2500, overlapChars = 250) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.17.0";
+var APP_VERSION = "0.18.0";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 var SUBJECTIVE_QUESTION_TYPES = ["short", "calculation", "essay"];
@@ -69611,6 +69780,12 @@ ${lines.join("\n")}
         return this.bootstrap();
       case "tags.select":
         return { activeTag: this.store.setActiveTag(String(p.tag ?? "")) };
+      case "tags.usage":
+        return this.store.listTagUsage(this.getSpaceId(p));
+      case "tags.rename":
+        return this.store.renameTag(this.getSpaceId(p), p.from, p.to);
+      case "tags.delete":
+        return this.store.deleteTag(this.getSpaceId(p), p.tag);
       case "sessions.meta":
         return this.store.listSessionMeta(this.getSpaceId(p));
       case "sessions.tag":

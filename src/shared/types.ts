@@ -1019,5 +1019,28 @@ export interface ImportSourceRepairResult {
   messages: string[]
 }
 
+export interface TagUsage {
+  tag: string
+  sessions: number
+  questions: number
+  docs: number
+  nodes: number
+  quizzes: number
+}
+
+export interface TagMutationCounts {
+  sessions: number
+  questions: number
+  docs: number
+  nodes: number
+  quizzes: number
+}
+
+export interface TagMutationResult {
+  ok: true
+  activeTag: string
+  counts: TagMutationCounts
+}
+
 /** Maximum single uploaded material size (42 MiB) for Import Center and legacy knowledge import. */
 export const MAX_IMPORT_FILE_BYTES = 42 * 1024 * 1024
