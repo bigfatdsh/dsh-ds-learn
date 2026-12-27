@@ -633,6 +633,8 @@ export class LearnStore {
     if (row.answer_verified_at) q.answerVerifiedAt = row.answer_verified_at
     if (row.answer_reasoning) q.answerReasoning = row.answer_reasoning
     if (row.answer_draft) q.answerDraft = row.answer_draft
+    if (row.answer_evidence) q.answerEvidence = row.answer_evidence
+    if (row.answer_ref) q.answerRef = row.answer_ref
     if (stats) q.stats = stats
     return q
   }
@@ -744,16 +746,16 @@ export class LearnStore {
       this.run(
         `INSERT INTO questions(id, space_id, session_id, content, type, options, answer, answer_text, explanation, subject, tags,
            difficulty, source, ai_generated, parent_question_id, fingerprint, status, auto_gradable,
-           answer_source, answer_status, answer_confidence, answer_verified_at, answer_reasoning, answer_draft,
+           answer_source, answer_status, answer_confidence, answer_verified_at, answer_reasoning, answer_draft, answer_evidence, answer_ref,
            created_at, updated_at, version)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         id, input.spaceId, input.sessionId ?? null, n.content, n.type, JSON.stringify(n.options), JSON.stringify(n.answer), n.answerText,
         String(input.explanation ?? '').trim(), subject, JSON.stringify(tags), difficulty, JSON.stringify(source),
         aiGenerated ? 1 : 0, input.parentQuestionId ?? null, fp,
         input.status ?? (n.autoGradable || n.type === 'short' || n.type === 'essay' || n.type === 'calculation' ? 'active' : 'needs_review'),
         n.autoGradable ? 1 : 0,
         input.answerSource ?? null, input.answerStatus ?? null, input.answerConfidence ?? null, input.answerVerifiedAt ?? null,
-        input.answerReasoning ?? null, input.answerDraft ?? null,
+        input.answerReasoning ?? null, input.answerDraft ?? null, input.answerEvidence ?? null, input.answerRef ?? null,
         now, now,
       )
       const nodeSource: SourceRef = input.sessionId && !source.sessionId ? { ...source, sessionId: input.sessionId } : source
@@ -793,6 +795,8 @@ export class LearnStore {
     mergedInput.answerVerifiedAt = patch.answerVerifiedAt ?? (answerEdited ? undefined : existing.answerVerifiedAt) ?? null
     mergedInput.answerReasoning = patch.answerReasoning ?? (answerEdited ? undefined : existing.answerReasoning) ?? null
     mergedInput.answerDraft = patch.answerDraft ?? (answerEdited ? undefined : existing.answerDraft) ?? null
+    mergedInput.answerEvidence = patch.answerEvidence ?? (answerEdited ? undefined : existing.answerEvidence) ?? null
+    mergedInput.answerRef = patch.answerRef ?? (answerEdited ? undefined : existing.answerRef) ?? null
     const n = normalizeQuestionCore(mergedInput)
     const fp = questionFingerprint(n)
     const now = nowIso()
@@ -800,7 +804,7 @@ export class LearnStore {
       this.run(
         `UPDATE questions SET content=?, type=?, options=?, answer=?, answer_text=?, explanation=?, subject=?, tags=?, session_id=?,
            difficulty=?, source=?, ai_generated=?, parent_question_id=?, fingerprint=?, status=?, auto_gradable=?,
-           answer_source=?, answer_status=?, answer_confidence=?, answer_verified_at=?, answer_reasoning=?, answer_draft=?,
+           answer_source=?, answer_status=?, answer_confidence=?, answer_verified_at=?, answer_reasoning=?, answer_draft=?, answer_evidence=?, answer_ref=?,
            updated_at=?, version=version+1 WHERE id=? AND space_id=?`,
         n.content, n.type, JSON.stringify(n.options), JSON.stringify(n.answer), n.answerText,
         String(mergedInput.explanation ?? '').trim(), String(mergedInput.subject ?? '').trim(),
@@ -809,6 +813,7 @@ export class LearnStore {
         mergedInput.parentQuestionId ?? null, fp, mergedInput.status, n.autoGradable ? 1 : 0,
         mergedInput.answerSource ?? null, mergedInput.answerStatus ?? null, mergedInput.answerConfidence ?? null,
         mergedInput.answerVerifiedAt ?? null, mergedInput.answerReasoning ?? null, mergedInput.answerDraft ?? null,
+        mergedInput.answerEvidence ?? null, mergedInput.answerRef ?? null,
         now, id, spaceId,
       )
       if (patch.knowledgeNodeIds !== undefined || patch.knowledgeTitles !== undefined) {

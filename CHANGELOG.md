@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0 — 2026-12-27
+
+答案区适配、知识库同题答案检索、42MB 单文件上限（统一导入中心阶段 4）。
+
+- **文件答案区提取**：`analyzeImport` prompt/schema 新增 `answerKeys`（label/section/typeHint/answer/answerText/explanation/evidence），明确答案区不是普通题目/知识点；题目新增 `sourceNumber`/`sourceSection`。AI 校验返回 `answerKeys`（`AiImportAnalysis` 必填数组）；每块答案区结果随 chunk analysis 持久化并在 worker 合并。
+- **文件答案区自动匹配**：worker 合并后、知识库/双解前新增 `matching_file` 阶段。确定性匹配：题号 + 章节 + 题型兼容 + 候选唯一 → `answerSource=material_matched`（置信度 0.98）；剩余题用 `LearnAI.matchAnswerKeys` 仅选择已提取的答案区条目（不能生成答案），confidence≥0.8 且答案条目唯一 → 匹配（matchedBy=model）。冲突/重复答案条目不应用，继续后续阶段。
+- **知识库同题答案检索**：新增 `matching_knowledge` 阶段；从当前学习区全部知识库 chunks 用题干/选项/学科的中文二元组+英文/数字 token 召回 Top 5（同标签权重 ×1.25，排除当前批次），再调用 `LearnAI.matchKnowledgeAnswers` 严格判断“同一道题”，confidence≥0.85 且候选/格式有效才写入 `answerSource=knowledge_matched`，记录知识库 docId/title/ordinal/score/evidence。无可靠匹配不写，继续走 AI 双解补答。
+- **优先级**：同题材料答案 `material`（不覆盖）→ 文件答案区 `material_matched` → 知识库 `knowledge_matched` → AI 双解 `ai_verified/ai_conflict` → `missing`；matched 题不会再进入 `fillMissingAnswers`。`normalizeMatchedAnswer` 对匹配答案按目标题型严格归一/校验（单选/多选/判断/填空/数值/主观题型，支持 answerText 字符串转换），格式不合法一律不写。
+- **来源展示**：`questions.answer_evidence` / `answer_ref`（迁移 v6）持久化；`AnswerSource` 增加 `material_matched`/`knowledge_matched`；Store 映射/create/update 写入，人工改答案改为 manual 并清空证据/引用。Import 预览显示文件答案区/知识库匹配徽标、答案依据、匹配来源（《资料》第 N 段 / 答案区题号+原块）；Bank 详情显示来源徽标与答案依据；`AnswerSource` 类型、questionFromRow 等同步。
+- **匹配进度/断点**：`ImportJobProgress` 增加 matchedFile/matchedKnowledge 与 matching_file/matching_knowledge 阶段；worker 在文件匹配/知识库匹配/补答批次 checkpoint 保存 proposal；暂停后继续只处理仍 missing 的题，保留 material_matched/knowledge_matched；UI 进度与历史显示匹配计数；cue 同源文件续跑。
+- **42MB**：新增共享 `MAX_IMPORT_FILE_BYTES = 42*1024*1024`（shared/types）；客户端 Import.tsx 校验与文案改为 42 MB；服务端 importer 解码后校验改为同一常量；host RPC body 上限由 30MB 提升至 80MB（容纳 42MB 文件的 ~56MB base64 JSON）；README ≤42MB。
+- **测试**：新增 `test/answer-matching.test.mjs` 4 项（跨块确定性文件答案区匹配→material_matched、无 two-pass 调用、进度/摘要/证据；模型回退匹配 leftover key；知识库检索匹配→knowledge_matched+docId/ordinal/evidence；证据持久化+人工编辑清空+42MB 常量）。总计 58/58 通过（含新增 UI 契约），tsc 0；build + 44 项门禁通过。
+- **边界**：答案区条目仍由模型抽取，极端排版/答案组合行可能不拆分为逐题（模型会保留原文组或返回 []）；未做向量 embedding，知识库召回是基于本地 token 的 Top-K + 模型严格复核；仍未实现扫描 PDF/图片 OCR；旧 knowledge.import/generateQuestions RPC 保持兼容但界面无入口。
+
 ## 0.6.0 — 2026-12-27
 
 统一导入中心阶段 2–3：后台任务、分块持久化/缓存、文档级分类、进度/暂停/续跑/重试。

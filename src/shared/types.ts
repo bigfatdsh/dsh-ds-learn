@@ -35,7 +35,7 @@ export interface SourceRef {
   chunkIndex?: number
 }
 
-export type AnswerSource = 'material' | 'ai_generated' | 'ai_verified' | 'ai_conflict' | 'manual' | 'missing'
+export type AnswerSource = 'material' | 'material_matched' | 'knowledge_matched' | 'ai_generated' | 'ai_verified' | 'ai_conflict' | 'manual' | 'missing'
 export type AnswerStatus = 'ready' | 'needs_review' | 'conflict'
 
 export interface QuestionOption {
@@ -84,6 +84,10 @@ export interface QuestionInput {
   answerReasoning?: string
   /** JSON of conflicting AI attempts; never used as the graded answer. */
   answerDraft?: string
+  /** Short quote from the answer key / knowledge chunk that matched this answer. */
+  answerEvidence?: string
+  /** JSON provenance: matchedFrom, key label/section, chunk or knowledge doc/ordinal, confidence. */
+  answerRef?: string
 }
 
 export interface WrongState {
@@ -128,6 +132,8 @@ export interface Question {
   answerVerifiedAt?: ISODate
   answerReasoning?: string
   answerDraft?: string
+  answerEvidence?: string
+  answerRef?: string
   fingerprint: string
   status: QuestionStatus
   autoGradable: boolean
@@ -485,6 +491,20 @@ export interface ImportProposalQuestion extends QuestionInput {
   selected?: boolean
   confidence?: number
   warning?: string
+  sourceNumber?: string
+  sourceSection?: string
+}
+
+export interface ImportAnswerKey {
+  key?: string
+  label?: string
+  section?: string
+  typeHint?: string
+  answer?: unknown
+  answerText?: string
+  explanation?: string
+  evidence?: string
+  sourceChunkIndex?: number
 }
 
 export interface ImportProposalNode extends KnowledgeNodeInput {
@@ -502,6 +522,8 @@ export interface ImportProposalEdge {
 }
 
 export interface ImportPreview {
+  /** Answer-key entries extracted from answer sections within this material. */
+  answerKeys?: ImportAnswerKey[]
   batchId: string
   spaceId: string
   sourceName: string
@@ -545,7 +567,9 @@ export interface ImportJobProgress {
   answered?: number
   conflicts?: number
   unanswered?: number
-  stage?: 'classify' | 'analyzing' | 'answering' | 'merging' | 'ready'
+  matchedFile?: number
+  matchedKnowledge?: number
+  stage?: 'classify' | 'analyzing' | 'matching_file' | 'matching_knowledge' | 'answering' | 'merging' | 'ready'
   message?: string
 }
 
@@ -656,3 +680,6 @@ export interface AIJob {
   createdAt: ISODate
   finishedAt?: ISODate
 }
+
+/** Maximum single uploaded material size (42 MiB) for Import Center and legacy knowledge import. */
+export const MAX_IMPORT_FILE_BYTES = 42 * 1024 * 1024

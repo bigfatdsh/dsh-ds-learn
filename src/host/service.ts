@@ -6,7 +6,7 @@ import type {
   KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizSubmission, Space, TodayPayload,
   QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
   ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
-  ImportBatch, ImportJobState, ImportJobProgress,
+  ImportBatch, ImportJobState, ImportJobProgress, ImportAnswerKey,
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod } from '../shared/rpc.ts'
 import { clamp, normalizeTags, nowIso, pickSubjectColor } from '../shared/util.ts'
@@ -20,7 +20,7 @@ export interface WorkspaceBridge {
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.6.0'
+export const APP_VERSION = '0.7.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -489,11 +489,13 @@ export class LearnService {
     return createHash('sha256').update(text).digest('hex')
   }
 
-  private countImportAnswerStates(questions: ImportProposalQuestion[]): { answered: number; conflicts: number; unanswered: number } {
+  private countImportAnswerStates(questions: ImportProposalQuestion[]): { answered: number; conflicts: number; unanswered: number; matchedFile: number; matchedKnowledge: number } {
     return {
       answered: questions.filter(q => q.answerSource === 'ai_verified').length,
       conflicts: questions.filter(q => q.answerSource === 'ai_conflict').length,
       unanswered: questions.filter(q => q.answerSource === 'missing').length,
+      matchedFile: questions.filter(q => q.answerSource === 'material_matched').length,
+      matchedKnowledge: questions.filter(q => q.answerSource === 'knowledge_matched').length,
     }
   }
 
@@ -501,7 +503,7 @@ export class LearnService {
     const sig = (q: ImportProposalQuestion) => `${q.type ?? ''}|${String(q.content ?? '').replace(/\s+/g, '').toLowerCase()}`
     const old = new Map<string, ImportProposalQuestion>()
     for (const q of prior.questions ?? []) {
-      if (q.answerSource === 'ai_verified' || q.answerSource === 'ai_conflict') old.set(sig(q), q)
+      if (['ai_verified', 'ai_conflict', 'material_matched', 'knowledge_matched'].includes(String(q.answerSource))) old.set(sig(q), q)
     }
     for (const q of next.questions) {
       const prev = old.get(sig(q))
@@ -516,6 +518,8 @@ export class LearnService {
       q.answerVerifiedAt = prev.answerVerifiedAt
       q.answerReasoning = prev.answerReasoning
       q.answerDraft = prev.answerDraft
+      q.answerEvidence = prev.answerEvidence
+      q.answerRef = prev.answerRef
       q.warning = prev.warning
     }
   }
@@ -523,8 +527,9 @@ export class LearnService {
   private mergeImportChunkAnalyses(input: {
     spaceId: string; sourceName: string; totalChunks: number
     done: Array<{ index: number; data: any }>; failed: number[]
-  }): { summary: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]; questions: ImportProposalQuestion[]; coverage: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }; warnings: string[] } {
+  }): { summary: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]; questions: ImportProposalQuestion[]; answerKeys: ImportAnswerKey[]; coverage: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }; warnings: string[] } {
     const nodes: ImportProposalNode[] = []
+    const answerKeys: ImportAnswerKey[] = []
     const nodesByTitle = new Map<string, ImportProposalNode>()
     const edges: ImportProposalEdge[] = []
     const edgeSeen = new Set<string>()
@@ -566,6 +571,14 @@ export class LearnService {
         qSeen.add(sig)
         questions.push({ ...aq, key: `q${++qSeq}`, spaceId: input.spaceId, selected: true })
       }
+      for (const [i, ak] of (Array.isArray(data?.answerKeys) ? data.answerKeys : []).entries()) {
+        const keyText = String(ak?.answerText ?? ak?.evidence ?? '').trim()
+        if (!keyText && !ak?.answer) continue
+        answerKeys.push({
+          ...ak, key: `k${index + 1}_${i + 1}`,
+          sourceChunkIndex: typeof ak?.sourceChunkIndex === 'number' ? ak.sourceChunkIndex : index,
+        })
+      }
       if (data?.summary) summaries.push(String(data.summary).trim())
     }
     const warnings: string[] = []
@@ -574,7 +587,7 @@ export class LearnService {
     const summary = input.done.length > 0
       ? `AI 已分析 ${input.done.length}/${input.totalChunks} 块。${summaries.join(' ').slice(0, 700)}`
       : 'AI 尚未完成解析。'
-    return { summary, nodes, edges, questions, coverage: { totalChunks: input.totalChunks, analyzedChunks: input.done.length, failedChunks: input.failed }, warnings }
+    return { summary, nodes, edges, questions, answerKeys, coverage: { totalChunks: input.totalChunks, analyzedChunks: input.done.length, failedChunks: input.failed }, warnings }
   }
 
   /** Start a background import job: decode → save full source/chunks → classify → analyze → fill answers → preview. */
@@ -674,7 +687,7 @@ export class LearnService {
       const stage = job.progress?.stage
       this.store.updateImportJob(spaceId, jobId, {
         paused: false, error: null,
-        status: stage === 'analyzing' ? 'analyzing' : stage === 'answering' ? 'answering' : 'queued',
+        status: stage === 'analyzing' ? 'analyzing' : (stage === 'answering' || stage === 'matching_file' || stage === 'matching_knowledge') ? 'answering' : 'queued',
       })
       this.ensureImportJobRunning(spaceId, jobId)
     } else if (action === 'retry') {
@@ -692,6 +705,229 @@ export class LearnService {
       throw new LearnError('BAD_REQUEST', '未知的导入控制操作。')
     }
     return this.getImportJob(spaceId, jobId)
+  }
+
+  private normalizeAnswerLabel(value: unknown): string {
+    return String(value ?? '').trim().toLowerCase()
+      .replace(/[第题\s.．、,:：()（）\[\]【】]/g, '')
+      .replace(/^0+(?=\d)/, '')
+  }
+
+  private normalizeAnswerSection(value: unknown): string {
+    return String(value ?? '').trim().toLowerCase().replace(/\s+/g, '')
+      .replace(/^[一二三四五六七八九十]+[、.．:：)）]?/, '')
+      .replace(/[（(].*?[)）]/g, '')
+  }
+
+  private answerTypeCompatible(typeHint: unknown, target: QuestionType | undefined): boolean {
+    const hint = String(typeHint ?? '').trim().toLowerCase()
+    if (!hint || !target) return true
+    const known = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
+    if (!known.includes(hint)) return true
+    return hint === target
+  }
+
+  private applyMatchedAnswer(
+    q: ImportProposalQuestion, rawAnswer: any, answerText: string | undefined, explanation: string | undefined,
+    opts: { source: 'material_matched' | 'knowledge_matched'; confidence: number; evidence?: string; ref: Record<string, unknown>; reasoning?: string },
+  ): boolean {
+    const normalizer = (this.ai as any).normalizeMatchedAnswer
+    if (typeof normalizer !== 'function' || !q.type) return false
+    const normalized: QuestionInput | null = normalizer.call(this.ai, {
+      content: q.content, type: q.type, options: q.options ?? [], answer: rawAnswer, answerText: answerText ?? '',
+      explanation: explanation ?? '', subject: q.subject ?? '',
+    })
+    if (!normalized) return false
+    const confidence = Math.round(Math.max(0, Math.min(1, opts.confidence)) * 100) / 100
+    q.answer = normalized.answer
+    q.answerText = normalized.answerText || answerText || ''
+    q.explanation = q.explanation?.trim() ? q.explanation : (normalized.explanation || explanation || '')
+    const subjective = SUBJECTIVE_QUESTION_TYPES.includes(q.type as QuestionType)
+    q.status = subjective ? 'needs_review' : 'active'
+    q.answerSource = opts.source
+    q.answerStatus = 'ready'
+    q.answerConfidence = confidence
+    q.answerVerifiedAt = nowIso()
+    q.answerReasoning = opts.reasoning || explanation || (opts.source === 'material_matched' ? '答案来自文件答案区' : '答案来自知识库同题匹配')
+    q.answerEvidence = opts.evidence ? String(opts.evidence).slice(0, 300) : undefined
+    q.answerRef = JSON.stringify({ ...opts.ref, confidence })
+    q.warning = subjective
+      ? (opts.source === 'material_matched' ? '答案来自文件答案区匹配；主观题仍建议人工复核。' : '答案来自知识库同题资料匹配；主观题仍建议人工复核。')
+      : undefined
+    delete q.answerDraft
+    return true
+  }
+
+  /**
+   * Match missing source questions against answer-key entries extracted from the same file.
+   * Deterministic label/section matching runs first; leftover ambiguous cases are closed by a
+   * strict model selection (which can only pick an existing key, never generate an answer).
+   */
+  private async matchFileAnswerKeys(input: {
+    spaceId: string; sourceName: string; questions: ImportProposalQuestion[]; answerKeys: ImportAnswerKey[]
+    shouldStop?: () => boolean; checkpoint?: () => void | Promise<void>
+  }): Promise<{ matched: number; warnings: string[]; stopped: boolean }> {
+    const warnings: string[] = []
+    let matched = 0
+    const keys = input.answerKeys.filter(k => (k.answerText && k.answerText.trim()) || k.answer !== undefined && k.answer !== null && k.answer !== '')
+    const usedKeys = new Set<number>()
+    const entries = keys.map((key, index) => ({ key, index }))
+    if (entries.length === 0) return { matched, warnings, stopped: false }
+    // 1) deterministic: explicit number + compatible section + compatible type + unique key
+    for (const q of input.questions) {
+      if (q.answerSource !== 'missing') continue
+      const label = this.normalizeAnswerLabel(q.sourceNumber)
+      if (!label) continue
+      const qSection = this.normalizeAnswerSection(q.sourceSection)
+      const candidates = entries.filter(({ key, index }) => {
+        if (usedKeys.has(index) || !this.answerTypeCompatible(key.typeHint, q.type as QuestionType)) return false
+        if (this.normalizeAnswerLabel(key.label) !== label) return false
+        const kSection = this.normalizeAnswerSection(key.section)
+        if (qSection && kSection && qSection !== kSection && !qSection.includes(kSection) && !kSection.includes(qSection)) return false
+        return true
+      })
+      if (candidates.length !== 1) continue
+      const { key, index } = candidates[0]!
+      if (this.applyMatchedAnswer(q, key.answer, key.answerText, key.explanation, {
+        source: 'material_matched', confidence: 0.98, evidence: key.evidence,
+        ref: { matchedFrom: 'file_answer_key', keyId: key.key, keyLabel: key.label, keySection: key.section, sourceChunkIndex: key.sourceChunkIndex, matchedBy: 'deterministic' },
+        reasoning: '按题号/章节唯一匹配文件答案区',
+      })) { matched += 1; usedKeys.add(index) }
+    }
+    if (input.checkpoint) await input.checkpoint()
+    if (input.shouldStop?.()) return { matched, warnings, stopped: true }
+    // 2) model verification for leftovers (select an existing key only)
+    const ask = (this.ai as any).matchAnswerKeys
+    if (typeof ask !== 'function') return { matched, warnings, stopped: false }
+    const remaining = input.questions.filter(q => q.answerSource === 'missing')
+    const availableEntries = entries.filter(({ index }) => !usedKeys.has(index))
+    if (remaining.length === 0 || availableEntries.length === 0) return { matched, warnings, stopped: false }
+    const availableKeys = availableEntries.map(({ key }) => key)
+    for (let offset = 0; offset < remaining.length; offset += 30) {
+      if (input.shouldStop?.()) return { matched, warnings, stopped: true }
+      const batch = remaining.slice(offset, offset + 30).filter(q => q.answerSource === 'missing')
+      if (batch.length === 0) continue
+      const items = batch.map(q => ({
+        id: q.key, content: q.content, type: q.type as QuestionType,
+        options: (q.options ?? []).map(o => ({ key: o.key, text: o.text })), subject: q.subject || undefined,
+      }))
+      let matches: any[] = []
+      try {
+        const result = await ask.call(this.ai, { spaceId: input.spaceId, sourceName: input.sourceName, questions: items, keys: availableKeys })
+        matches = Array.isArray(result?.data) ? result.data : []
+      } catch (error: any) {
+        warnings.push(`文件答案区语义匹配未完成：${String(error?.message ?? error).slice(0, 180)}`)
+        break
+      }
+      const counts = new Map<number, number>()
+      for (const m of matches) if (m.keyIndex >= 0 && m.keyIndex < availableKeys.length) counts.set(m.keyIndex, (counts.get(m.keyIndex) ?? 0) + 1)
+      const accepted = matches
+        .filter(m => m.keyIndex >= 0 && m.keyIndex < availableKeys.length && m.confidence >= 0.8 && counts.get(m.keyIndex) === 1)
+        .sort((a, b) => b.confidence - a.confidence)
+      const usedInBatch = new Set<number>()
+      for (const m of accepted) {
+        if (usedInBatch.has(m.keyIndex)) continue
+        const q = batch.find(x => x.key === m.questionId)
+        if (!q || q.answerSource !== 'missing') continue
+        const key = availableKeys[m.keyIndex]!
+        if (!this.answerTypeCompatible(key.typeHint, q.type as QuestionType)) continue
+        if (this.applyMatchedAnswer(q, key.answer, key.answerText, key.explanation, {
+          source: 'material_matched', confidence: m.confidence, evidence: key.evidence,
+          ref: { matchedFrom: 'file_answer_key', keyId: key.key, keyLabel: key.label, keySection: key.section, sourceChunkIndex: key.sourceChunkIndex, matchedBy: 'model' },
+          reasoning: m.reason || '模型复核为同一题的答案区条目',
+        })) { matched += 1; usedInBatch.add(m.keyIndex) }
+      }
+      if (input.checkpoint) await input.checkpoint()
+    }
+    return { matched, warnings, stopped: Boolean(input.shouldStop?.()) }
+  }
+
+  private knowledgeTokens(text: string): string[] {
+    const s = String(text ?? '').toLowerCase().replace(/\s+/g, ' ')
+    const out = new Set<string>()
+    for (const run of s.match(/[\u4e00-\u9fff]+/g) ?? []) {
+      if (run.length === 1) continue
+      for (let i = 0; i < run.length - 1; i++) out.add(run.slice(i, i + 2))
+    }
+    for (const w of s.match(/[a-z][a-z0-9]{1,}|[0-9]+(?:\.[0-9]+)?/g) ?? []) out.add(w)
+    return [...out].slice(0, 140)
+  }
+
+  /**
+   * For still-missing questions, retrieve same-space knowledge chunks (same-tag docs preferred),
+   * then let a strict model judge whether an exact same-question answer is present. Matched
+   * answers are cited; uncertain/conflicting candidates are left for the AI double-solve stage.
+   */
+  private async matchKnowledgeBaseAnswers(input: {
+    spaceId: string; questions: ImportProposalQuestion[]; preferredTags: string[]; excludeBatchId: string
+    shouldStop?: () => boolean; checkpoint?: () => void | Promise<void>
+  }): Promise<{ matched: number; warnings: string[]; stopped: boolean }> {
+    const warnings: string[] = []
+    let matched = 0
+    const ask = (this.ai as any).matchKnowledgeAnswers
+    if (typeof ask !== 'function') return { matched, warnings, stopped: false }
+    const missing = input.questions.filter(q => q.answerSource === 'missing')
+    if (missing.length === 0) return { matched, warnings, stopped: false }
+    const corpus = this.store.knowledgeChunks(input.spaceId, '').flatMap(({ doc, chunks }) => chunks.map(c => ({
+      docId: doc.id, docTitle: doc.title, ordinal: c.ordinal,
+      text: `${c.heading ? `${c.heading}\n` : ''}${c.text}`,
+      tokens: new Set(this.knowledgeTokens(`${doc.title}\n${c.heading ?? ''}\n${c.text}`)),
+      scoreBoost: input.preferredTags.some(t => doc.tags.includes(t)) ? 1.25 : 1,
+      exclude: doc.importBatchId === input.excludeBatchId,
+    })))
+    const usable = corpus.filter(c => !c.exclude)
+    if (usable.length === 0) return { matched, warnings, stopped: false }
+    for (let offset = 0; offset < missing.length; offset += 6) {
+      if (input.shouldStop?.()) return { matched, warnings, stopped: true }
+      const batch = missing.slice(offset, offset + 6)
+      const items: Array<{ id: string; question: any; candidates: any[] }> = []
+      const candidateMap = new Map<string, any[]>()
+      for (const q of batch) {
+        if (q.answerSource !== 'missing') continue
+        const qTokens = this.knowledgeTokens(`${q.content}\n${(q.options ?? []).map(o => o.text).join('\n')}\n${q.subject ?? ''}`)
+        if (qTokens.length === 0) continue
+        const scored = usable.map(c => {
+          let overlap = 0
+          for (const t of qTokens) if (c.tokens.has(t)) overlap += t.length >= 3 ? 2 : 1
+          return { ...c, score: overlap * c.scoreBoost }
+        }).filter(c => c.score > 0).sort((a, b) => b.score - a.score).slice(0, 5)
+        if (scored.length === 0) continue
+        const candidates = scored.map(c => ({ docId: c.docId, docTitle: c.docTitle, ordinal: c.ordinal, text: c.text, score: Math.round(c.score * 100) / 100 }))
+        candidateMap.set(q.key, candidates)
+        items.push({
+          id: q.key,
+          question: { id: q.key, content: q.content, type: q.type as QuestionType, options: (q.options ?? []).map(o => ({ key: o.key, text: o.text })), subject: q.subject || undefined },
+          candidates,
+        })
+      }
+      if (items.length === 0) continue
+      let matches: any[] = []
+      try {
+        const result = await ask.call(this.ai, { spaceId: input.spaceId, items })
+        matches = Array.isArray(result?.data) ? result.data : []
+      } catch (error: any) {
+        warnings.push(`知识库答案匹配未完成：${String(error?.message ?? error).slice(0, 180)}`)
+        break
+      }
+      for (const m of matches) {
+        if (!m.found || m.confidence < 0.85) continue
+        const q = batch.find(x => x.key === m.id)
+        if (!q || q.answerSource !== 'missing') continue
+        const candidates = candidateMap.get(q.key) ?? []
+        const candidate = Number.isInteger(m.candidateIndex) ? candidates[m.candidateIndex] : undefined
+        if (!candidate) continue
+        if (this.applyMatchedAnswer(q, m.answer, m.answerText, m.explanation, {
+          source: 'knowledge_matched', confidence: m.confidence, evidence: m.evidence,
+          ref: {
+            matchedFrom: 'knowledge_base', knowledgeDocId: candidate.docId, knowledgeDocTitle: candidate.docTitle,
+            knowledgeOrdinal: candidate.ordinal, candidateIndex: m.candidateIndex, recallScore: candidate.score,
+          },
+          reasoning: m.reason || '知识库同题答案匹配',
+        })) matched += 1
+      }
+      if (input.checkpoint) await input.checkpoint()
+    }
+    return { matched, warnings, stopped: Boolean(input.shouldStop?.()) }
   }
 
   private async runImportJob(spaceId: string, batchId: string, handle: { pauseRequested: boolean; cancelRequested: boolean }): Promise<void> {
@@ -802,12 +1038,41 @@ export class LearnService {
     const answeringCounts = this.countImportAnswerStates(preview.questions)
     progress = {
       ...progress, totalChunks: rowsAfter.length, analyzedChunks: doneChunks.length, failedChunks: failed,
-      ...answeringCounts, stage: 'answering', message: preview.questions.some(q => q.answerSource === 'missing') ? '正在对缺答案题目进行两次独立 AI 补答…' : '正在核对答案状态…',
+      ...answeringCounts, stage: 'matching_file', message: '正在核对文件答案区与知识库答案…',
     }
-    this.store.updateImportJob(spaceId, batchId, { status: 'answering', stage: 'answering', paused: false, proposal: preview, summary: preview.summary, progress })
+    this.store.updateImportJob(spaceId, batchId, { status: 'answering', stage: 'matching_file', paused: false, proposal: preview, summary: preview.summary, progress })
     if (stopCheck()) return
 
-    // 4) Resumable two-pass answer completion (checkpoint saves the draft; pause stops after the current batch).
+    // 4) Answer matching: (a) answer-key entries from the SAME file, then (b) existing knowledge base.
+    const matchWarnings: string[] = []
+    const saveMatchingProgress = (stage: 'matching_file' | 'matching_knowledge' | 'answering', message: string) => {
+      const counts = this.countImportAnswerStates(preview.questions)
+      progress = { ...progress, ...counts, stage, message }
+      this.store.updateImportJob(spaceId, batchId, { proposal: preview, progress, summary: preview.summary })
+    }
+    const matchStop = () => Boolean(handle.pauseRequested || handle.cancelRequested)
+    if ((preview.answerKeys ?? []).length > 0) {
+      const fileMatch = await this.matchFileAnswerKeys({
+        spaceId, sourceName: row.source_name, questions: preview.questions, answerKeys: preview.answerKeys ?? [],
+        shouldStop: matchStop,
+        checkpoint: async () => saveMatchingProgress('matching_file', '正在匹配文件答案区…'),
+      })
+      matchWarnings.push(...fileMatch.warnings)
+      if (stopCheck()) return
+    }
+    if (preview.questions.some(q => q.answerSource === 'missing')) {
+      saveMatchingProgress('matching_knowledge', '正在知识库检索对应答案并匹配…')
+      const kbMatch = await this.matchKnowledgeBaseAnswers({
+        spaceId, questions: preview.questions, preferredTags: scopeTags, excludeBatchId: batchId,
+        shouldStop: matchStop,
+        checkpoint: async () => saveMatchingProgress('matching_knowledge', '正在知识库检索对应答案并匹配…'),
+      })
+      matchWarnings.push(...kbMatch.warnings)
+      if (stopCheck()) return
+    }
+
+    // 5) Resumable two-pass answer completion (checkpoint saves the draft; pause stops after the current batch).
+    saveMatchingProgress('answering', preview.questions.some(q => q.answerSource === 'missing') ? '正在对仍缺答案题目进行两次独立 AI 补答…' : '正在核对答案状态…')
     let fill = { filled: 0, conflicts: 0, unresolved: 0, lastError: '', stopped: false }
     if (preview.questions.some(q => q.answerSource === 'missing')) {
       fill = await this.fillMissingAnswers({
@@ -824,7 +1089,9 @@ export class LearnService {
     }
     const finalCounts = this.countImportAnswerStates(preview.questions)
     let summary = preview.summary
-    const finalWarnings = [...preview.warnings]
+    const finalWarnings = [...preview.warnings, ...matchWarnings]
+    if (finalCounts.matchedFile > 0) summary += ` 文件答案区匹配 ${finalCounts.matchedFile} 题。`
+    if (finalCounts.matchedKnowledge > 0) summary += ` 知识库匹配 ${finalCounts.matchedKnowledge} 题。`
     if (fill.filled > 0) summary += ` AI 已补答 ${fill.filled} 道缺答案题（两次独立解答一致）。`
     if (fill.conflicts > 0) finalWarnings.push(`${fill.conflicts} 道缺答案题两次独立 AI 解答不一致，已标记待复核，未写入答案。`)
     if (fill.unresolved > 0) finalWarnings.push(`${fill.unresolved} 道缺答案题 AI 未能可靠补答，保持待确认，可人工补充。${fill.lastError ? ` 最后错误：${fill.lastError}` : ''}`)

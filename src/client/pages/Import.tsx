@@ -1,4 +1,5 @@
 import React from 'react'
+import { MAX_IMPORT_FILE_BYTES } from '../../shared/types.ts'
 import type {
   ImportBatch, ImportCommitResult, ImportJobState, ImportPreview, ImportProposalEdge, ImportProposalNode, ImportProposalQuestion,
 } from '../../shared/types.ts'
@@ -20,7 +21,7 @@ interface PreviewSelection {
   edges: Set<string>
 }
 
-const MAX_FILE_BYTES = 20 * 1024 * 1024
+const MAX_FILE_BYTES = MAX_IMPORT_FILE_BYTES
 const FILE_EXTENSIONS = ['docx', 'pdf', 'xlsx', 'csv', 'md', 'markdown', 'txt', 'json']
 const FILE_ACCEPT = FILE_EXTENSIONS.map(ext => `.${ext}`).join(',')
 const FILE_HINT = FILE_EXTENSIONS.map(ext => `.${ext}`).join('、')
@@ -107,7 +108,7 @@ function validateFile(file: File): string | null {
     return `不支持这种文件格式。请选择 ${FILE_HINT} 文件。`
   }
   if (file.size > MAX_FILE_BYTES) {
-    return `文件大小 ${formatBytes(file.size)}，超过 20 MB 上限，请拆分后再导入。`
+    return `文件大小 ${formatBytes(file.size)}，超过 42 MB 上限，请拆分后再导入。`
   }
   if (file.size === 0) return '这个文件是空的，请换一个文件。'
   return null
@@ -147,10 +148,22 @@ function engineMeta(engine: ImportPreview['engine']): { label: string; tone: Bad
 function answerSourceMeta(source: ImportProposalQuestion['answerSource']): { label: string; tone: BadgeTone; icon: IconName; title: string } | null {
   if (source === 'ai_verified') return { label: 'AI 补答 · 已校验', tone: 'success', icon: 'check', title: '答案缺失，由 AI 在相同原文上下文下两次独立解答，结果一致且通过题型校验。' }
   if (source === 'ai_conflict') return { label: 'AI 补答 · 冲突', tone: 'error', icon: 'alert', title: '两次独立 AI 解答不一致；没有写入答案，不用于自动判分，请人工复核。' }
+  if (source === 'material_matched') return { label: '文件答案区 · 已匹配', tone: 'success', icon: 'link', title: '按题号/章节自动匹配同一份文件答案区的条目，并已通过题型格式校验。' }
+  if (source === 'knowledge_matched') return { label: '知识库匹配', tone: 'success', icon: 'book', title: '从已有知识库检索并确认是同一道题的答案，附原文出处。' }
   if (source === 'missing') return { label: '缺答案', tone: 'warning', icon: 'edit', title: '材料没有提供答案，等待 AI 补答或人工补充。' }
   if (source === 'material') return { label: '材料答案', tone: 'neutral', icon: 'file', title: '答案来自导入材料原文，AI 不会覆盖它。' }
   if (source === 'manual') return { label: '人工答案', tone: 'neutral', icon: 'edit', title: '答案由人工编辑填写。' }
   return null
+}
+
+function answerRefSummary(ref: string | undefined): string {
+  if (!ref) return ''
+  try {
+    const r = JSON.parse(ref)
+    if (r.matchedFrom === 'knowledge_base') return `《${r.knowledgeDocTitle || '知识库资料'}》${typeof r.knowledgeOrdinal === 'number' ? ` · 第 ${r.knowledgeOrdinal + 1} 段` : ''}${r.recallScore ? ` · 相关度 ${r.recallScore}` : ''}`
+    if (r.matchedFrom === 'file_answer_key') return `${r.keySection ? `${r.keySection} · ` : ''}答案区第 ${r.keyLabel || '?'} 题${typeof r.sourceChunkIndex === 'number' ? ` · 原第 ${r.sourceChunkIndex + 1} 块` : ''}`
+  } catch { /* ignore malformed provenance */ }
+  return ''
 }
 
 function emptySelection(): PreviewSelection {
@@ -426,6 +439,18 @@ function QuestionPick({ question, checked, onToggle }: {
               <span className="dsl-import-answer-value">{plainPreview(question.answerReasoning, 150)}</span>
             </div>
           ) : null}
+          {(question.answerSource === 'material_matched' || question.answerSource === 'knowledge_matched') && question.answerEvidence ? (
+            <div className="dsl-import-answer-row">
+              <span className="dsl-import-answer-label">答案依据</span>
+              <span className="dsl-import-answer-value">{plainPreview(question.answerEvidence, 150)}</span>
+            </div>
+          ) : null}
+          {(question.answerSource === 'material_matched' || question.answerSource === 'knowledge_matched') && answerRefSummary(question.answerRef) ? (
+            <div className="dsl-import-answer-row">
+              <span className="dsl-import-answer-label">匹配来源</span>
+              <span className="dsl-import-answer-value">{answerRefSummary(question.answerRef)}</span>
+            </div>
+          ) : null}
         </div>
         {question.warning ? (
           <div className="dsl-import-pick-warning">
@@ -517,6 +542,8 @@ function BatchRow({ batch, onUndo, onOpenReady, onControl }: {
             <span>{batch.progress.message || '处理中…'}</span>
             <span>已分析 {batch.progress.analyzedChunks}/{batch.progress.totalChunks} 块</span>
             {batch.progress.failedChunks?.length ? <span>失败 {batch.progress.failedChunks.length} 块</span> : null}
+            {batch.progress.matchedFile ? <span>文件答案区匹配 {batch.progress.matchedFile} 题</span> : null}
+            {batch.progress.matchedKnowledge ? <span>知识库匹配 {batch.progress.matchedKnowledge} 题</span> : null}
             {batch.progress.answered ? <span>AI 补答 {batch.progress.answered} 题</span> : null}
           </div>
         ) : null}
@@ -1110,7 +1137,7 @@ export function ImportPage() {
                     </span>
                     <span className="dsl-import-dropzone-title">{dragOver ? '松手导入' : '把资料拖到这里'}</span>
                     <span className="dsl-import-dropzone-desc">
-                      {dragOver ? '把文件放在这里，马上开始解析。' : `支持 ${FILE_HINT} · 一次一个文件，单文件 ≤ 20 MB`}
+                      {dragOver ? '把文件放在这里，马上开始解析。' : `支持 ${FILE_HINT} · 一次一个文件，单文件 ≤ 42 MB`}
                     </span>
                     <span className="dsl-btn dsl-btn--primary dsl-btn--md dsl-import-dropzone-cta" aria-hidden="true">
                       <Icon name="file" size={17} />
@@ -1240,6 +1267,8 @@ export function ImportPage() {
                       <div className="dsl-import-jobmets">
                         <span>已分析 {jobState.job.progress?.analyzedChunks ?? 0}/{jobState.job.progress?.totalChunks ?? 0} 块</span>
                         {jobState.job.progress?.failedChunks?.length ? <span>失败 {jobState.job.progress.failedChunks.length} 块</span> : null}
+                        {jobState.job.progress?.matchedFile ? <span>文件答案区匹配 {jobState.job.progress.matchedFile} 题</span> : null}
+                        {jobState.job.progress?.matchedKnowledge ? <span>知识库匹配 {jobState.job.progress.matchedKnowledge} 题</span> : null}
                         {jobState.job.progress?.answered ? <span>AI 补答 {jobState.job.progress.answered} 题</span> : null}
                         {jobState.job.progress?.conflicts ? <span>冲突 {jobState.job.progress.conflicts} 题</span> : null}
                         {jobState.job.docType ? <span>文档类型 {jobState.job.docType}</span> : null}

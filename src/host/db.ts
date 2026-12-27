@@ -294,6 +294,11 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_import_chunks_hash ON import_chunks(text_hash, status);
   `,
+  `
+  -- v6: answer-key / knowledge-base matching provenance
+  ALTER TABLE questions ADD COLUMN answer_evidence TEXT;
+  ALTER TABLE questions ADD COLUMN answer_ref TEXT;
+  `,
 ]
 
 export function openDatabase(file: string): Db {

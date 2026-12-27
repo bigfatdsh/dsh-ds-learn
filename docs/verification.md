@@ -151,3 +151,12 @@
 - UI：Import 页 startImport + getImportJob 轮询（700ms）并显示进度/补答/冲突/文档类型，暂停/继续/后台运行；历史自动轮询进行中任务并显示进度、暂停/继续/查看预览；状态文案加入 queued/analyzing/answering/preview_ready/paused/cancelled；资料计划显示 docType/outline 可选。
 - 测试：新增 import-jobs.test.mjs 4 项（后台分类+分块完成预览；暂停暂停后 analyzed<total/resume 不重跑 done；同内容第二次全部缓存命中；单块失败→retry 只重跑失败块），总计 53/53 通过；tsc 0；build + 44 项门禁通过。
 - 明确未实现：import_items 归一化表（保留 import_batches.proposal JSON + import_chunks 持久化）；跨块答案区自动关联（仍由模型提取 + 双解补答）；扫描 PDF/图片 OCR。旧 knowledge.import/generateQuestions RPC 保留兼容但 UI 无入口。
+
+## 0.7.0 文件答案区 / 知识库答案匹配 / 42MB（2026-12-27）
+
+- 迁移 v6：questions + answer_evidence/answer_ref；questionFromRow/createQuestion/updateQuestion 完整持久化，人工编辑清空 evidence/ref 并转 manual。
+- 类型：AnswerSource + material_matched/knowledge_matched；Question/QuestionInput + answerEvidence/answerRef；ImportProposalQuestion + sourceNumber/sourceSection；ImportPreview + answerKeys；ImportJobProgress + matchedFile/matchedKnowledge/matching_file/matching_knowledge；shared MAX_IMPORT_FILE_BYTES=42MiB。
+- AI：analyzeImport prompt/schema 返回 answerKeys + sourceNumber/section；normalize 校验 answerKeys 必填数组（≤120）；新增 normalizeMatchedAnswer（严格按目标题型）、matchAnswerKeys（只选现有 key，不生成答案）、matchKnowledgeAnswers（结合知识库候选严格同题判定）；callJson 类型 import.answer.key_match / import.answer.knowledge_match。
+- Service：worker 合并后在 fillMissingAnswers 前新增文件答案区确定性匹配（题号+章节+题型+唯一候选，0.98）和模型回退（置信度≥0.8、key 唯一）；随后知识库匹配（同 space 全 docs、排除本批次、标签权重、题干/选项 token Top5、模型≥0.85 + 候选合法 + normalize 通过）；证据/ref 写 question；同步 summary/progress/warnings；填充阶段只处理仍 missing 的题。checkpoint 保存 proposal，暂停恢复保留 matched 来源（preserveAnsweredImportQuestions 扩展）。
+- UI：Import 预览徽标/答案依据/匹配来源；进度显示文件/知识库匹配计数；BatchRow 进度；Bank 详情徽标与答案依据；answerSourceMeta + answerRefSummary。文件 42MB 文案/常量/服务端限；RPC 30MB→80MB。
+- 测试：answer-matching.test.mjs 4 项通过（跨块文件答案区、模型回退、知识库匹配、持久化/42MB）；总计 58/58；tsc 0；build + 44 项门禁通过。真实模型答案区抽取效果、极端排版与知识库召回准确率需真实账号验收；未做 embedding / OCR。

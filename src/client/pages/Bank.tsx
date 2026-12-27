@@ -849,6 +849,8 @@ function QuestionCard({
             {question.subject || '未分类'}
           </span>
           <Badge tone={origin.tone} icon={origin.icon} title={origin.detail}>{origin.label}</Badge>
+          {question.answerSource === 'material_matched' ? <Badge tone="success" icon="link" title="按题号/章节匹配同一份文件的答案区">文件答案区 · 已匹配</Badge> : null}
+          {question.answerSource === 'knowledge_matched' ? <Badge tone="success" icon="book" title="从已有知识库检索并确认是同一道题的答案">知识库匹配</Badge> : null}
           {question.answerSource === 'ai_verified' ? <Badge tone="success" icon="check" title="答案由 AI 两次独立解答一致后补齐">AI 补答 · 已校验</Badge> : null}
           {question.answerSource === 'ai_conflict' ? <Badge tone="error" icon="alert" title="两次独立 AI 解答不一致，未写入答案，不用于自动判分">AI 补答 · 冲突</Badge> : null}
           {question.answerSource === 'missing' ? <Badge tone="warning" icon="edit">缺答案</Badge> : null}
@@ -1040,6 +1042,9 @@ function QuestionDetailDrawer({
             {mainAnswer
               ? <MathText text={mainAnswer} className="dsl-bank-answer-text" />
               : <div className="dsl-bank-muted">未设置答案。</div>}
+            {(question.answerSource === 'material_matched' || question.answerSource === 'knowledge_matched') && question.answerEvidence ? (
+              <div className="dsl-bank-detail-note">答案依据：{plainPreview(question.answerEvidence, 180)}</div>
+            ) : null}
 
             {isChoice ? (
               <div className="dsl-bank-answer-spec">

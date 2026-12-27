@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
 import { LearnError } from './store.ts'
 
 export function stripHtml(html: string): { title: string; text: string } {
@@ -246,7 +247,7 @@ export async function resolveInputText(input: { text?: string; url?: string; fil
     const clean = input.base64.replace(/^data:[^;]+;base64,/, '')
     let buffer: Buffer
     try { buffer = Buffer.from(clean, 'base64') } catch { throw new LearnError('INVALID_FILE', '上传的文件内容损坏。') }
-    if (buffer.length > 20 * 1024 * 1024) throw new LearnError('FILE_TOO_LARGE', '文件超过 20MB，请拆分后再导入。')
+    if (buffer.length > MAX_IMPORT_FILE_BYTES) throw new LearnError('FILE_TOO_LARGE', '文件超过 42MB，请拆分后再导入。')
     if (buffer.length === 0) throw new LearnError('EMPTY_FILE', '文件为空。')
     const extracted = await textFromBuffer(sourceName, input.mime ?? '', buffer)
     text = extracted.text

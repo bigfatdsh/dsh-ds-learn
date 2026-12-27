@@ -116,3 +116,12 @@ test('Import Center uses resumable background jobs instead of a blocking preview
   assert.match(importer, /api\.controlImportJob/)
   assert.match(importer, /后台运行/)
 })
+
+test('answer matching sources and 42MB limit are reflected in Import UI contract', () => {
+  const importer = page('Import.tsx')
+  assert.match(importer, /MAX_IMPORT_FILE_BYTES/)
+  assert.match(importer, /单文件 ≤ 42 MB/)
+  assert.match(importer, /material_matched/)
+  assert.match(importer, /knowledge_matched/)
+  assert.match(importer, /文件答案区/)
+})

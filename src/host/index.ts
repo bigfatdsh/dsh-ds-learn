@@ -275,11 +275,11 @@ export async function apply(ctx: any, config?: any): Promise<void> {
     fetch: async (request: Request): Promise<Response> => {
       try {
         const declared = Number(request.headers.get('content-length') ?? NaN)
-        if (Number.isFinite(declared) && declared > 30 * 1024 * 1024) {
+        if (Number.isFinite(declared) && declared > 80 * 1024 * 1024) {
           return Response.json({ error: { code: 'PAYLOAD_TOO_LARGE', message: '请求内容过大。' } }, { status: 413 })
         }
         const raw = await request.text()
-        if (raw.length > 30 * 1024 * 1024) {
+        if (raw.length > 80 * 1024 * 1024) {
           return Response.json({ error: { code: 'PAYLOAD_TOO_LARGE', message: '请求内容过大。' } }, { status: 413 })
         }
         let body: any
