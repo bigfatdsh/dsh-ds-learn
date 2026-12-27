@@ -62,7 +62,7 @@ test('v10 migration corrects file/share/text provenance while preserving manual 
     store.close()
     store = new LearnStore(h.file)
 
-    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 10)
+    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 11)
     assert.ok(store.db.prepare('PRAGMA table_info(import_batches)').all().some(row => row.name === 'enrichment'))
     for (const q of [qFile, qShare, qText]) {
       assert.equal(store.getQuestion(space.id, q.id).aiGenerated, false, `${q.content} should be a real original question`)

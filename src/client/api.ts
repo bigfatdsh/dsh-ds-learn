@@ -1,6 +1,6 @@
 import type {
   AiBudgetInfo, AttemptAnswer, AttemptInput, ImportBatchPage, KnowledgeEdgeInput, KnowledgeNodeInput,
-  QuestionInput, QuizConfig, QuizSubmission, Settings,
+  QuestionInput, QuizConfig, QuizDraftMeta, QuizSubmission, Settings,
 } from '../shared/types.ts'
 import { RpcError, type LearnRpc, type RpcMethod, type RpcParams, type RpcResult, type RpcTransport } from '../shared/rpc.ts'
 
@@ -45,10 +45,13 @@ export const api = {
   selectTag: (tag: string) => rpc('tags.select', { tag }),
   listSessionMeta: (spaceId: string) => rpc('sessions.meta', { spaceId }),
   tagSession: (spaceId: string, sessionId: string, tags: string[], title?: string) => rpc('sessions.tag', { spaceId, sessionId, tags, title }),
+  organizeSession: (spaceId: string, input: { sessionId?: string; text?: string; title?: string; sessionTitle?: string; turn?: number }) => (
+    rpc('sessions.organize', { spaceId, ...input })
+  ),
   listKnowledge: (spaceId: string) => rpc('knowledge.list', { spaceId }),
   getKnowledge: (spaceId: string, id: string) => rpc('knowledge.get', { spaceId, id }),
   importKnowledge: (spaceId: string, input: { title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('knowledge.import', { spaceId, ...input }),
-  updateKnowledge: (spaceId: string, id: string, patch: { title?: string; tags?: string[] }) => rpc('knowledge.update', { spaceId, id, patch }),
+  updateKnowledge: (spaceId: string, id: string, patch: { title?: string; tags?: string[]; text?: string }) => rpc('knowledge.update', { spaceId, id, patch }),
   getKnowledgeDeleteImpact: (spaceId: string, id: string) => rpc('knowledge.deleteImpact', { spaceId, id }),
   deleteKnowledge: (spaceId: string, id: string) => rpc('knowledge.delete', { spaceId, id }),
   generateKnowledgeQuestions: (spaceId: string, id: string) => rpc('knowledge.generateQuestions', { spaceId, id }),
@@ -68,13 +71,19 @@ export const api = {
   restoreQuestion: (spaceId: string, id: string) => rpc('questions.restore', { spaceId, id }),
   getQuestionDeleteImpact: (spaceId: string, id: string) => rpc('questions.deleteImpact', { spaceId, id }),
   deleteQuestion: (spaceId: string, id: string) => rpc('questions.delete', { spaceId, id }),
+  adoptConflictAnswer: (spaceId: string, id: string, candidate: 'first' | 'second') => rpc('questions.adoptConflict', { spaceId, id, candidate }),
   attempt: (spaceId: string, input: AttemptInput) => rpc('questions.attempt', { spaceId, input }),
   createQuiz: (spaceId: string, config: QuizConfig) => rpc('quizzes.create', { spaceId, config }),
   getQuiz: (spaceId: string, id: string) => rpc('quizzes.get', { spaceId, id }),
   listQuizzes: (spaceId: string) => rpc('quizzes.list', { spaceId }),
-  saveDraft: (spaceId: string, id: string, answers: Record<string, AttemptAnswer>) => rpc('quizzes.saveDraft', { spaceId, id, answers }),
+  saveDraft: (spaceId: string, id: string, answers: Record<string, AttemptAnswer>, meta?: QuizDraftMeta) => (
+    rpc('quizzes.saveDraft', { spaceId, id, answers, ...(meta ? { meta } : {}) })
+  ),
   submitQuiz: (spaceId: string, id: string, submission: QuizSubmission) => rpc('quizzes.submit', { spaceId, id, submission }),
-  analyzeQuiz: (spaceId: string, id: string) => rpc('quizzes.analyze', { spaceId, id }),
+  analyzeQuiz: (spaceId: string, id: string, force = false) => rpc('quizzes.analyze', { spaceId, id, ...(force ? { force: true } : {}) }),
+  regradeQuiz: (spaceId: string, quizId: string, itemId: string, score: number, feedback?: string, errorTags?: string[]) => (
+    rpc('quizzes.regrade', { spaceId, quizId, itemId, score, ...(feedback !== undefined ? { feedback } : {}), ...(errorTags ? { errorTags } : {}) })
+  ),
   getGraph: (spaceId: string, sessionId?: string) => rpc('graph.get', { spaceId, sessionId }),
   getNode: (spaceId: string, nodeId: string) => rpc('graph.node', { spaceId, nodeId }),
   createNode: (spaceId: string, input: Partial<KnowledgeNodeInput> & { title: string }) => rpc('graph.createNode', { spaceId, input }),
@@ -104,6 +113,9 @@ export const api = {
   ) => rpc('imports.commit', { spaceId, batchId, selected, ...(allowPartial ? { allowPartial: true } : {}) }),
   enrichImport: (spaceId: string, batchId: string, similarPerQuestion = 1) => (
     rpc('imports.enrich', { spaceId, batchId, similarPerQuestion })
+  ),
+  retryImportConflicts: (spaceId: string, batchId: string, questionIds?: string[]) => (
+    rpc('imports.retryConflicts', { spaceId, batchId, ...(questionIds ? { questionIds } : {}) })
   ),
   undoImport: (spaceId: string, batchId: string) => rpc('imports.undo', { spaceId, batchId }),
   getImportDeleteImpact: (spaceId: string, batchId: string) => rpc('imports.deleteImpact', { spaceId, batchId }),

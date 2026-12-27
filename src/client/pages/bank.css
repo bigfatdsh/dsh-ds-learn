@@ -1438,6 +1438,31 @@
   .dsl-bank-delete-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
+/* ── AI conflict answer review */
+.dsl-bank-conflict { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.dsl-bank-conflict-judge { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.dsl-bank-conflict-candidates { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.dsl-bank-conflict-candidate { display: flex; flex-direction: column; gap: 9px; min-width: 0; padding: 12px; border: 1px solid var(--dsl-border); border-radius: 12px; background: var(--dsl-surface); }
+.dsl-bank-conflict-candidate.is-empty { border-style: dashed; border-color: color-mix(in srgb, var(--dsl-warning) 42%, var(--dsl-border)); }
+.dsl-bank-conflict-candidate-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 10px; flex-wrap: wrap; min-width: 0; }
+.dsl-bank-conflict-candidate-head > div { min-width: 0; }
+.dsl-bank-conflict-candidate-title { margin: 0; color: var(--dsl-ink); font-size: 14px; font-weight: 650; line-height: 1.45; }
+.dsl-bank-conflict-confidence { display: block; margin-top: 2px; color: var(--dsl-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.dsl-bank-conflict-answer { max-height: 220px; overflow: auto; padding: 10px 12px; border: 1px solid var(--dsl-border); border-radius: 10px; background: var(--dsl-surface-2); color: var(--dsl-ink); font-size: 13px; line-height: 1.75; overflow-wrap: anywhere; word-break: break-word; }
+.dsl-bank-conflict-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dsl-bank-conflict-label { color: var(--dsl-muted); font-size: 11.5px; font-weight: 650; }
+.dsl-bank-conflict-text { max-height: 240px; overflow: auto; padding: 9px 10px; border: 1px solid var(--dsl-border); border-radius: 9px; background: var(--dsl-surface-2); color: var(--dsl-ink-2); font-size: 12.5px; line-height: 1.7; overflow-wrap: anywhere; word-break: break-word; }
+.dsl-bank-conflict-raw { margin: 0; white-space: pre-wrap; font-family: var(--dsl-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11.5px; line-height: 1.6; }
+.dsl-bank-conflict-text:focus-visible, .dsl-bank-conflict-answer:focus-visible { outline: 2px solid var(--dsl-accent); outline-offset: 2px; }
+.dsl-bank-conflict-empty { padding: 10px 12px; border: 1px dashed color-mix(in srgb, var(--dsl-warning) 50%, var(--dsl-border)); border-radius: 10px; background: var(--dsl-warning-soft); color: var(--dsl-warning); font-size: 12.5px; line-height: 1.65; overflow-wrap: anywhere; }
+.dsl-bank-conflict-text > :first-child, .dsl-bank-conflict-answer > :first-child { margin-top: 0; }
+.dsl-bank-conflict-text > :last-child, .dsl-bank-conflict-answer > :last-child { margin-bottom: 0; }
+
+@media (max-width: 520px) {
+  .dsl-bank-conflict-candidate { padding: 10px; }
+  .dsl-bank-conflict-candidate-head .dsl-btn { flex: 1 1 100%; }
+}
+
 @media (max-width: 420px) {
   .dsl-bank-numeric-grid {
     grid-template-columns: 1fr;

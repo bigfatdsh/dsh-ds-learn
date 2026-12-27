@@ -3,13 +3,13 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import type {
   AttemptAnswer, BootstrapPayload, FileInfo, ImportPreview, ImportCommitResult, KnowledgeEdgeInput,
-  KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizResultItem, QuizSubmission, Space, TodayPayload,
+  KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizDraftMeta, QuizResultItem, QuizSubmission, Space, TodayPayload,
   QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
   ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
   ImportBatch, ImportJobState, ImportJobProgress, ImportAnswerKey, AiBudgetInfo,
   ImportDeleteImpact, ImportDeleteResult, ImportEnrichment,
 } from '../shared/types.ts'
-import type { LearnRpc, RpcMethod } from '../shared/rpc.ts'
+import type { LearnRpc, RpcMethod, SessionOrganizeResult } from '../shared/rpc.ts'
 import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
 import { renderPdfPages, renderOfficePages, convertImageToPng } from './render.ts'
 import { clamp, normalizeTags, nowIso, pickSubjectColor } from '../shared/util.ts'
@@ -23,7 +23,16 @@ export interface WorkspaceBridge {
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.12.0'
+export interface OrganizeSessionInput {
+  spaceId: string
+  text: string
+  sessionId?: string
+  sessionTitle?: string
+  turn?: number
+  source?: 'auto' | 'manual'
+}
+
+export const APP_VERSION = '0.13.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -201,8 +210,10 @@ export class LearnService {
   private ctx: any
   private gradingTasks = new Map<string, Promise<Quiz>>()
   private analyzingTasks = new Map<string, Promise<Quiz>>()
+  private handoutTasks = new Map<string, Promise<KnowledgeDoc>>()
   private importJobHandles = new Map<string, { promise: Promise<void>; pauseRequested: boolean; cancelRequested: boolean }>()
   private importEnrichmentHandles = new Map<string, Promise<void>>()
+  private sessionOrganizeTasks = new Map<string, Promise<SessionOrganizeResult>>()
 
   constructor(ctx: any, store: LearnStore, dataDir: string, bridge?: WorkspaceBridge) {
     this.ctx = ctx
@@ -251,6 +262,123 @@ export class LearnService {
     }
   }
 
+  sweepExpiredQuizzes(nowMs = Date.now()): number {
+    return this.store.sweepExpiredQuizzes(nowMs)
+  }
+
+  async organizeSession(input: OrganizeSessionInput): Promise<SessionOrganizeResult> {
+    const spaceId = String(input?.spaceId ?? '').trim()
+    this.store.getSpace(spaceId)
+    const text = String(input?.text ?? '').trim()
+    if (!text) {
+      throw new LearnError('MISSING_SESSION_TEXT', '当前没有可读取的历史会话文本；请通过 text 参数提供要整理的会话内容。')
+    }
+    let turn: number | undefined
+    if (input.turn !== undefined && input.turn !== null) {
+      const parsedTurn = Number(input.turn)
+      if (!Number.isInteger(parsedTurn) || parsedTurn < 0) {
+        throw new LearnError('BAD_REQUEST', 'turn 必须是非负整数。')
+      }
+      turn = parsedTurn
+    }
+    const rawSessionId = String(input.sessionId ?? '').trim().slice(0, 200)
+    const textHash = createHash('sha256').update(text).digest('hex').slice(0, 16)
+    const sessionId = rawSessionId || `manual_${textHash}`
+    const sessionTitle = this.sessionTitleFor(spaceId, sessionId, input.sessionTitle)
+    const dedupeKey = rawSessionId && turn !== undefined
+      ? `space:${spaceId}:session:${rawSessionId}:turn:${turn}`
+      : `space:${spaceId}:text:${sessionId}:${textHash}${turn !== undefined ? `:turn:${turn}` : ''}`
+    const running = this.sessionOrganizeTasks.get(dedupeKey)
+    if (running) return running
+
+    let task!: Promise<SessionOrganizeResult>
+    task = (async (): Promise<SessionOrganizeResult> => {
+      const previous = this.store.findOrganizeAudit(spaceId, dedupeKey)
+      if (previous) {
+        return {
+          spaceId, sessionId, sessionTitle, ...(turn !== undefined ? { turn } : {}),
+          created: 0, createdNodes: [], skipped: true, skippedReason: 'already-organized', auditId: previous.id,
+        }
+      }
+      const result = await this.ai.analyzeTurn({
+        spaceId, sessionId, sessionTitle, text, ...(turn !== undefined ? { turn } : {}),
+      })
+      const source = { kind: 'session' as const, sessionId, sessionTitle, ...(turn !== undefined ? { turn } : {}) }
+      const allowedKinds = new Set(['concept', 'mistake', 'technique', 'formula', 'pitfall', 'example', 'link', 'other'])
+      const outcome = this.store.withTransaction(() => {
+        const createdNodes: SessionOrganizeResult['createdNodes'] = []
+        for (const n of result.data.nodes.slice(0, 4)) {
+          const kind = allowedKinds.has(n.kind) ? n.kind : 'concept'
+          const existing = this.store.findNodeByTitle(spaceId, n.title, kind as any)
+          if (existing) {
+            const sessions = [...new Set([...existing.sessionIds, sessionId])]
+            if (sessions.length !== existing.sessionIds.length) this.store.updateNode(spaceId, existing.id, { sessionIds: sessions })
+            continue
+          }
+          if (n.parentTitle) {
+            const parentTitle = String(n.parentTitle).trim()
+            const sameAsChild = parentTitle.toLowerCase() === String(n.title).trim().toLowerCase()
+            if (parentTitle && !sameAsChild && !this.store.findNodeByTitle(spaceId, parentTitle, 'concept')) {
+              try {
+                const parent = this.store.createNode({
+                  spaceId, kind: 'concept', title: parentTitle, summary: '', contentMarkdown: '',
+                  source, sessionIds: [sessionId], aiGenerated: true, status: 'pending', tags: [],
+                })
+                createdNodes.push({ id: parent.id, title: parent.title, implicit: true })
+              } catch { /* duplicate or malformed implicit parent */ }
+            }
+          }
+          try {
+            const node = this.store.createNode({
+              spaceId, kind: kind as any, title: n.title, summary: n.summary, contentMarkdown: n.contentMarkdown,
+              source, sessionIds: [sessionId], aiGenerated: true, status: 'pending', tags: [],
+            })
+            createdNodes.push({ id: node.id, title: node.title, ...(n.parentTitle ? { parentTitle: n.parentTitle } : {}) })
+          } catch { /* skip malformed node */ }
+        }
+        for (const c of createdNodes) {
+          if (!c.parentTitle) continue
+          const parent = this.store.findNodeByTitle(spaceId, c.parentTitle, 'concept')
+          if (parent && parent.id !== c.id) {
+            try { this.store.updateNode(spaceId, c.id, { parentId: parent.id }) } catch { /* ignore */ }
+          }
+        }
+        for (const e of result.data.edges.slice(0, 6)) {
+          const from = this.store.findNodeByTitle(spaceId, e.fromTitle)
+          const to = this.store.findNodeByTitle(spaceId, e.toTitle)
+          if (!from || !to || from.id === to.id) continue
+          try { this.store.createEdge({ spaceId, from: from.id, to: to.id, relation: e.relation as any, aiGenerated: true, status: 'pending' }) } catch { /* ignore */ }
+        }
+        const created = createdNodes.length
+        const summary = created > 0
+          ? `AI 从会话整理了 ${created} 个待确认知识点`
+          : 'AI 整理会话：没有新增待确认知识点'
+        const auditId = this.store.recordAudit(spaceId, 'ai.organize', summary, {
+          sessionId, sessionTitle, turn, source: input.source ?? 'manual', dedupeKey,
+          created, nodes: createdNodes.map(n => n.title),
+          implicitParents: createdNodes.filter(n => n.implicit).map(n => n.title),
+        }, 'session', sessionId)
+        return { createdNodes, auditId }
+      })
+      return {
+        spaceId, sessionId, sessionTitle, ...(turn !== undefined ? { turn } : {}),
+        created: outcome.createdNodes.length, createdNodes: outcome.createdNodes,
+        skipped: false, auditId: outcome.auditId, jobId: result.jobId,
+        ...(result.warnings?.length ? { warnings: result.warnings } : {}),
+      }
+    })().finally(() => {
+      if (this.sessionOrganizeTasks.get(dedupeKey) === task) this.sessionOrganizeTasks.delete(dedupeKey)
+    })
+    this.sessionOrganizeTasks.set(dedupeKey, task)
+    return task
+  }
+
+  private sessionTitleFor(spaceId: string, sessionId: string, explicit?: string): string {
+    const given = String(explicit ?? '').trim()
+    if (given) return given.slice(0, 200)
+    return this.store.getSessionMeta(spaceId, sessionId)?.title?.trim().slice(0, 200) || '学习会话'
+  }
+
   private getSpaceId(params: any): string {
     const id = String(params?.spaceId ?? '')
     if (!id) throw new LearnError('MISSING_SPACE', '缺少学习区。')
@@ -265,23 +393,44 @@ export class LearnService {
   }
 
   private async createQuiz(spaceId: string, config: QuizConfig): Promise<Quiz> {
-    let count = clamp(Math.trunc(Number(config.count) || 5), 1, 60)
+    const rawCount = (config as any).count
+    let count = 5
+    if (rawCount !== undefined) {
+      if (typeof rawCount !== 'number' || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 60) {
+        throw new LearnError('BAD_REQUEST', '题目数量 count 必须是 1–60 的整数。')
+      }
+      count = rawCount
+    }
     const timeLimitSec = clamp(Math.trunc(Number(config.timeLimitSec) || 0), 0, 7200)
     const activeTag = this.store.getActiveTag()
+    const rawOrigin = (config as any).questionOrigin
+    if (rawOrigin !== undefined && rawOrigin !== null && rawOrigin !== 'original' && rawOrigin !== 'ai' && rawOrigin !== 'mixed') {
+      throw new LearnError('BAD_REQUEST', '题目来源范围无效，只能是 original、ai 或 mixed。')
+    }
+    const questionOrigin: NonNullable<QuizConfig['questionOrigin']> = rawOrigin === 'original' ? 'original' : rawOrigin === 'ai' ? 'ai' : 'mixed'
     let typeCounts: Partial<Record<QuestionType, number>> | undefined
-    if (config.typeCounts && typeof config.typeCounts === 'object') {
-      const cleaned: Partial<Record<QuestionType, number>> = {}
-      for (const type of QUIZ_TYPES) {
-        const n = clamp(Math.trunc(Number((config.typeCounts as any)[type]) || 0), 0, 20)
-        if (n > 0) cleaned[type] = n
+    if (config.typeCounts !== undefined && config.typeCounts !== null) {
+      if (typeof config.typeCounts !== 'object' || Array.isArray(config.typeCounts)) {
+        throw new LearnError('BAD_REQUEST', '题型数量配置格式无效。')
       }
-      const total = Object.values(cleaned).reduce((s, n) => s + (n ?? 0), 0)
-      if (total < 1) throw new LearnError('EMPTY_QUIZ', '请至少为一个题型选择数量。')
-      if (total > 60) throw new LearnError('QUIZ_TOO_LARGE', '总题量不能超过 60 道。')
+      const cleaned: Partial<Record<QuestionType, number>> = {}
+      let total = 0
+      for (const [key, raw] of Object.entries(config.typeCounts as Record<string, unknown>)) {
+        if (!QUIZ_TYPES.includes(key as QuestionType)) {
+          throw new LearnError('BAD_REQUEST', `未知题型：${key}`)
+        }
+        if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 20) {
+          throw new LearnError('BAD_REQUEST', `题型 ${key} 的数量必须是 0–20 的整数。`)
+        }
+        if (raw > 0) cleaned[key as QuestionType] = raw
+        total += raw
+      }
+      if (total < 1) throw new LearnError('BAD_REQUEST', '请至少为一个题型选择数量。')
+      if (total > 60) throw new LearnError('BAD_REQUEST', '总题量不能超过 60 道。')
       typeCounts = cleaned
       count = total
     }
-    const full: QuizConfig = { ...config, count, timeLimitSec, typeCounts, tag: activeTag || config.tag }
+    const full: QuizConfig = { ...config, count, timeLimitSec, typeCounts, tag: activeTag || config.tag, questionOrigin }
     const mode = full.mode === 'smart' ? 'smart' : 'basic'
     full.mode = mode
     if (mode === 'basic' && typeCounts) {
@@ -306,10 +455,17 @@ export class LearnService {
       const out = shortage()
       return QUIZ_TYPES.filter(t => (out[t] ?? 0) > 0).map(t => `${typeLabel(t)} ${out[t]} 道`).join('、')
     }
+    const originalOnly = questionOrigin === 'original'
+    const matchesOrigin = (q: Question): boolean => questionOrigin === 'original'
+      ? (!q.aiGenerated && q.source?.kind !== 'ai')
+      : questionOrigin === 'ai' ? (q.aiGenerated || q.source?.kind === 'ai') : true
     if (mode === 'basic') {
       if (picked.length < count) {
         const missing = typeCounts ? `缺少：${shortageLabel()}。` : ''
-        throw new LearnError('NOT_ENOUGH_QUESTIONS', `这个范围里只有 ${picked.length} 道可自动判分的题，不够 ${count} 道。${missing}可以减少题量、补充题库，或改用智能做题。`, { requested: count, available: picked.length, shortage: shortage() })
+        const message = originalOnly
+          ? `原题范围里只有 ${picked.length} 道可自动判分的题，不够 ${count} 道。${missing}可切换混合或 AI 生成，或补充原题；基础做题也可以减少题量。`
+          : `这个范围里只有 ${picked.length} 道可自动判分的题，不够 ${count} 道。${missing}可以减少题量、补充题库，或改用智能做题。`
+        throw new LearnError('NOT_ENOUGH_QUESTIONS', message, { requested: count, available: picked.length, shortage: shortage(), questionOrigin })
       }
       return this.store.createQuiz(spaceId, full, { questionIds: picked.map(q => q.id) })
     }
@@ -320,7 +476,10 @@ export class LearnService {
     let seedParent: string | undefined
     let seeds: Question[] = []
     let requestedVariants = count - ids.length
-    if (ids.length < count && full.includeAiVariants !== false && this.store.getSettings().autoVariants) {
+    if (ids.length < count && !originalOnly && full.includeAiVariants === true && !this.store.getSettings().autoVariants) {
+      throw new LearnError('AI_DISABLED', '自动生成变式已在设置中关闭，请到设置中开启，或关闭 AI 补题后重试。')
+    }
+    if (ids.length < count && !originalOnly && full.includeAiVariants !== false && this.store.getSettings().autoVariants) {
       try {
         const settings = this.store.getSettings()
         if (settings.dailyAiLimit <= 0) throw new LearnError('AI_DISABLED', '后台 AI 已关闭')
@@ -337,6 +496,7 @@ export class LearnService {
         const gen = await this.ai.generateQuizVariants({
           spaceId, config: full, need, seeds: seedsPayload,
           typePlan: typeCounts ? planList : undefined,
+          subject: full.subject, difficulty: full.difficulty, seedParent,
         })
         variants = gen.data.slice(0, need)
         aiJobId = gen.jobId
@@ -373,7 +533,7 @@ export class LearnService {
               tags: [...new Set([...(qi.tags ?? []), ...(activeTag ? [activeTag] : [])])],
               parentQuestionId: qi.parentQuestionId ?? seedParent, status: 'active',
             })
-            if (!created.duplicate && !ids.includes(created.id)) {
+            if (matchesOrigin(created) && !created.duplicate && !ids.includes(created.id)) {
               ids.push(created.id)
               haveByType[created.type] = (haveByType[created.type] ?? 0) + 1
             }
@@ -382,7 +542,7 @@ export class LearnService {
         if (ids.length < count) {
           const missing = typeCounts ? `缺少：${shortageLabel()}。` : ''
           const warningSuffix = aiWarning ? `；AI 补题警告：${aiWarning}` : ''
-          throw new LearnError('NOT_ENOUGH_QUESTIONS', `AI 变式没有补齐所需题型（可用 ${ids.length}/${count} 道${typeCounts ? `，${missing}` : ''}）${warningSuffix}。请重试或调整题型数量。`, { requested: count, available: ids.length, shortage: shortage(), ai: aiWarning })
+          throw new LearnError('NOT_ENOUGH_QUESTIONS', `AI 变式没有补齐所需题型（可用 ${ids.length}/${count} 道${typeCounts ? `，${missing}` : ''}）${warningSuffix}。请重试或调整题型数量。`, { requested: count, available: ids.length, shortage: shortage(), ai: aiWarning, questionOrigin })
         }
         return this.store.createQuiz(spaceId, full, { questionIds: ids })
       })
@@ -390,7 +550,10 @@ export class LearnService {
     if (ids.length < count) {
       const suffix = aiWarning ? `；AI 补题未成功：${aiWarning}` : ''
       const missing = typeCounts ? `缺少：${shortageLabel()}。` : ''
-      throw new LearnError('NOT_ENOUGH_QUESTIONS', `题库里符合范围的题只有 ${picked.length} 道，不够 ${count} 道。${missing}${suffix}。可以补充题库，或进行基础做题/减少题量。`, { requested: count, available: ids.length, ai: aiWarning, shortage: shortage() })
+      const message = originalOnly
+        ? `原题范围里只有 ${picked.length} 道可用题，不够 ${count} 道。${missing}${suffix}。可切换混合或 AI 生成，或补充原题。`
+        : `题库里符合范围的题只有 ${picked.length} 道，不够 ${count} 道。${missing}${suffix}。可以补充题库，或进行基础做题/减少题量。`
+      throw new LearnError('NOT_ENOUGH_QUESTIONS', message, { requested: count, available: ids.length, ai: aiWarning, shortage: shortage(), questionOrigin })
     }
     return this.store.createQuiz(spaceId, full, { questionIds: ids })
   }
@@ -409,6 +572,8 @@ export class LearnService {
   private async gradePendingQuizInner(spaceId: string, quizId: string): Promise<Quiz> {
     let quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
     if (quiz.status === 'active') return quiz
+    const dropped = this.store.dropIneligiblePendingQuizAttempts(spaceId, quizId)
+    if (dropped > 0) quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
     const pending = (quiz.results ?? []).filter(r => r.gradedBy === 'pending')
     if (pending.length === 0) return quiz
     const warnings: string[] = []
@@ -464,22 +629,34 @@ export class LearnService {
     return quiz
   }
 
-  private async analyzeQuiz(spaceId: string, quizId: string): Promise<Quiz> {
+  private async analyzeQuiz(spaceId: string, quizId: string, force = false): Promise<Quiz> {
     const key = `${spaceId}:${quizId}:analysis`
     const running = this.analyzingTasks.get(key)
     if (running) return running
-    const task = this.analyzeQuizInner(spaceId, quizId).finally(() => {
+    const task = this.analyzeQuizInner(spaceId, quizId, force).finally(() => {
       if (this.analyzingTasks.get(key) === task) this.analyzingTasks.delete(key)
     })
     this.analyzingTasks.set(key, task)
     return task
   }
 
-  private async analyzeQuizInner(spaceId: string, quizId: string): Promise<Quiz> {
+  private async analyzeQuizInner(spaceId: string, quizId: string, force = false): Promise<Quiz> {
     let quiz = await this.gradePendingQuiz(spaceId, quizId)
     if (quiz.status === 'active') throw new LearnError('QUIZ_ACTIVE', '先交卷，再让 AI 分析。')
-    const analysis = await this.ai.analyzeQuiz(spaceId, quizId, quiz)
-    return this.store.setQuizAnalysis(spaceId, quizId, analysis)
+    const pendingCount = (quiz.results ?? []).filter(result => result.gradedBy === 'pending').length
+    if (pendingCount > 0) {
+      return { ...quiz, analysisError: `仍有 ${pendingCount} 道题待批改，请先完成批改后再分析。` }
+    }
+    if (!force && quiz.report?.aiAnalysis) return quiz
+    try {
+      const analysis = await this.ai.analyzeQuiz(spaceId, quizId, quiz)
+      return this.store.setQuizAnalysis(spaceId, quizId, analysis)
+    } catch (error: any) {
+      const message = String(error?.message ?? error).slice(0, 300) || 'AI 分析失败'
+      this.noteAiWarning(spaceId, 'quiz.analyze', `测验分析失败：${message}`, { quizId }, 'quiz', quizId)
+      quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
+      return { ...quiz, analysisError: message }
+    }
   }
 
   private answerTextKey(value: unknown): string {
@@ -1914,10 +2091,32 @@ export class LearnService {
 
   private backup(spaceId: string): unknown {
     const space = this.store.getSpace(spaceId)
-    const tables = ['session_meta', 'knowledge_docs', 'knowledge_chunks', 'nodes', 'edges', 'questions', 'question_nodes', 'attempts', 'quizzes', 'quiz_items', 'quiz_reports', 'import_batches', 'files']
+    const tables = [
+      'spaces', 'settings', 'session_meta', 'knowledge_docs', 'knowledge_chunks', 'nodes', 'edges', 'questions',
+      'question_nodes', 'attempts', 'quizzes', 'quiz_items', 'quiz_reports', 'import_batches', 'import_chunks',
+      'import_batch_items', 'ai_jobs', 'audit', 'files',
+    ]
     const data: Record<string, unknown[]> = {}
     for (const t of tables) {
-      if (t === 'question_nodes') {
+      if (t === 'spaces') {
+        data[t] = this.store.db.prepare('SELECT * FROM spaces WHERE id=?').all(spaceId)
+      } else if (t === 'settings') {
+        data[t] = this.store.db.prepare('SELECT key, value FROM settings ORDER BY key').all()
+      } else if (t === 'import_chunks') {
+        data[t] = this.store.db.prepare(
+          'SELECT ic.* FROM import_chunks ic JOIN import_batches b ON b.id=ic.batch_id WHERE b.space_id=? ORDER BY ic.batch_id, ic.chunk_index',
+        ).all(spaceId)
+      } else if (t === 'import_batch_items') {
+        data[t] = this.store.db.prepare(
+          'SELECT ibi.* FROM import_batch_items ibi JOIN import_batches b ON b.id=ibi.batch_id WHERE b.space_id=? ORDER BY ibi.batch_id, ibi.entity_kind, ibi.entity_id',
+        ).all(spaceId)
+      } else if (t === 'ai_jobs') {
+        data[t] = this.store.db.prepare(
+          'SELECT * FROM ai_jobs WHERE space_id=? OR batch_id IN (SELECT id FROM import_batches WHERE space_id=?) ORDER BY created_at, id',
+        ).all(spaceId, spaceId)
+      } else if (t === 'audit') {
+        data[t] = this.store.db.prepare('SELECT * FROM audit WHERE space_id=? ORDER BY at, id').all(spaceId)
+      } else if (t === 'question_nodes') {
         data[t] = this.store.db.prepare('SELECT qn.* FROM question_nodes qn JOIN questions q ON q.id=qn.question_id WHERE q.space_id=?').all(spaceId)
       } else if (t === 'knowledge_chunks') {
         data[t] = this.store.db.prepare('SELECT kc.* FROM knowledge_chunks kc JOIN knowledge_docs d ON d.id=kc.doc_id WHERE d.space_id=?').all(spaceId)
@@ -2004,11 +2203,61 @@ export class LearnService {
     }
   }
 
+  private resolveHandoutTag(spaceId: string, p: any): string {
+    const explicit = p?.tag !== undefined && p?.tag !== null
+    if (explicit && typeof p.tag !== 'string') throw new LearnError('BAD_REQUEST', '标签格式不合法。')
+    const tag = (explicit ? p.tag : this.store.getActiveTag()).trim()
+    if (!tag) return ''
+    const known = this.store.listAllTags(spaceId).includes(tag)
+      || this.store.listNodes(spaceId, '', false).some(n => n.tags.includes(tag))
+      || this.store.listQuestions(spaceId, { tag, limit: 1, includeArchived: true }, '').total > 0
+    if (!known) throw new LearnError('TAG_NOT_FOUND', `标签「${tag}」不存在。`)
+    return tag
+  }
+
+  /** Same space, tag and material snapshot share one in-flight generation. */
+  private handoutScopeFingerprint(spaceId: string, tag: string): string {
+    const docs = this.store.listKnowledgeDocs(spaceId, tag)
+      .filter(d => d.kind !== 'handout')
+      .map(d => [d.id, d.updatedAt, d.chunkCount])
+    const nodes = this.store.listNodes(spaceId, tag, false).map(n => [n.id, n.updatedAt, n.tags])
+    const listed = this.store.listQuestions(spaceId, { limit: 8 }, tag)
+    const questions = listed.items.map(q => [q.id, q.updatedAt, q.version])
+    return createHash('sha1').update(JSON.stringify({ docs, nodes, questions, total: listed.total })).digest('hex')
+  }
+
+  private handoutHasSourceCitation(markdown: string): boolean {
+    return /\[来源\s*[：:]\s*[^\]]+\]/.test(markdown)
+      || /(?:^|\r?\n)[ \t]{0,3}#{1,6}[ \t]*参考来源[ \t]*(?:\r?\n|$)/.test(markdown)
+      || /(?:^|\r?\n)[ \t]*参考来源[ \t]*[：:]/.test(markdown)
+  }
+
+  private handoutReferenceSection(titles: string[]): string {
+    const unique = [...new Set(titles.map(title => String(title ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean))]
+    const lines = unique.length > 0
+      ? unique.map(title => `- ${title}`)
+      : ['- 本次生成仅使用了题库例题，未引用知识库资料或知识点。']
+    return `\n\n## 参考来源\n\n${lines.join('\n')}\n`
+  }
+
   private async generateHandout(spaceId: string, p: any): Promise<KnowledgeDoc> {
-    const activeTag = this.store.getActiveTag()
+    const tag = this.resolveHandoutTag(spaceId, p)
+    const key = `${spaceId}\u0000${tag}\u0000${this.handoutScopeFingerprint(spaceId, tag)}`
+    const inFlight = this.handoutTasks.get(key)
+    if (inFlight) return inFlight
+    const task = this.generateHandoutNow(spaceId, p, tag)
+    this.handoutTasks.set(key, task)
+    try {
+      return await task
+    } finally {
+      if (this.handoutTasks.get(key) === task) this.handoutTasks.delete(key)
+    }
+  }
+
+  private async generateHandoutNow(spaceId: string, p: any, activeTag: string): Promise<KnowledgeDoc> {
     const docs = this.store.listKnowledgeDocs(spaceId, activeTag).filter(d => d.kind !== 'handout')
-    const nodes = this.store.listNodes(spaceId)
-    const questionList = this.store.listQuestions(spaceId, { limit: 8 } as any)
+    const nodes = this.store.listNodes(spaceId, activeTag, false)
+    const questionList = this.store.listQuestions(spaceId, { limit: 8 }, activeTag)
     const questions = questionList.items
     const totalQuestions = Number(questionList.total ?? questions.length)
     const PER_DOC_CHARS = 9000
@@ -2060,27 +2309,53 @@ export class LearnService {
     let truncated = truncatedDocs.length > 0 || omittedSources.length > 0
     // Keep the entire prompt corpus within the same 30k limit, including the knowledge-tree
     // and example sections. Counts below reflect what was actually included.
+    const NODE_SUMMARY_CHARS = 220
+    const QUESTION_STEM_CHARS = 500
+    const QUESTION_ANSWER_CHARS = 300
     let includedNodeCount = 0
+    const includedNodeTitles: string[] = []
+    let nodeSummaryTruncatedCount = 0
     if (nodes.length > 0) {
-      const lines = nodes.slice(0, 60).map(n => `- ${n.title}（${n.kind}）：${String(n.summary ?? '').slice(0, 220)}`)
+      const lines = nodes.slice(0, 60).map(n => {
+        const summary = String(n.summary ?? '')
+        return {
+          title: n.title,
+          line: `- ${n.title}（${n.kind}）：${summary.slice(0, NODE_SUMMARY_CHARS)}`,
+          summaryTruncated: summary.length > NODE_SUMMARY_CHARS,
+        }
+      })
       let section = '\n\n### 知识树知识点\n'
-      for (const line of lines) {
-        const piece = (includedNodeCount === 0 ? '' : '\n') + line
+      for (const item of lines) {
+        const piece = (includedNodeCount === 0 ? '' : '\n') + item.line
         if (corpus.length + section.length + piece.length > MATERIAL_CORPUS_CHARS) break
         section += piece
         includedNodeCount += 1
+        includedNodeTitles.push(item.title)
+        if (item.summaryTruncated) nodeSummaryTruncatedCount += 1
       }
       if (includedNodeCount > 0) corpus += section
     }
     let includedQuestionCount = 0
+    let questionStemTruncatedCount = 0
+    let questionAnswerTruncatedCount = 0
     if (questions.length > 0) {
-      const lines = questions.slice(0, 8).map((q, i) => `${i + 1}. [${typeLabel(q.type)}] ${q.content.slice(0, 500)}\n答案：${(q.answerText || '').slice(0, 300) || JSON.stringify(q.answer).slice(0, 300)}`)
+      const lines = questions.slice(0, 8).map((q, i) => {
+        const stem = String(q.content ?? '')
+        const answer = String(q.answerText || '') || JSON.stringify(q.answer ?? '')
+        return {
+          line: `${i + 1}. [${typeLabel(q.type)}] ${stem.slice(0, QUESTION_STEM_CHARS)}\n答案：${answer.slice(0, QUESTION_ANSWER_CHARS)}`,
+          stemTruncated: stem.length > QUESTION_STEM_CHARS,
+          answerTruncated: answer.length > QUESTION_ANSWER_CHARS,
+        }
+      })
       let section = '\n\n### 例题与参考答案\n'
-      for (const line of lines) {
-        const piece = (includedQuestionCount === 0 ? '' : '\n') + line
+      for (const item of lines) {
+        const piece = (includedQuestionCount === 0 ? '' : '\n') + item.line
         if (corpus.length + section.length + piece.length > MATERIAL_CORPUS_CHARS) break
         section += piece
         includedQuestionCount += 1
+        if (item.stemTruncated) questionStemTruncatedCount += 1
+        if (item.answerTruncated) questionAnswerTruncatedCount += 1
       }
       if (includedQuestionCount > 0) corpus += section
     }
@@ -2092,6 +2367,19 @@ export class LearnService {
       truncated = true
       warnings.push(`共 ${totalQuestions} 道例题，仅纳入前 ${includedQuestionCount} 道`)
     }
+    const fieldTruncations = {
+      nodeSummary: { count: nodeSummaryTruncatedCount, limit: NODE_SUMMARY_CHARS },
+      questionStem: { count: questionStemTruncatedCount, limit: QUESTION_STEM_CHARS },
+      questionAnswer: { count: questionAnswerTruncatedCount, limit: QUESTION_ANSWER_CHARS },
+    }
+    if (nodeSummaryTruncatedCount + questionStemTruncatedCount + questionAnswerTruncatedCount > 0) {
+      truncated = true
+      const parts: string[] = []
+      if (nodeSummaryTruncatedCount > 0) parts.push(`${nodeSummaryTruncatedCount} 个知识点摘要仅保留前 ${NODE_SUMMARY_CHARS} 字`)
+      if (questionStemTruncatedCount > 0) parts.push(`${questionStemTruncatedCount} 道例题题干仅保留前 ${QUESTION_STEM_CHARS} 字`)
+      if (questionAnswerTruncatedCount > 0) parts.push(`${questionAnswerTruncatedCount} 道例题答案仅保留前 ${QUESTION_ANSWER_CHARS} 字`)
+      warnings.push(`部分字段被截断：${parts.join('；')}`)
+    }
     if (!corpus.trim()) throw new LearnError('NO_MATERIAL', activeTag ? `标签「${activeTag}」下还没有可用于生成讲义的资料或知识点。` : '还没有可用于生成讲义的资料或知识点。')
     const title = String(p.title ?? '').trim() || `${activeTag || '综合'}整合讲义`
     const coverage = {
@@ -2102,7 +2390,11 @@ export class LearnService {
     const coverageNotice = truncated && warnings.length > 0
       ? `> **覆盖提示**：${warnings.join('；')}。以上限制会影响讲义完整性，请以原始资料为准。\n\n`
       : ''
-    const markdown = coverageNotice + res.data.markdown
+    const citationAppended = !this.handoutHasSourceCitation(res.data.markdown)
+    const referenceSection = citationAppended
+      ? this.handoutReferenceSection([...includedDocs.map(d => d.title), ...includedNodeTitles])
+      : ''
+    const markdown = coverageNotice + res.data.markdown + referenceSection
     const sourceParts: string[] = []
     if (docs.length > 0) {
       sourceParts.push(truncatedDocs.length > 0 || omittedSources.length > 0 ? `参考 ${includedDocs.length}/${docs.length} 份资料` : `汇总 ${docs.length} 份资料`)
@@ -2114,7 +2406,7 @@ export class LearnService {
       spaceId, title: res.data.title || title, kind: 'handout', tags: activeTag ? [activeTag] : [],
       source: {
         kind: 'ai', note: sourceNote, at: nowIso(), truncated,
-        includedDocIds: includedDocs.map(d => d.id), omittedSources, warnings,
+        includedDocIds: includedDocs.map(d => d.id), omittedSources, warnings, fieldTruncations, citationAppended,
       },
       text: markdown,
       meta: {
@@ -2123,11 +2415,13 @@ export class LearnService {
         nodeCount: nodes.length, questionCount: totalQuestions,
         includedNodeCount, includedQuestionCount,
         truncated, includedDocIds: includedDocs.map(d => d.id), omittedSources, partialSources: truncatedDocs, warnings,
+        fieldTruncations, citationAppended,
         coverage: {
           limits: { perDocChars: PER_DOC_CHARS, materialCorpusChars: MATERIAL_CORPUS_CHARS },
           docs: { total: docs.length, included: includedDocs.length, partial: truncatedDocs.length, omitted: omittedSources.length },
           nodes: { total: nodes.length, included: includedNodeCount },
           questions: { total: totalQuestions, included: includedQuestionCount },
+          fieldTruncations,
         },
       },
     })
@@ -2235,6 +2529,78 @@ export class LearnService {
     this.store.setImportEnrichment(spaceId, batchId, state)
     let task!: Promise<void>
     task = Promise.resolve().then(() => this.runImportEnrichment(spaceId, batchId))
+      .catch(async (error: any) => {
+        if (String(error?.code ?? '') === 'IMPORT_NOT_FOUND') return
+        await this.failImportEnrichmentQuietly(spaceId, batchId, error)
+      })
+      .finally(() => {
+        if (this.importEnrichmentHandles.get(batchId) === task) this.importEnrichmentHandles.delete(batchId)
+      })
+    this.importEnrichmentHandles.set(batchId, task)
+    return this.store.getImportBatch(spaceId, batchId)
+  }
+
+  private startImportConflictRetry(spaceId: string, batchId: string, questionIds?: unknown): ImportBatch {
+    const batch = this.store.getImportBatch(spaceId, batchId)
+    if (batch.status !== 'committed') {
+      throw new LearnError('IMPORT_NOT_COMMITTED', '只有已提交的导入批次才能重试冲突题。')
+    }
+    if (this.importJobHandles.has(batchId)) {
+      throw new LearnError('IMPORT_BUSY', '任务仍在运行，请先取消并等待收尾……', { batchId })
+    }
+    if (this.importEnrichmentHandles.has(batchId)) {
+      throw new LearnError('IMPORT_BUSY', 'AI 补全正在后台进行…', { batchId })
+    }
+    let selectedIds: string[] | undefined
+    if (questionIds !== undefined) {
+      if (!Array.isArray(questionIds) || questionIds.some(id => typeof id !== 'string' || !id.trim())) {
+        throw new LearnError('BAD_REQUEST', 'questionIds 必须是题目 ID 数组。')
+      }
+      selectedIds = [...new Set(questionIds.map(id => String(id).trim()))]
+      if (selectedIds.length === 0) throw new LearnError('BAD_REQUEST', '请至少选择一道冲突题。')
+    }
+    const active = this.store.listImportOwnedQuestions(spaceId, batchId).filter(q => q.status !== 'archived')
+    const selected = active.filter(q => q.answerSource === 'ai_conflict' && (!selectedIds || selectedIds.includes(q.id)))
+    if (selected.length === 0) {
+      throw new LearnError('BAD_REQUEST', '当前批次没有可重试的 AI 冲突题。')
+    }
+    const now = nowIso()
+    const previous = batch.enrichment
+    const per = previous?.similar?.perQuestion ?? 1
+    const base: ImportEnrichment = {
+      state: 'queued',
+      stage: 'answers',
+      startedAt: previous?.startedAt ?? now,
+      updatedAt: now,
+      callsUsed: previous?.callsUsed ?? 0,
+      budgetBlocked: false,
+      retryable: true,
+      message: '正在重试冲突题答案…',
+      classification: previous?.classification ?? { total: 0, updated: 0, failed: 0, skipped: 0 },
+      answers: previous?.answers ? { ...previous.answers, error: undefined } : { total: 0, filled: 0, conflicts: 0, unresolved: 0 },
+      similar: {
+        ...(previous?.similar ?? { perQuestion: per, requested: 0, created: 0, duplicates: 0, failed: 0 }),
+        perQuestion: per, duplicates: previous?.similar?.duplicates ?? 0, error: undefined,
+      },
+    }
+    const state = this.recomputeImportEnrichmentStats(spaceId, batchId, base).enrichment
+    state.state = 'queued'
+    state.stage = 'answers'
+    state.updatedAt = now
+    state.finishedAt = undefined
+    state.budgetBlocked = false
+    state.retryable = true
+    state.message = '正在重试冲突题答案…'
+    this.store.setImportEnrichment(spaceId, batchId, state)
+    const targetIds = selected.map(q => q.id)
+    try {
+      this.store.recordAudit(
+        spaceId, 'import.enrich.retry.start', `开始重试 ${targetIds.length} 道冲突题`,
+        { batchId, questionIds: targetIds }, 'import', batchId,
+      )
+    } catch { /* audit is best-effort for retry launch */ }
+    let task!: Promise<void>
+    task = Promise.resolve().then(() => this.runImportConflictRetry(spaceId, batchId, targetIds))
       .catch(async (error: any) => {
         if (String(error?.code ?? '') === 'IMPORT_NOT_FOUND') return
         await this.failImportEnrichmentQuietly(spaceId, batchId, error)
@@ -2455,114 +2821,11 @@ export class LearnService {
         originals = this.store.listImportOwnedQuestions(spaceId, batchId).filter(q => q.status !== 'archived')
         const answerCandidates = originals.filter(q => q.answerSource === 'missing')
         state.answers!.total = answerCandidates.length
-        const answerGroups = new Map<number, typeof answerCandidates>()
-        for (const q of answerCandidates) {
-          const rawIndex = (q.source as any)?.chunkIndex
-          const chunkIndex = typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : -1
-          const group = answerGroups.get(chunkIndex) ?? []
-          group.push(q)
-          answerGroups.set(chunkIndex, group)
-        }
-        const answerBatches: Array<{ chunkIndex: number; batchQuestions: typeof answerCandidates }> = []
-        for (const [chunkIndex, group] of [...answerGroups.entries()].sort((a, b) => a[0] - b[0])) {
-          for (let offset = 0; offset < group.length; offset += 30) {
-            answerBatches.push({ chunkIndex, batchQuestions: group.slice(offset, offset + 30) })
-          }
-        }
-        for (const { chunkIndex, batchQuestions } of answerBatches) {
-          if (state.budgetBlocked || stopped) break
-          const items = batchQuestions.map(q => ({
-            id: q.id, content: q.content, type: q.type as QuestionType,
-            options: (q.options ?? []).map(o => ({ key: o.key, text: o.text })), subject: q.subject || undefined,
-          }))
-          const pages = pageMode ? readChunkPages(chunkIndex) : undefined
-          const request: any = { spaceId, sourceName, context: pageMode ? '' : answerContext, items, batchId }
-          if (pageMode) request.pages = pages
-          let passA: any
-          let passB: any
-          try {
-            addCalls()
-            passA = await this.ai.answerQuestions({ ...request, passLabel: '独立解 A' })
-            addCalls()
-            passB = await this.ai.answerQuestions({ ...request, passLabel: '独立解 B' })
-          } catch (error: any) {
-            recordError(state.answers!, error)
-            state.answers!.unresolved = Math.max(0, state.answers!.total - state.answers!.filled - state.answers!.conflicts)
-            persist()
-            continue
-          }
-          const mapA = new Map((passA?.data ?? []).map((item: any) => [String(item.id), item]))
-          const mapB = new Map((passB?.data ?? []).map((item: any) => [String(item.id), item]))
-          let stopAnswers = false
-          for (const q of batchQuestions) {
-            if (state.budgetBlocked || stopped) { stopAnswers = true; break }
-            const first: any = mapA.get(q.id)
-            const second: any = mapB.get(q.id)
-            if (!first?.solvable || !second?.solvable || !first.answer || !second.answer) continue
-            const subjective = SUBJECTIVE_QUESTION_TYPES.includes(q.type as QuestionType)
-            let agree = false
-            let judgeReason = ''
-            if (subjective) {
-              const textA = first.answer.answerText || String((first.answer.answer as any)?.reference ?? '') || first.reasoning || JSON.stringify(first.answer.answer ?? {})
-              const textB = second.answer.answerText || String((second.answer.answer as any)?.reference ?? '') || second.reasoning || JSON.stringify(second.answer.answer ?? {})
-              addCalls()
-              try {
-                const judged = await this.ai.judgeAnswerAgreement({
-                  spaceId, content: q.content, type: q.type as QuestionType, first: textA, second: textB, batchId,
-                })
-                agree = Boolean(judged?.data?.agree)
-                judgeReason = String(judged?.data?.reason ?? '')
-              } catch (error: any) {
-                recordError(state.answers!, error)
-                if (isAiStopError(error)) { stopAnswers = true; break }
-                continue
-              }
-            } else {
-              agree = this.objectiveAnswersAgree(q.type as QuestionType, first.answer, second.answer)
-            }
-            const confidence = Math.round(Math.max(0, Math.min(Number(first.confidence) || 0, Number(second.confidence) || 0)) * 100) / 100
-            let fresh: Question
-            try { fresh = this.store.getQuestion(spaceId, q.id) } catch { continue }
-            if (fresh.status === 'archived' || fresh.updatedAt !== q.updatedAt || fresh.answerSource !== 'missing') continue
-            try {
-              if (agree) {
-                this.store.updateQuestion(spaceId, q.id, {
-                  answer: first.answer.answer,
-                  answerText: first.answer.answerText || first.reasoning?.slice(0, 200) || '',
-                  explanation: q.explanation?.trim() ? q.explanation : (first.answer.explanation || first.reasoning || ''),
-                  answerSource: 'ai_verified',
-                  answerStatus: 'ready',
-                  answerConfidence: confidence,
-                  answerVerifiedAt: nowIso(),
-                  answerReasoning: first.reasoning || first.answer.explanation || '',
-                  status: subjective ? 'needs_review' : 'active',
-                })
-                state.answers!.filled = (state.answers!.filled ?? 0) + 1
-              } else {
-                this.store.updateQuestion(spaceId, q.id, {
-                  answerSource: 'ai_conflict',
-                  answerStatus: 'conflict',
-                  answerConfidence: confidence,
-                  answerVerifiedAt: nowIso(),
-                  answerDraft: JSON.stringify({
-                    first: { answer: first.answer.answer, answerText: first.answer.answerText, confidence: first.confidence, evidence: first.evidence, reasoning: first.reasoning },
-                    second: { answer: second.answer.answer, answerText: second.answer.answerText, confidence: second.confidence, evidence: second.evidence, reasoning: second.reasoning },
-                    judgeReason: judgeReason || undefined,
-                  }).slice(0, 6000),
-                  status: 'needs_review',
-                })
-                state.answers!.conflicts = (state.answers!.conflicts ?? 0) + 1
-              }
-            } catch (error: any) {
-              recordError(state.answers!, error)
-            }
-          }
-          state.answers!.unresolved = Math.max(0, state.answers!.total - state.answers!.filled - state.answers!.conflicts)
-          persist()
-          if (stopAnswers || state.budgetBlocked || stopped) break
-        }
-        state.answers!.unresolved = Math.max(0, state.answers!.total - state.answers!.filled - state.answers!.conflicts)
-        persist()
+        await this.runImportEnrichmentAnswerBatches({
+          spaceId, batchId, sourceName, answerContext, pageMode, readChunkPages, state: state!,
+          candidates: answerCandidates, candidateSource: 'missing', addCalls, recordError, persist,
+          isStopped: () => state!.budgetBlocked || stopped,
+        })
       }
 
       if (!state.budgetBlocked && !stopped) {
@@ -2658,6 +2921,254 @@ export class LearnService {
     } finally {
       if (!finalized && state) await this.failImportEnrichmentQuietly(spaceId, batchId, new Error('AI 补全异常终止'))
     }
+  }
+
+  private async runImportConflictRetry(spaceId: string, batchId: string, targetIds: string[]): Promise<void> {
+    let state: ImportEnrichment | null = null
+    let finalized = false
+    try {
+      const initialBatch = this.store.getImportBatch(spaceId, batchId)
+      state = initialBatch.enrichment ?? null
+      if (!state) { finalized = true; return }
+      const sourceName = initialBatch.sourceName
+      const sourceRow = this.store.db.prepare('SELECT source_text FROM import_batches WHERE id=? AND space_id=?').get(batchId, spaceId) as any
+      const answerContext = String(sourceRow?.source_text ?? '').slice(0, 8000)
+      const pageMode = initialBatch.inputMode === 'pages'
+      const pageChunks = pageMode ? this.store.listImportChunks(batchId) : []
+      const pageCache = new Map<number, Array<{ data: Buffer; mediaType: string; name: string }>>()
+      const readChunkPages = (chunkIndex: number): Array<{ data: Buffer; mediaType: string; name: string }> => {
+        if (!pageMode || chunkIndex < 0) return []
+        const cached = pageCache.get(chunkIndex)
+        if (cached) return cached
+        const chunk = pageChunks.find(item => item.index === chunkIndex)
+        const pages: Array<{ data: Buffer; mediaType: string; name: string }> = []
+        for (const imagePath of chunk?.attachments ?? []) {
+          try {
+            const data = fs.readFileSync(imagePath)
+            const ext = path.extname(imagePath).toLowerCase()
+            const mediaType = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg'
+              : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/png'
+            pages.push({ data, mediaType, name: path.basename(imagePath) })
+          } catch { /* unreadable page images are skipped */ }
+        }
+        pageCache.set(chunkIndex, pages)
+        return pages
+      }
+      let stopped = false
+      const runAt = nowIso()
+      state = {
+        ...state,
+        state: 'running',
+        stage: 'answers',
+        startedAt: state.startedAt ?? runAt,
+        updatedAt: runAt,
+        budgetBlocked: false,
+      }
+      const persist = (): void => {
+        state!.updatedAt = nowIso()
+        this.store.setImportEnrichment(spaceId, batchId, state!)
+      }
+      const addCalls = (): void => { state!.callsUsed = (state!.callsUsed ?? 0) + 1 }
+      const recordError = (bucket: { error?: string }, error: unknown): void => {
+        const message = importErrorMessage(error).slice(0, 240)
+        if (!bucket.error) bucket.error = message
+        if (!state!.error) state!.error = message
+        if (isAiBudgetStop(error)) state!.budgetBlocked = true
+        if (isAiStopError(error)) stopped = true
+      }
+      persist()
+      const targetSet = new Set(targetIds)
+      const candidates = this.store.listImportOwnedQuestions(spaceId, batchId)
+        .filter(q => q.status !== 'archived' && q.answerSource === 'ai_conflict' && targetSet.has(q.id))
+      await this.runImportEnrichmentAnswerBatches({
+        spaceId, batchId, sourceName, answerContext, pageMode, readChunkPages, state: state!,
+        candidates, candidateSource: 'ai_conflict', addCalls, recordError, persist,
+        isStopped: () => state!.budgetBlocked || stopped,
+      })
+      const recomputed = this.recomputeImportEnrichmentStats(spaceId, batchId, state!)
+      state = recomputed.enrichment
+      const fresh = this.store.listImportOwnedQuestions(spaceId, batchId).filter(q => q.status !== 'archived')
+      const remainingTargets = fresh.filter(q => targetSet.has(q.id) && q.answerSource === 'ai_conflict').length
+      const hasBlockingIssue = Boolean(state.budgetBlocked) || stopped
+      const hasError = Boolean(state.error)
+      const needsRetry = recomputed.remainingClassification + recomputed.remainingAnswers + recomputed.remainingSimilar > 0
+        || remainingTargets > 0 || hasBlockingIssue || hasError
+      const finishedAt = nowIso()
+      state.state = needsRetry ? 'partial' : 'done'
+      state.stage = 'done'
+      state.updatedAt = finishedAt
+      state.finishedAt = finishedAt
+      state.retryable = needsRetry
+      if (!needsRetry) state.error = undefined
+      state.message = needsRetry
+        ? (state.error
+            ? `部分冲突题重试未完成，可稍后重试：${state.error}`
+            : (remainingTargets > 0
+                ? `冲突题重试完成，仍有 ${remainingTargets} 道冲突待人工采用或再次重试。`
+                : '部分补全项未完成，可重试补齐'))
+        : '冲突题重试完成。'
+      try {
+        this.store.recordAudit(
+          spaceId, 'import.enrich.retry.done', `冲突题重试结束：${state.state}`,
+          {
+            batchId, questionIds: targetIds, state: state.state,
+            resolved: Math.max(0, targetIds.length - remainingTargets), remainingTargets,
+            budgetBlocked: Boolean(state.budgetBlocked), callsUsed: state.callsUsed ?? 0,
+          },
+          'import', batchId,
+        )
+      } catch { /* audit is best-effort for retry completion */ }
+      persist()
+      finalized = true
+    } catch (error: any) {
+      if (String(error?.code ?? '') === 'IMPORT_NOT_FOUND') { finalized = true; return }
+      finalized = true
+      await this.failImportEnrichmentQuietly(spaceId, batchId, error)
+      try {
+        this.store.recordAudit(
+          spaceId, 'import.enrich.retry.failed', `冲突题重试失败：${importErrorMessage(error).slice(0, 160)}`,
+          { batchId, questionIds: targetIds, error: importErrorMessage(error).slice(0, 240) },
+          'import', batchId,
+        )
+      } catch { /* audit is best-effort for retry failure */ }
+    } finally {
+      if (!finalized && state) {
+        await this.failImportEnrichmentQuietly(spaceId, batchId, new Error('冲突题重试异常终止'))
+        try {
+          this.store.recordAudit(
+            spaceId, 'import.enrich.retry.failed', '冲突题重试异常终止',
+            { batchId, questionIds: targetIds }, 'import', batchId,
+          )
+        } catch { /* audit is best-effort for retry failure */ }
+      }
+    }
+  }
+
+  private async runImportEnrichmentAnswerBatches(input: {
+    spaceId: string
+    batchId: string
+    sourceName: string
+    answerContext: string
+    pageMode: boolean
+    readChunkPages: (chunkIndex: number) => Array<{ data: Buffer; mediaType: string; name: string }>
+    state: ImportEnrichment
+    candidates: Question[]
+    candidateSource: 'missing' | 'ai_conflict'
+    addCalls: () => void
+    recordError: (bucket: { error?: string }, error: unknown) => void
+    persist: () => void
+    isStopped: () => boolean
+  }): Promise<void> {
+    const { spaceId, batchId, sourceName, answerContext, pageMode, readChunkPages, state, candidates } = input
+    const groups = new Map<number, Question[]>()
+    for (const q of candidates) {
+      const rawIndex = (q.source as any)?.chunkIndex
+      const chunkIndex = typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : -1
+      const group = groups.get(chunkIndex) ?? []
+      group.push(q)
+      groups.set(chunkIndex, group)
+    }
+    const batches: Array<{ chunkIndex: number; batchQuestions: Question[] }> = []
+    for (const [chunkIndex, group] of [...groups.entries()].sort((a, b) => a[0] - b[0])) {
+      for (let offset = 0; offset < group.length; offset += 30) {
+        batches.push({ chunkIndex, batchQuestions: group.slice(offset, offset + 30) })
+      }
+    }
+    for (const { chunkIndex, batchQuestions } of batches) {
+      if (state.budgetBlocked || input.isStopped()) break
+      const items = batchQuestions.map(q => ({
+        id: q.id, content: q.content, type: q.type as QuestionType,
+        options: (q.options ?? []).map(o => ({ key: o.key, text: o.text })), subject: q.subject || undefined,
+      }))
+      const pages = pageMode ? readChunkPages(chunkIndex) : undefined
+      const request: any = { spaceId, sourceName, context: pageMode ? '' : answerContext, items, batchId }
+      if (pageMode) request.pages = pages
+      let passA: any
+      let passB: any
+      try {
+        input.addCalls()
+        passA = await this.ai.answerQuestions({ ...request, passLabel: '独立解 A' })
+        input.addCalls()
+        passB = await this.ai.answerQuestions({ ...request, passLabel: '独立解 B' })
+      } catch (error: any) {
+        input.recordError(state.answers!, error)
+        state.answers!.unresolved = Math.max(0, state.answers!.total - state.answers!.filled - state.answers!.conflicts)
+        input.persist()
+        continue
+      }
+      const mapA = new Map((passA?.data ?? []).map((item: any) => [String(item.id), item]))
+      const mapB = new Map((passB?.data ?? []).map((item: any) => [String(item.id), item]))
+      let stopAnswers = false
+      for (const q of batchQuestions) {
+        if (state.budgetBlocked || input.isStopped()) { stopAnswers = true; break }
+        const first: any = mapA.get(q.id)
+        const second: any = mapB.get(q.id)
+        if (!first?.solvable || !second?.solvable || !first.answer || !second.answer) continue
+        const subjective = SUBJECTIVE_QUESTION_TYPES.includes(q.type as QuestionType)
+        let agree = false
+        let judgeReason = ''
+        if (subjective) {
+          const textA = first.answer.answerText || String((first.answer.answer as any)?.reference ?? '') || first.reasoning || JSON.stringify(first.answer.answer ?? {})
+          const textB = second.answer.answerText || String((second.answer.answer as any)?.reference ?? '') || second.reasoning || JSON.stringify(second.answer.answer ?? {})
+          input.addCalls()
+          try {
+            const judged = await this.ai.judgeAnswerAgreement({
+              spaceId, content: q.content, type: q.type as QuestionType, first: textA, second: textB, batchId,
+            })
+            agree = Boolean(judged?.data?.agree)
+            judgeReason = String(judged?.data?.reason ?? '')
+          } catch (error: any) {
+            input.recordError(state.answers!, error)
+            if (isAiStopError(error)) { stopAnswers = true; break }
+            continue
+          }
+        } else {
+          agree = this.objectiveAnswersAgree(q.type as QuestionType, first.answer, second.answer)
+        }
+        const confidence = Math.round(Math.max(0, Math.min(Number(first.confidence) || 0, Number(second.confidence) || 0)) * 100) / 100
+        let fresh: Question
+        try { fresh = this.store.getQuestion(spaceId, q.id) } catch { continue }
+        if (fresh.status === 'archived' || fresh.updatedAt !== q.updatedAt) continue
+        if (fresh.answerSource !== input.candidateSource) continue
+        try {
+          if (agree) {
+            this.store.updateQuestion(spaceId, q.id, {
+              answer: first.answer.answer,
+              answerText: first.answer.answerText || first.reasoning?.slice(0, 200) || '',
+              explanation: q.explanation?.trim() ? q.explanation : (first.answer.explanation || first.reasoning || ''),
+              answerSource: 'ai_verified',
+              answerStatus: 'ready',
+              answerConfidence: confidence,
+              answerVerifiedAt: nowIso(),
+              answerReasoning: first.reasoning || first.answer.explanation || '',
+              status: subjective ? 'needs_review' : 'active',
+            })
+            state.answers!.filled = (state.answers!.filled ?? 0) + 1
+          } else {
+            this.store.updateQuestion(spaceId, q.id, {
+              answerSource: 'ai_conflict',
+              answerStatus: 'conflict',
+              answerConfidence: confidence,
+              answerVerifiedAt: nowIso(),
+              answerDraft: JSON.stringify({
+                first: { answer: first.answer.answer, answerText: first.answer.answerText, confidence: first.confidence, evidence: first.evidence, reasoning: first.reasoning },
+                second: { answer: second.answer.answer, answerText: second.answer.answerText, confidence: second.confidence, evidence: second.evidence, reasoning: second.reasoning },
+                judgeReason: judgeReason || undefined,
+              }).slice(0, 6000),
+              status: 'needs_review',
+            })
+            state.answers!.conflicts = (state.answers!.conflicts ?? 0) + 1
+          }
+        } catch (error: any) {
+          input.recordError(state.answers!, error)
+        }
+      }
+      state.answers!.unresolved = Math.max(0, state.answers!.total - state.answers!.filled - state.answers!.conflicts)
+      input.persist()
+      if (stopAnswers || state.budgetBlocked || input.isStopped()) break
+    }
+    state.answers!.unresolved = Math.max(0, state.answers!.total - state.answers!.filled - state.answers!.conflicts)
+    input.persist()
   }
 
   private importDirectoryState(batchId: string): { exists: boolean; target: string; warning?: string } {
@@ -2781,6 +3292,10 @@ export class LearnService {
       case 'tags.select': return { activeTag: this.store.setActiveTag(String(p.tag ?? '')) }
       case 'sessions.meta': return this.store.listSessionMeta(this.getSpaceId(p))
       case 'sessions.tag': return this.store.tagSession(this.getSpaceId(p), String(p.sessionId ?? ''), p.tags ?? [], p.title)
+      case 'sessions.organize': return this.organizeSession({
+        spaceId: this.getSpaceId(p), text: p.text, sessionId: p.sessionId,
+        sessionTitle: p.title ?? p.sessionTitle, turn: p.turn, source: 'manual',
+      })
       case 'knowledge.list': {
         const spaceId = this.getSpaceId(p)
         return this.store.listKnowledgeDocs(spaceId)
@@ -2848,6 +3363,14 @@ export class LearnService {
         const result: any = this.store.deleteQuestion(this.getSpaceId(p), String(p.id ?? ''))
         return result && typeof result === 'object' ? { ...result, ok: true } : { ok: true }
       }
+      case 'questions.adoptConflict': {
+        const spaceId = this.getSpaceId(p)
+        const candidate = String(p.candidate ?? '')
+        if (candidate !== 'first' && candidate !== 'second') {
+          throw new LearnError('BAD_REQUEST', '候选答案只能是 first 或 second。')
+        }
+        return this.store.adoptConflictAnswer(spaceId, String(p.id ?? ''), candidate)
+      }
       case 'questions.attempt': {
         const spaceId = this.getSpaceId(p)
         return this.store.recordAttempt(spaceId, p.input)
@@ -2859,7 +3382,9 @@ export class LearnService {
       }
       case 'quizzes.get': return this.store.getQuiz(this.getSpaceId(p), String(p.id ?? ''))
       case 'quizzes.list': return this.store.listQuizzes(this.getSpaceId(p))
-      case 'quizzes.saveDraft': return this.store.saveQuizDraft(this.getSpaceId(p), String(p.id ?? ''), p.answers ?? {})
+      case 'quizzes.saveDraft': return this.store.saveQuizDraft(
+        this.getSpaceId(p), String(p.id ?? ''), p.answers ?? {}, p.meta as QuizDraftMeta | undefined,
+      )
       case 'quizzes.submit': {
         const spaceId = this.getSpaceId(p)
         const quizId = String(p.id ?? '')
@@ -2877,7 +3402,14 @@ export class LearnService {
         }
         return quiz
       }
-      case 'quizzes.analyze': return this.analyzeQuiz(this.getSpaceId(p), String(p.id ?? ''))
+      case 'quizzes.analyze': return this.analyzeQuiz(this.getSpaceId(p), String(p.id ?? ''), p.force === true)
+      case 'quizzes.regrade': {
+        const spaceId = this.getSpaceId(p)
+        return this.store.regradeQuizItem(
+          spaceId, String(p.quizId ?? ''), String(p.itemId ?? ''), Number(p.score),
+          String(p.feedback ?? ''), Array.isArray(p.errorTags) ? p.errorTags.map(String) : undefined,
+        )
+      }
 
       case 'graph.get': return this.store.getGraphPayload(this.getSpaceId(p), { sessionId: p.sessionId ? String(p.sessionId) : undefined, includePending: Boolean(p.includePending) })
       case 'graph.node': return this.store.getNodeDetail(this.getSpaceId(p), String(p.nodeId ?? ''))
@@ -2947,6 +3479,12 @@ export class LearnService {
           per = Math.max(0, Math.min(3, p.similarPerQuestion))
         }
         return this.maybeStartImportEnrichment(spaceId, batchId, per, true)
+      }
+      case 'imports.retryConflicts': {
+        const spaceId = this.getSpaceId(p)
+        const batchId = String(p.batchId ?? '').trim()
+        if (!batchId) throw new LearnError('BAD_REQUEST', '缺少导入批次。')
+        return this.startImportConflictRetry(spaceId, batchId, p.questionIds)
       }
       case 'imports.deleteImpact': return this.getImportDeletionImpact(this.getSpaceId(p), String(p.batchId ?? ''))
       case 'imports.delete': return this.deleteImportRecord(this.getSpaceId(p), String(p.batchId ?? ''), p.removeContent === true)

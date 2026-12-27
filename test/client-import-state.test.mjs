@@ -595,7 +595,8 @@ test('enrichment presentation exposes honest labels, budget restriction and retr
     classification: { total: 4, updated: 4, failed: 0, skipped: 0 },
     similar: { perQuestion: 1, requested: 4, created: 3, duplicates: 0, failed: 1 },
   })
-  assert.equal(done.label, 'AI 补全完成')
+  assert.equal(done.label, 'AI 补全完成 · 有答案冲突待复核')
+  assert.equal(done.tone, 'warning')
   assert.match(done.detail, /答案冲突 1 题/)
   assert.match(done.detail, /未解决 1 题/)
 

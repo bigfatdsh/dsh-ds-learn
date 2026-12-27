@@ -669,9 +669,15 @@ export function enrichmentPresentation(enrichment?: ImportEnrichment | null): En
   let tone: StatusTone = 'ai'
   let icon: StatusIcon = 'sparkles'
   if (enrichment.state === 'done') {
-    label = 'AI 补全完成'
-    tone = 'success'
-    icon = 'check'
+    if (safeCount(enrichment.answers?.conflicts) > 0) {
+      label = 'AI 补全完成 · 有答案冲突待复核'
+      tone = 'warning'
+      icon = 'alert'
+    } else {
+      label = 'AI 补全完成'
+      tone = 'success'
+      icon = 'check'
+    }
   } else if (enrichment.state === 'partial') {
     label = budgetBlocked ? 'AI 补全额度受限' : 'AI 补全部分完成'
     tone = 'warning'

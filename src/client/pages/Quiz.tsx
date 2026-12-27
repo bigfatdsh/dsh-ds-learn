@@ -1,7 +1,7 @@
 import React from 'react'
 import type {
   AttemptAnswer, Confidence, KnowledgeDelta, QuestionOption, QuestionType, Quiz, QuizConfig, QuizMode,
-  QuizResultItem, QuizStatus, Space, Settings,
+  QuizDraftMeta, QuizResultItem, QuizStatus, Space, Settings,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
@@ -12,27 +12,37 @@ import { formatMs } from '../../shared/util.ts'
 import quizCss from './quiz.css'
 
 type Difficulty = NonNullable<QuizConfig['difficulty']>
+type QuestionOrigin = NonNullable<QuizConfig['questionOrigin']>
+type CountMode = 'any' | 'byType'
 type BadgeTone = NonNullable<React.ComponentProps<typeof Badge>['tone']>
 type ConfidenceChoice = Confidence | ''
 type DraftStatus = 'idle' | 'dirty' | 'saving' | 'saved' | 'error'
-type ResultStatus = 'pending' | 'correct' | 'wrong'
+type ResultStatus = 'pending' | 'correct' | 'wrong' | 'unanswered'
 
 interface SetupForm {
   subject: string
+  countMode: CountMode
+  totalCount: string
   typeCounts: Record<QuestionType, string>
   timeText: string
   mode: QuizMode
   wrongFirst: boolean
   includeAiVariants: boolean
+  questionOrigin: QuestionOrigin
   difficulty: Difficulty
+  knowledgeNodeIds: string[]
+  tag?: string
+  label?: string
 }
 
 const ALL_SUBJECTS_LABEL = '综合（全部）'
 const MAX_QUIZ_COUNT = 30
+const MAX_TOTAL_COUNT = 60
 const MAX_TIME_MIN = 120
 const MAX_PER_TYPE = 20
 const MAX_IMAGES = 4
 const DRAFT_DELAY_MS = 900
+const MAX_AUTO_SUBMIT_RETRIES = 2
 
 const TYPE_LABEL: Record<QuestionType, string> = {
   single: '单选题', multiple: '多选题', true_false: '判断题', fill: '填空题', numeric: '数值题',
@@ -49,21 +59,35 @@ const QUIZ_TYPE_META: Array<{ type: QuestionType; label: string; objective: bool
   { type: 'essay', label: '论述题', objective: false, hint: 'AI 批改' },
 ]
 const OBJECTIVE_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
+const QUESTION_ORIGIN_META: Record<QuestionOrigin, { label: string; tone: BadgeTone; description: string }> = {
+  original: {
+    label: '原题',
+    tone: 'neutral',
+    description: '手动录入、导入资料或会话中的原始题目',
+  },
+  ai: {
+    label: 'AI 生成',
+    tone: 'ai',
+    description: 'AI 生成的相似子题或变式（不是原始题目）',
+  },
+  mixed: {
+    label: '混合',
+    tone: 'info',
+    description: '原题与 AI 生成题都可进入（默认）',
+  },
+}
+
+function normalizeQuestionOrigin(value: unknown): QuestionOrigin {
+  return value === 'original' || value === 'ai' || value === 'mixed' ? value : 'mixed'
+}
+
+function quizOriginMeta(origin?: QuizConfig['questionOrigin']): { value: QuestionOrigin; label: string; tone: BadgeTone } {
+  const value = normalizeQuestionOrigin(origin)
+  return { value, label: QUESTION_ORIGIN_META[value].label, tone: QUESTION_ORIGIN_META[value].tone }
+}
 
 function emptyTypeCounts(): Record<QuestionType, string> {
   return { single: '', multiple: '', true_false: '', fill: '', numeric: '', short: '', calculation: '', essay: '' }
-}
-
-/** A small default mix of auto-gradable types when a total count is supplied without typeCounts. */
-function mixFromTotal(total: number): Record<QuestionType, string> {
-  const out = emptyTypeCounts()
-  const order = OBJECTIVE_TYPES
-  const n = clampInt(total, 1, 60, 5)
-  for (let i = 0; i < n; i++) {
-    const t = order[i % order.length]!
-    out[t] = String(Number(out[t] || 0) + 1)
-  }
-  return out
 }
 
 function readTypeCounts(raw: Record<QuestionType, string>): { counts: Partial<Record<QuestionType, number>>; total: number; error: string | null } {
@@ -79,7 +103,7 @@ function readTypeCounts(raw: Record<QuestionType, string>): { counts: Partial<Re
     total += n
   }
   if (total < 1) return { counts, total, error: '至少为一个题型选择 1 道题。' }
-  if (total > 60) return { counts, total, error: '总题量不能超过 60 道。' }
+  if (total > MAX_TOTAL_COUNT) return { counts, total, error: `总题量不能超过 ${MAX_TOTAL_COUNT} 道。` }
   return { counts, total, error: null }
 }
 
@@ -149,7 +173,7 @@ function parseCount(text: string): number | null {
   const raw = text.trim()
   if (!raw) return null
   const n = Number(raw)
-  return Number.isInteger(n) && n >= 1 && n <= MAX_QUIZ_COUNT ? n : null
+  return Number.isInteger(n) && n >= 1 && n <= MAX_TOTAL_COUNT ? n : null
 }
 
 function parseMinutes(text: string): number | null {
@@ -165,39 +189,143 @@ function makeDefaultForm(space: Space, settings: Settings, aiAvailable: boolean)
   const minutes = clampInt(Math.round(seconds / 60), 0, MAX_TIME_MIN, 0)
   return {
     subject: '',
-    typeCounts: mixFromTotal(count),
+    countMode: 'any',
+    totalCount: String(count),
+    typeCounts: emptyTypeCounts(),
     timeText: String(minutes),
     mode: 'basic',
     wrongFirst: true,
     includeAiVariants: settings.autoVariants !== false && aiAvailable,
+    questionOrigin: 'mixed',
     difficulty: 'mixed',
+    knowledgeNodeIds: [],
   }
 }
 
-function applyPrefill(previous: SetupForm, prefill: Partial<QuizConfig>, aiAvailable: boolean): SetupForm {
-  const next: SetupForm = { ...previous, typeCounts: { ...previous.typeCounts } }
+function applyPrefill(
+  previous: SetupForm,
+  prefill: Partial<QuizConfig> & { label?: string },
+  aiAvailable: boolean,
+  autoVariantsEnabled = true,
+): SetupForm {
+  const next: SetupForm = { ...previous, typeCounts: { ...previous.typeCounts }, knowledgeNodeIds: [] }
   if (typeof prefill.subject === 'string') next.subject = prefill.subject.trim()
-  if (prefill.typeCounts && typeof prefill.typeCounts === 'object') {
+  next.questionOrigin = normalizeQuestionOrigin(prefill.questionOrigin)
+  const rawTypeCounts = prefill.typeCounts
+  const hasExplicitTypeCounts = !!rawTypeCounts && typeof rawTypeCounts === 'object'
+    && Object.values(rawTypeCounts as Record<string, unknown>).some(value => Number(value) > 0)
+  if (hasExplicitTypeCounts) {
+    next.countMode = 'byType'
+    next.typeCounts = emptyTypeCounts()
     for (const meta of QUIZ_TYPE_META) {
       const raw = (prefill.typeCounts as any)[meta.type]
       if (raw !== undefined) next.typeCounts[meta.type] = String(clampInt(Number(raw) || 0, 0, MAX_PER_TYPE, 0))
     }
   } else if (typeof prefill.count === 'number' && Number.isFinite(prefill.count)) {
-    next.typeCounts = mixFromTotal(prefill.count)
+    next.countMode = 'any'
+    next.totalCount = String(clampInt(prefill.count, 1, MAX_TOTAL_COUNT, 5))
+    next.typeCounts = emptyTypeCounts()
   }
   if (typeof prefill.timeLimitSec === 'number' && Number.isFinite(prefill.timeLimitSec)) {
     next.timeText = String(clampInt(Math.round(prefill.timeLimitSec / 60), 0, MAX_TIME_MIN, parseMinutes(previous.timeText) ?? 0))
   }
   if (prefill.mode === 'basic' || prefill.mode === 'smart') next.mode = prefill.mode
   if (next.mode === 'basic') for (const meta of QUIZ_TYPE_META) if (!meta.objective) next.typeCounts[meta.type] = ''
+  if (next.countMode === 'byType') {
+    const sum = QUIZ_TYPE_META.reduce((total, meta) => total + (Number(next.typeCounts[meta.type]) || 0), 0)
+    if (sum >= 1) next.totalCount = String(Math.min(MAX_TOTAL_COUNT, sum))
+  }
+  next.knowledgeNodeIds = Array.isArray(prefill.knowledgeNodeIds)
+    ? [...new Set(prefill.knowledgeNodeIds.map(id => String(id).trim()).filter(Boolean))]
+    : []
+  next.tag = typeof prefill.tag === 'string' && prefill.tag.trim() ? prefill.tag.trim() : undefined
+  const extraLabel = (prefill as { label?: unknown }).label
+  next.label = typeof extraLabel === 'string' && extraLabel.trim() ? extraLabel.trim() : undefined
   if (typeof prefill.wrongFirst === 'boolean') next.wrongFirst = prefill.wrongFirst
   if (typeof prefill.includeAiVariants === 'boolean') {
-    next.includeAiVariants = aiAvailable ? prefill.includeAiVariants : false
+    next.includeAiVariants = resolveIncludeAiVariants(
+      next.questionOrigin,
+      aiAvailable,
+      autoVariantsEnabled,
+      prefill.includeAiVariants,
+    )
   }
   if (prefill.difficulty === 'mixed' || prefill.difficulty === 'easy' || prefill.difficulty === 'medium' || prefill.difficulty === 'hard') {
     next.difficulty = prefill.difficulty
   }
+  if (next.questionOrigin === 'original' || !autoVariantsEnabled) next.includeAiVariants = false
   return next
+}
+
+function resolveIncludeAiVariants(
+  origin: QuestionOrigin,
+  aiAvailable: boolean,
+  autoVariantsEnabled: boolean,
+  requested: boolean,
+): boolean {
+  return aiAvailable && autoVariantsEnabled && origin !== 'original' && requested
+}
+
+function includeVariantsHint(origin: QuestionOrigin, aiAvailable: boolean, autoVariantsEnabled: boolean): string {
+  const parts: string[] = []
+  if (origin === 'original') parts.push('仅原题不会生成 AI 补题')
+  if (!autoVariantsEnabled) parts.push('设置中已关闭自动生成变式')
+  if (!aiAvailable) parts.push('AI 当前不可用')
+  return parts.length > 0 ? `${parts.join('；')}，仅从题库组卷。` : '题库不够时，用相近题目补齐题量。'
+}
+
+function normalizeQuizDraftMeta(meta?: QuizDraftMeta | null): QuizDraftMeta {
+  const out: QuizDraftMeta = {}
+  if (meta?.confidence && typeof meta.confidence === 'object') out.confidence = { ...meta.confidence }
+  if (meta?.hintsUsed && typeof meta.hintsUsed === 'object') out.hintsUsed = { ...meta.hintsUsed }
+  if (meta?.durationMs && typeof meta.durationMs === 'object') out.durationMs = { ...meta.durationMs }
+  return out
+}
+
+function mergeQuizDraftMeta(base?: QuizDraftMeta | null, incoming?: QuizDraftMeta | null): QuizDraftMeta {
+  return {
+    confidence: { ...(base?.confidence ?? {}), ...(incoming?.confidence ?? {}) },
+    hintsUsed: { ...(base?.hintsUsed ?? {}), ...(incoming?.hintsUsed ?? {}) },
+    durationMs: { ...(base?.durationMs ?? {}), ...(incoming?.durationMs ?? {}) },
+  }
+}
+
+function composeQuizDraftMeta(
+  confidence: Record<string, Confidence>,
+  hintsUsed: Record<string, number>,
+  durationMs: Record<string, number>,
+): QuizDraftMeta {
+  return {
+    confidence: { ...confidence },
+    hintsUsed: { ...hintsUsed },
+    durationMs: { ...durationMs },
+  }
+}
+
+interface AutoSubmitRetryPlan {
+  retry: boolean
+  attempt: number
+  delayMs: number
+  announcement: string
+}
+
+function autoSubmitRetryPlan(auto: boolean, retriesUsed: number): AutoSubmitRetryPlan {
+  if (!auto) return { retry: false, attempt: 0, delayMs: 0, announcement: '' }
+  if (retriesUsed >= MAX_AUTO_SUBMIT_RETRIES) {
+    return {
+      retry: false,
+      attempt: retriesUsed,
+      delayMs: 0,
+      announcement: `自动交卷失败，已重试 ${MAX_AUTO_SUBMIT_RETRIES} 次，请检查网络后手动交卷。`,
+    }
+  }
+  const attempt = retriesUsed + 1
+  return {
+    retry: true,
+    attempt,
+    delayMs: 1000 * attempt,
+    announcement: `自动交卷没有成功，正在自动重试（${attempt}/${MAX_AUTO_SUBMIT_RETRIES}）…`,
+  }
 }
 
 function mergeSubjects(...lists: Array<Iterable<string> | undefined>): string[] {
@@ -223,6 +351,45 @@ function hasAnswer(answer: AttemptAnswer | null | undefined): boolean {
   if (typeof answer.boolean === 'boolean') return true
   if (typeof answer.text === 'string' && answer.text.trim() !== '') return true
   return Array.isArray(answer.images) && answer.images.length > 0
+}
+
+function canRegradeResult(item: Pick<QuizResultItem, 'gradedBy' | 'yourAnswer'>): boolean {
+  return item.gradedBy !== 'unanswered' && hasAnswer(item.yourAnswer)
+}
+
+function parseRegradeScore(raw: string): number | null {
+  const text = raw.trim()
+  if (!text) return null
+  const value = Number(text)
+  if (!Number.isFinite(value) || value < 0 || value > 1) return null
+  return Math.round(value * 100) / 100
+}
+
+function parseRegradeErrorTags(raw: string): string[] {
+  const result: string[] = []
+  for (const part of raw.split(/[,，、;；\n]+/)) {
+    const tag = part.trim()
+    if (tag && !result.includes(tag)) result.push(tag)
+  }
+  return result
+}
+
+function clearStaleRegradeAnalysis(updated: Quiz, previousAnalysis?: string): Quiz {
+  const report = updated.report
+  const text = report?.aiAnalysis?.trim()
+  if (!report || !text) return updated
+  const previous = previousAnalysis?.trim()
+  const stale = updated.status === 'graded' || Boolean(previous && previous === text)
+  if (!stale) return updated
+  return {
+    ...updated,
+    status: updated.status === 'analyzed' ? 'graded' : updated.status,
+    report: { ...report, aiAnalysis: undefined },
+  }
+}
+
+function hasPendingUploads(uploading: Record<string, boolean>): boolean {
+  return Object.keys(uploading).some(qid => Boolean(uploading[qid]))
 }
 
 function cleanAnswer(answer: AttemptAnswer): AttemptAnswer | null {
@@ -309,12 +476,14 @@ function formatDateTime(value: string | undefined): string {
 }
 
 function resultStatus(item: QuizResultItem): ResultStatus {
+  if (item.gradedBy === 'unanswered') return 'unanswered'
   if (item.gradedBy === 'pending') return 'pending'
   return item.correct || item.score >= 0.5 ? 'correct' : 'wrong'
 }
 
 function resultStatusMeta(status: ResultStatus): { label: string; tone: BadgeTone; icon: IconName } {
   if (status === 'pending') return { label: '待批改', tone: 'warning', icon: 'clock' }
+  if (status === 'unanswered') return { label: '未作答', tone: 'neutral', icon: 'info' }
   if (status === 'correct') return { label: '正确', tone: 'success', icon: 'check' }
   return { label: '错误', tone: 'error', icon: 'close' }
 }
@@ -425,7 +594,7 @@ export function QuizPage() {
     const requestedQuizId = intent.quizId
     const prefill = intent.quizPrefill
     if (requestedQuizId || prefill) navigate('quiz', {})
-    if (prefill) setForm(previous => applyPrefill(previous, prefill, aiAvailable))
+    if (prefill) setForm(previous => applyPrefill(previous, prefill, aiAvailable, settings.autoVariants !== false))
     void loadHistory(sid)
     api.listQuestions(sid, { limit: 300 }).then(result => {
       if (cancelled || spaceIdRef.current !== sid || !mountedRef.current) return
@@ -508,9 +677,19 @@ export function QuizPage() {
     setQuiz(result)
     setStage(result.status === 'active' ? 'taking' : 'review')
     const pending = result.report?.pendingCount ?? 0
-    if (result.status === 'submitted' || pending > 0) toast('已交卷，AI 正在批改中。', 'info')
+    const unanswered = result.report?.unansweredCount
+      ?? (result.results ?? []).filter(item => item.gradedBy === 'unanswered').length
+    if (pending > 0) {
+      toast(
+        aiAvailable
+          ? `已交卷，有 ${pending} 题待批改，可继续 AI 批改。`
+          : `已交卷，有 ${pending} 题待批改；AI 当前不可用，恢复后可继续 AI 批改。`,
+        'info',
+      )
+    }
+    else if (unanswered > 0) toast(`已交卷，${unanswered} 题未作答，成绩已生成。`, 'success')
     else toast('已交卷，成绩已生成。', 'success')
-  }, [toast, upsertHistory])
+  }, [aiAvailable, toast, upsertHistory])
 
   const handleUpdated = React.useCallback((result: Quiz) => {
     upsertHistory(result)
@@ -585,6 +764,7 @@ export function QuizPage() {
       <SetupView
         space={space}
         aiAvailable={aiAvailable}
+        autoVariants={settings.autoVariants !== false}
         subjects={subjects}
         questionTotal={questionTotal}
         history={history}
@@ -628,6 +808,7 @@ function QuizLoadingView() {
 interface SetupViewProps {
   space: Space
   aiAvailable: boolean
+  autoVariants: boolean
   subjects: string[]
   questionTotal: number | null
   history: Quiz[]
@@ -645,16 +826,23 @@ interface SetupViewProps {
 }
 
 function SetupView({
-  space, aiAvailable, subjects, questionTotal, history, historyLoading, historyError, form, setForm,
+  space, aiAvailable, autoVariants, subjects, questionTotal, history, historyLoading, historyError, form, setForm,
   creating, createError, activeQuiz, openingId, onReloadHistory, onStart, onOpenQuiz,
 }: SetupViewProps) {
   const { navigate, reducedMotion } = useDsl()
   const rootRef = React.useRef<HTMLDivElement>(null)
   const errorRef = React.useRef<HTMLDivElement>(null)
   const parsedTypes = readTypeCounts(form.typeCounts)
-  const count = parsedTypes.error ? null : parsedTypes.total
-  const hasSubjectiveInBasic = form.mode === 'basic' && QUIZ_TYPE_META.some(meta => !meta.objective && (parsedTypes.counts[meta.type] ?? 0) > 0)
-  const countError = parsedTypes.error ?? (hasSubjectiveInBasic ? '基础做题只支持单选、多选、判断、填空、数值；请把简答/计算/论述设为 0，或切换到智能做题。' : null)
+  const byTypeMode = form.countMode === 'byType'
+  const countOnly = parseCount(form.totalCount)
+  const count = byTypeMode ? (parsedTypes.error ? null : parsedTypes.total) : countOnly
+  const hasSubjectiveInBasic = byTypeMode && form.mode === 'basic' && QUIZ_TYPE_META.some(meta => !meta.objective && (parsedTypes.counts[meta.type] ?? 0) > 0)
+  const countError = byTypeMode
+    ? (parsedTypes.error ?? (hasSubjectiveInBasic ? '基础做题只支持单选、多选、判断、填空、数值；请把简答/计算/论述设为 0，或切换到智能做题。' : null))
+    : (countOnly === null ? '请输入 1–60 的整数总题数。' : null)
+  const countHint = byTypeMode
+    ? `每个题型 0–${MAX_PER_TYPE} 题，合计 1–${MAX_TOTAL_COUNT} 题；在下方逐类选择题型数量。`
+    : `总题数 1–${MAX_TOTAL_COUNT} 题；系统会按当前科目、来源、难度与模式从题库智能抽取，不限定题型。`
   const minutes = parseMinutes(form.timeText)
   const valid = count !== null && minutes !== null && !countError
   const subjectOptions = React.useMemo(
@@ -666,7 +854,10 @@ function SetupView({
   const activeDeadline = activeQuiz ? Date.parse(activeQuiz.deadlineAt) : NaN
   const activeRemaining = activeLimited && Number.isFinite(activeDeadline) ? Math.max(0, activeDeadline - now) : null
   const activeAnswered = activeQuiz ? Object.values(activeQuiz.answers ?? {}).filter(hasAnswer).length : 0
-  const effectiveIncludeVariants = aiAvailable && form.includeAiVariants
+  const activeOriginMeta = activeQuiz ? quizOriginMeta(activeQuiz.config.questionOrigin) : null
+  const effectiveIncludeVariants = resolveIncludeAiVariants(form.questionOrigin, aiAvailable, autoVariants, form.includeAiVariants)
+  const variantsHint = includeVariantsHint(form.questionOrigin, aiAvailable, autoVariants)
+  const originMeta = quizOriginMeta(form.questionOrigin)
   const recent = React.useMemo(
     () => [...history].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, 8),
     [history],
@@ -696,20 +887,36 @@ function SetupView({
     })
   }
 
+  function setQuestionOrigin(origin: QuestionOrigin): void {
+    setForm(previous => ({
+      ...previous,
+      questionOrigin: origin,
+      includeAiVariants: origin === 'original' ? false : previous.includeAiVariants,
+    }))
+  }
+
   function handleStart(): void {
     if (!valid || creating) return
-    onStart({
+    const submittedTypeCounts = byTypeMode
+      ? (form.mode === 'basic'
+        ? Object.fromEntries(Object.entries(parsedTypes.counts).filter(([type]) => OBJECTIVE_TYPES.includes(type as QuestionType))) as Partial<Record<QuestionType, number>>
+        : parsedTypes.counts)
+      : undefined
+    const config: QuizConfig & { label?: string } = {
       subject: form.subject.trim() || undefined,
       count: count!,
-      typeCounts: form.mode === 'basic'
-        ? Object.fromEntries(Object.entries(parsedTypes.counts).filter(([type]) => OBJECTIVE_TYPES.includes(type as QuestionType))) as Partial<Record<QuestionType, number>>
-        : parsedTypes.counts,
+      ...(submittedTypeCounts ? { typeCounts: submittedTypeCounts } : {}),
       timeLimitSec: minutes! * 60,
       mode: form.mode,
       wrongFirst: form.wrongFirst,
-      includeAiVariants: form.mode === 'smart' ? effectiveIncludeVariants : undefined,
+      includeAiVariants: form.mode === 'smart' || form.questionOrigin === 'original' ? effectiveIncludeVariants : undefined,
+      questionOrigin: form.questionOrigin,
       difficulty: form.difficulty,
-    })
+      ...(form.knowledgeNodeIds.length > 0 ? { knowledgeNodeIds: [...form.knowledgeNodeIds] } : {}),
+      ...(form.tag ? { tag: form.tag } : {}),
+      ...(form.label ? { label: form.label } : {}),
+    }
+    onStart(config)
   }
 
   const timeError = minutes === null ? (form.timeText.trim() ? `限时需为 0–${MAX_TIME_MIN} 的整数分钟。` : '请输入限时分钟数，0 表示不限时。') : null
@@ -719,9 +926,16 @@ function SetupView({
   const difficultyText = DIFFICULTY_OPTIONS.find(item => item.value === form.difficulty)?.label ?? '难度混合'
   const summaryDescription = form.mode === 'basic'
     ? '代码自动判分，只出题库中可自动判分的客观题，不调用 AI。交卷后立即得到分数与逐题解析。'
-    : aiAvailable
-      ? '题库为主，必要时由 AI 补齐同错题变式；主观题与图片作答可在交卷后由 AI 批改。'
-      : 'AI 当前不可用：仍可创建，但只从题库组卷，不生成变式；主观题会先保留为待批改。'
+    : form.questionOrigin === 'original'
+      ? (aiAvailable
+        ? '仅从原题中组卷，不生成 AI 变式；主观题与图片作答可在交卷后由 AI 批改。'
+        : '仅从原题中组卷，不生成 AI 变式；AI 当前不可用，主观题会先保留为待批改。')
+      : !autoVariants
+        ? '设置中已关闭自动生成变式：仅从题库组卷，不额外补题。'
+        : aiAvailable
+          ? '题库为主，必要时由 AI 补齐同错题变式；主观题与图片作答可在交卷后由 AI 批改。'
+          : 'AI 当前不可用：仍可创建，但只从题库组卷，不生成变式；主观题会先保留为待批改。'
+  const includeVariantsBlocked = !aiAvailable || !autoVariants || form.questionOrigin === 'original'
 
   return (
     <div ref={rootRef} className="dsl-page dsl-quiz-page">
@@ -752,6 +966,7 @@ function SetupView({
             <div className="dsl-quiz-continue-eyebrow">
               <span className="dsl-quiz-eyebrow">继续上次测验</span>
               <Badge tone={activeQuiz.mode === 'smart' ? 'ai' : 'neutral'}>{modeLabel(activeQuiz.mode)}</Badge>
+              {activeOriginMeta && <Badge tone={activeOriginMeta.tone}>{activeOriginMeta.label}</Badge>}
             </div>
             <h2 className="dsl-quiz-continue-title">{activeQuiz.title || '未命名测验'}</h2>
             <p className="dsl-quiz-continue-desc">
@@ -827,34 +1042,127 @@ function SetupView({
               </Field>
             </div>
 
-            <Field label="题型与数量" hint={`每个题型 0–${MAX_PER_TYPE} 题，合计 1–60 题；在下方逐类选择题型数量。`} error={countError} className="dsl-quiz-type-field">
-              <div className="dsl-quiz-type-grid" role="group" aria-label="按题型选择题量">
-                {QUIZ_TYPE_META.map(meta => {
-                  const locked = form.mode === 'basic' && !meta.objective
+            <Field label="题目来源" hint="来源筛选只决定本次抽题范围，不会改变题目原有的来源身份。">
+              <div className="dsl-quiz-origin-grid" role="radiogroup" aria-label="题目来源">
+                {(Object.keys(QUESTION_ORIGIN_META) as QuestionOrigin[]).map(value => {
+                  const meta = QUESTION_ORIGIN_META[value]
+                  const selected = form.questionOrigin === value
                   return (
-                    <label key={meta.type} className={cx('dsl-quiz-type-cell', (creating || locked) && 'is-disabled', locked && 'is-locked')} title={locked ? '主观题需要切换到智能做题' : meta.hint}>
-                      <span className="dsl-quiz-type-copy">
-                        <span className="dsl-quiz-type-name">{meta.label}</span>
-                        <small>{meta.hint}{locked ? ' · 仅智能' : ''}</small>
+                    <button
+                      key={value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={cx('dsl-quiz-origin-option', selected && 'is-selected')}
+                      onClick={() => setQuestionOrigin(value)}
+                      disabled={creating}
+                    >
+                      <span className="dsl-quiz-origin-top">
+                        <span className="dsl-quiz-origin-label">{meta.label}</span>
+                        {value === 'mixed' && <span className="dsl-quiz-origin-default">默认</span>}
                       </span>
-                      <input
-                        className="dsl-input dsl-quiz-type-input"
-                        type="number"
-                        min={0}
-                        max={MAX_PER_TYPE}
-                        step={1}
-                        inputMode="numeric"
-                        value={form.typeCounts[meta.type]}
-                        placeholder="0"
-                        aria-label={`${meta.label}数量`}
-                        disabled={creating || locked}
-                        onChange={event => setForm(prev => ({ ...prev, typeCounts: { ...prev.typeCounts, [meta.type]: event.target.value } }))}
-                      />
-                    </label>
+                      <span className="dsl-quiz-origin-desc">{meta.description}</span>
+                    </button>
                   )
                 })}
               </div>
-              <div className="dsl-quiz-type-total">合计 <strong>{count ?? 0}</strong> 题{form.mode === 'basic' ? ' · 基础模式只支持客观题' : ' · 智能模式可用主观题，缺题时按题型由 AI 补变式'}</div>
+              {form.questionOrigin === 'original' && (
+                <p className="dsl-quiz-origin-note">仅原题不会生成 AI 补题；不会混入 AI 相似题或变式。</p>
+              )}
+            </Field>
+
+            {form.knowledgeNodeIds.length > 0 && (
+              <InlineNotice
+                tone="info"
+                icon="graph"
+                action={(
+                  <Button variant="ghost" size="sm" icon="close" disabled={creating} onClick={() => update('knowledgeNodeIds', [])}>
+                    清除知识点范围（改为不限知识点）
+                  </Button>
+                )}
+              >
+                已限定为所选知识点范围（{form.knowledgeNodeIds.length} 个知识点），该范围会随测验提交。
+              </InlineNotice>
+            )}
+
+            <Field
+              label="题量"
+              htmlFor={form.countMode === 'any' ? 'dsl-quiz-total-count' : undefined}
+              hint={countHint}
+              error={countError}
+              className="dsl-quiz-type-field"
+            >
+              <div className="dsl-quiz-count-mode" role="radiogroup" aria-label="题量分配方式">
+                {([
+                  { value: 'any' as CountMode, label: '按总题数', detail: '系统按题库现有题型智能抽取' },
+                  { value: 'byType' as CountMode, label: '按题型分配', detail: '逐类填写 0–20 道' },
+                ]).map(option => {
+                  const selected = form.countMode === option.value
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={cx('dsl-quiz-count-mode-btn', selected && 'is-selected')}
+                      onClick={() => update('countMode', option.value)}
+                      disabled={creating}
+                    >
+                      <strong>{option.label}</strong>
+                      <small>{option.detail}</small>
+                    </button>
+                  )
+                })}
+              </div>
+              {form.countMode === 'any' ? (
+                <div className="dsl-quiz-total-count">
+                  <input
+                    id="dsl-quiz-total-count"
+                    className="dsl-input dsl-quiz-answer-input dsl-quiz-total-input"
+                    type="number"
+                    min={1}
+                    max={MAX_TOTAL_COUNT}
+                    step={1}
+                    inputMode="numeric"
+                    value={form.totalCount}
+                    onChange={event => update('totalCount', event.target.value)}
+                    disabled={creating}
+                    aria-invalid={countError ? true : undefined}
+                  />
+                  <span className="dsl-quiz-total-unit">题</span>
+                  <span className="dsl-quiz-total-hint">不限定题型；只从当前条件下存在的题目中抽取</span>
+                </div>
+              ) : (
+                <>
+                  <div className="dsl-quiz-type-grid" role="group" aria-label="按题型选择题量">
+                    {QUIZ_TYPE_META.map(meta => {
+                      const locked = form.mode === 'basic' && !meta.objective
+                      return (
+                        <label key={meta.type} className={cx('dsl-quiz-type-cell', (creating || locked) && 'is-disabled', locked && 'is-locked')} title={locked ? '主观题需要切换到智能做题' : meta.hint}>
+                          <span className="dsl-quiz-type-copy">
+                            <span className="dsl-quiz-type-name">{meta.label}</span>
+                            <small>{meta.hint}{locked ? ' · 仅智能' : ''}</small>
+                          </span>
+                          <input
+                            className="dsl-input dsl-quiz-type-input"
+                            type="number"
+                            min={0}
+                            max={MAX_PER_TYPE}
+                            step={1}
+                            inputMode="numeric"
+                            value={form.typeCounts[meta.type]}
+                            placeholder="0"
+                            aria-label={`${meta.label}数量`}
+                            disabled={creating || locked}
+                            onChange={event => setForm(prev => ({ ...prev, typeCounts: { ...prev.typeCounts, [meta.type]: event.target.value } }))}
+                          />
+                        </label>
+                      )
+                    })}
+                  </div>
+                  <div className="dsl-quiz-type-total">合计 <strong>{count ?? 0}</strong> 题{form.mode === 'basic' ? ' · 基础模式只支持客观题' : ' · 智能模式可用主观题'}</div>
+                </>
+              )}
             </Field>
             <div className="dsl-quiz-form-row">
               <Field label="限时" htmlFor="dsl-quiz-time" hint="0 表示不限时；到时系统会自动交卷。" error={timeError}>
@@ -938,7 +1246,7 @@ function SetupView({
                 icon="alert"
                 action={<Button variant="ghost" size="sm" onClick={() => setMode('basic')}>改用基础做题</Button>}
               >
-                AI 当前不可用。仍可创建智能测验，但只会从题库抽题，不会生成变式；主观题会先标记为待批改，待 AI 恢复后再批改。
+                AI 当前不可用。仍可创建智能测验，但只会从题库抽题，不会生成变式；主观题会先标记为待批改，恢复 AI 服务后可继续 AI 批改。
               </InlineNotice>
             )}
 
@@ -957,18 +1265,18 @@ function SetupView({
                   <span className="dsl-quiz-check-copy"><strong>错题优先</strong><small>优先抽取还没攻克的错题。</small></span>
                 </label>
                 {form.mode === 'smart' && (
-                  <label className={cx('dsl-quiz-check-row', effectiveIncludeVariants && 'is-checked', !aiAvailable && 'is-disabled')}>
+                  <label className={cx('dsl-quiz-check-row', effectiveIncludeVariants && 'is-checked', includeVariantsBlocked && 'is-disabled')} title={variantsHint}>
                     <input
                       className="dsl-sr dsl-quiz-check-input"
                       type="checkbox"
                       checked={effectiveIncludeVariants}
                       onChange={event => update('includeAiVariants', event.target.checked)}
-                      disabled={!aiAvailable || creating}
+                      disabled={includeVariantsBlocked || creating}
                     />
                     <span className="dsl-quiz-checkbox-ui" aria-hidden="true">{effectiveIncludeVariants ? <Icon name="check" size={12} strokeWidth={3} /> : null}</span>
                     <span className="dsl-quiz-check-copy">
                       <strong>允许 AI 生成变式</strong>
-                      <small>{aiAvailable ? '题库不够时，用相近题目补齐题量。' : 'AI 当前不可用，只从题库组卷。'}</small>
+                      <small>{variantsHint}</small>
                     </span>
                   </label>
                 )}
@@ -986,6 +1294,10 @@ function SetupView({
             </div>
             <div className="dsl-quiz-summary-rows">
               <div className="dsl-quiz-summary-row"><span>题量</span><strong>{summaryCount}</strong></div>
+              <div className="dsl-quiz-summary-row"><span>来源</span><strong>{originMeta.label}</strong></div>
+              {form.knowledgeNodeIds.length > 0 && (
+                <div className="dsl-quiz-summary-row"><span>知识点范围</span><strong>{form.knowledgeNodeIds.length} 个节点（已限定）</strong></div>
+              )}
               <div className="dsl-quiz-summary-row"><span>限时</span><strong>{summaryTime}</strong></div>
               <div className="dsl-quiz-summary-row"><span>模式</span><strong>{modeCardLabel(form.mode)}</strong></div>
               <div className="dsl-quiz-summary-row"><span>难度</span><strong>{difficultyText}</strong></div>
@@ -1059,11 +1371,12 @@ function SetupView({
               {recent.map(item => {
                 const canOpen = item.status === 'active' || item.status === 'submitted' || item.status === 'graded' || item.status === 'analyzed'
                 const actionLabel = item.status === 'active' ? '继续作答' : item.status === 'submitted' ? '查看批改' : '查看报告'
+                const originMeta = quizOriginMeta(item.config.questionOrigin)
                 const dateText = item.submittedAt ? `${formatDateTime(item.submittedAt)} 完成` : `创建于 ${formatDateTime(item.createdAt)}`
                 const outcome = item.status === 'active'
                   ? `已答 ${Object.values(item.answers ?? {}).filter(hasAnswer).length} / ${item.questionCount || '—'} 题`
                   : item.status === 'submitted'
-                    ? '等待批改'
+                    ? '待批改'
                     : item.status === 'graded' || item.status === 'analyzed'
                       ? `${formatScore(item.score)} / ${item.total ?? item.questionCount} 分`
                       : '—'
@@ -1079,6 +1392,7 @@ function SetupView({
                       <span className="dsl-quiz-history-meta">
                         <span className="dsl-quiz-history-date">{dateText}</span>
                         <Badge tone={item.mode === 'smart' ? 'ai' : 'neutral'} icon={item.mode === 'smart' ? 'sparkles' : undefined}>{modeLabel(item.mode)}</Badge>
+                        <Badge tone={originMeta.tone}>{originMeta.label}</Badge>
                         <Badge tone={statusTone(item.status)}>{STATUS_LABEL[item.status] ?? item.status}</Badge>
                       </span>
                     </button>
@@ -1125,12 +1439,18 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
   const stemId = React.useId()
   const questions = React.useMemo(() => quiz.questions ?? [], [quiz.questions])
   const initialAnswers = React.useMemo(() => cloneAnswers(quiz.answers), [quiz.answers])
+  const initialDraftMeta = React.useMemo(
+    () => mergeQuizDraftMeta(undefined, normalizeQuizDraftMeta(quiz.draftMeta)),
+    [quiz.draftMeta],
+  )
   const firstUnanswered = questions.findIndex(item => !hasAnswer(initialAnswers[item.id]))
 
   const [answers, setAnswers] = React.useState<Record<string, AttemptAnswer>>(initialAnswers)
   const answersRef = React.useRef(answers)
-  const [confidenceRecord, setConfidenceRecord] = React.useState<Record<string, Confidence>>({})
+  const [confidenceRecord, setConfidenceRecord] = React.useState<Record<string, Confidence>>(initialDraftMeta.confidence ?? {})
   const confidenceRef = React.useRef(confidenceRecord)
+  const hintsUsedRef = React.useRef<Record<string, number>>(initialDraftMeta.hintsUsed ?? {})
+  const durationRef = React.useRef<Record<string, number>>(initialDraftMeta.durationMs ?? {})
   const [currentIndex, setCurrentIndex] = React.useState(firstUnanswered >= 0 ? firstUnanswered : 0)
   const [flagged, setFlagged] = React.useState<Record<string, boolean>>({})
   const [mobileSheetOpen, setMobileSheetOpen] = React.useState(true)
@@ -1138,9 +1458,11 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
   const [fileNames, setFileNames] = React.useState<Record<string, string>>({})
   const [uploadingByQ, setUploadingByQ] = React.useState<Record<string, boolean>>({})
   const uploadingRef = React.useRef<Record<string, boolean>>({})
+  const uploadTasksRef = React.useRef<Set<Promise<void>>>(new Set())
 
   const [submitting, setSubmitting] = React.useState(false)
   const submittingRef = React.useRef(false)
+  const submitPreparingRef = React.useRef(false)
   const submittedRef = React.useRef(false)
   const [submitError, setSubmitError] = React.useState<string | null>(null)
   const [confirmOpen, setConfirmOpen] = React.useState(false)
@@ -1150,16 +1472,27 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
   const [timeUp, setTimeUp] = React.useState(false)
   const [timeAnnouncement, setTimeAnnouncement] = React.useState('')
   const autoTriggeredRef = React.useRef(false)
+  const autoRetryCountRef = React.useRef(0)
+  const autoRetryTimerRef = React.useRef<number | null>(null)
+  const submitQuizRef = React.useRef<(auto: boolean) => Promise<void>>(async () => {})
   const prevRemainingRef = React.useRef<number | null>(null)
   const mountedRef = React.useRef(true)
 
   const [draftStatus, setDraftStatus] = React.useState<DraftStatus>(
-    () => (Object.values(initialAnswers).some(hasAnswer) ? 'saved' : 'idle'),
+    () => (
+      Object.values(initialAnswers).some(hasAnswer)
+      || Boolean(initialDraftMeta.confidence && Object.keys(initialDraftMeta.confidence).length > 0)
+      || Boolean(initialDraftMeta.hintsUsed && Object.keys(initialDraftMeta.hintsUsed).length > 0)
+      || Boolean(initialDraftMeta.durationMs && Object.keys(initialDraftMeta.durationMs).length > 0)
+        ? 'saved'
+        : 'idle'
+    ),
   )
   const dirtyRef = React.useRef(false)
   const draftSeqRef = React.useRef(0)
   const draftTimerRef = React.useRef<number | null>(null)
   const draftErrorToastedRef = React.useRef(false)
+  const draftWriteRef = React.useRef<Promise<void>>(Promise.resolve())
 
   const startMs = React.useMemo(() => {
     const parsed = Date.parse(quiz.startedAt)
@@ -1179,6 +1512,7 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
   const currentFlagged = Boolean(question && flagged[question.id])
   const currentImages = currentAnswer.images ?? []
   const currentUploading = Boolean(question && uploadingByQ[question.id])
+  const hasUploadingAny = hasPendingUploads(uploadingByQ)
 
   const clearDraftTimer = React.useCallback(() => {
     if (draftTimerRef.current !== null) {
@@ -1187,11 +1521,48 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
     }
   }, [])
 
+  const waitForPendingUploads = React.useCallback(async (): Promise<void> => {
+    while (uploadTasksRef.current.size > 0) {
+      await Promise.allSettled(Array.from(uploadTasksRef.current))
+    }
+  }, [])
+
+  const currentDraftMeta = React.useCallback((): QuizDraftMeta => (
+    composeQuizDraftMeta(confidenceRef.current, hintsUsedRef.current, durationRef.current)
+  ), [])
+
+  const clearAutoRetryTimer = React.useCallback(() => {
+    if (autoRetryTimerRef.current !== null) {
+      window.clearTimeout(autoRetryTimerRef.current)
+      autoRetryTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleAutoSubmitRetry = React.useCallback((auto: boolean): AutoSubmitRetryPlan => {
+    const plan = autoSubmitRetryPlan(auto, autoRetryCountRef.current)
+    if (!plan.retry) {
+      if (auto) setTimeAnnouncement(plan.announcement)
+      return plan
+    }
+    autoRetryCountRef.current = plan.attempt
+    setTimeAnnouncement(plan.announcement)
+    clearAutoRetryTimer()
+    autoRetryTimerRef.current = window.setTimeout(() => {
+      autoRetryTimerRef.current = null
+      if (!mountedRef.current || submittedRef.current || submittingRef.current) return
+      void submitQuizRef.current(true)
+    }, plan.delayMs)
+    return plan
+  }, [clearAutoRetryTimer])
+
   const persistDraft = React.useCallback(async (snapshot: Record<string, AttemptAnswer>, seq: number) => {
     if (submittedRef.current || submittingRef.current) return
     if (mountedRef.current) setDraftStatus('saving')
+    const meta = currentDraftMeta()
+    const request = draftWriteRef.current.then(() => api.saveDraft(spaceId, quiz.id, snapshot, meta))
+    draftWriteRef.current = request.then(() => undefined, () => undefined)
     try {
-      await api.saveDraft(spaceId, quiz.id, snapshot)
+      await request
       if (!mountedRef.current) return
       if (seq === draftSeqRef.current && !submittedRef.current && !submittingRef.current) {
         dirtyRef.current = false
@@ -1206,7 +1577,7 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
         toast(`草稿保存失败：${errorMessage(error, '请检查连接。')}`, 'error')
       }
     }
-  }, [quiz.id, spaceId, toast])
+  }, [currentDraftMeta, quiz.id, spaceId, toast])
 
   const scheduleDraft = React.useCallback((snapshot: Record<string, AttemptAnswer>) => {
     if (submittedRef.current || submittingRef.current) return
@@ -1221,16 +1592,20 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
     }, DRAFT_DELAY_MS)
   }, [clearDraftTimer, persistDraft])
 
-  const flushDraft = React.useCallback(async (): Promise<boolean> => {
-    if (submittedRef.current || submittingRef.current) return true
+  const flushDraft = React.useCallback(async (force = false): Promise<boolean> => {
+    if (submittedRef.current) return true
+    if (!force && submittingRef.current) return true
     if (!dirtyRef.current) return true
     clearDraftTimer()
     const seq = ++draftSeqRef.current
     const snapshot = answersRef.current
+    const meta = currentDraftMeta()
     if (mountedRef.current) setDraftStatus('saving')
+    const request = draftWriteRef.current.then(() => api.saveDraft(spaceId, quiz.id, snapshot, meta))
+    draftWriteRef.current = request.then(() => undefined, () => undefined)
     try {
-      await api.saveDraft(spaceId, quiz.id, snapshot)
-      if (seq === draftSeqRef.current && !submittedRef.current && !submittingRef.current) {
+      await request
+      if (seq === draftSeqRef.current && !submittedRef.current) {
         dirtyRef.current = false
         draftErrorToastedRef.current = false
         if (mountedRef.current) setDraftStatus('saved')
@@ -1240,7 +1615,7 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
       if (seq === draftSeqRef.current && mountedRef.current && !submittedRef.current) setDraftStatus('error')
       return false
     }
-  }, [clearDraftTimer, quiz.id, spaceId])
+  }, [clearDraftTimer, currentDraftMeta, quiz.id, spaceId])
 
   const commitAnswer = React.useCallback((qid: string, next: AttemptAnswer | null) => {
     if (!mountedRef.current) return
@@ -1259,7 +1634,8 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
     else delete next[qid]
     confidenceRef.current = next
     setConfidenceRecord(next)
-  }, [])
+    scheduleDraft(answersRef.current)
+  }, [scheduleDraft])
 
   const setUploadingFor = React.useCallback((qid: string, active: boolean) => {
     const next = { ...uploadingRef.current }
@@ -1270,14 +1646,30 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
   }, [])
 
   const submitQuiz = React.useCallback(async (auto: boolean) => {
-    if (submittingRef.current || submittedRef.current) return
-    if (!auto && Object.keys(uploadingRef.current).length > 0) {
+    if (submittingRef.current || submittedRef.current || submitPreparingRef.current) return
+    if (!auto && hasPendingUploads(uploadingRef.current)) {
       toast('图片还在上传，请等上传完成后再交卷。', 'error')
       return
+    }
+    if (auto && hasPendingUploads(uploadingRef.current)) {
+      submitPreparingRef.current = true
+      setSubmitting(true)
+      setSubmitError(null)
+      clearAutoRetryTimer()
+      setConfirmOpen(false)
+      setExitOpen(false)
+      setTimeAnnouncement('正在等待图片上传完成，完成后自动交卷…')
+      try {
+        await waitForPendingUploads()
+      } finally {
+        submitPreparingRef.current = false
+      }
+      if (!mountedRef.current) return
     }
     submittingRef.current = true
     setSubmitting(true)
     setSubmitError(null)
+    clearAutoRetryTimer()
     if (auto) {
       setConfirmOpen(false)
       setExitOpen(false)
@@ -1285,23 +1677,34 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
     clearDraftTimer()
     draftSeqRef.current += 1
     try {
+      if (dirtyRef.current) {
+        const flushed = await flushDraft(true)
+        if (!flushed && auto) {
+          throw new Error('草稿尚未保存，自动交卷已暂停，请检查网络后手动交卷。')
+        }
+      }
+      const meta = currentDraftMeta()
       const result = await api.submitQuiz(spaceId, quiz.id, {
         answers: onlyAnswered(answersRef.current),
-        confidence: confidenceRef.current,
-        hintsUsed: {},
-        durationMs: {},
+        confidence: meta.confidence ?? {},
+        hintsUsed: meta.hintsUsed ?? {},
+        durationMs: meta.durationMs ?? {},
         autoSubmit: auto,
       })
       if (!mountedRef.current) return
       if (result.status === 'active') {
         submittingRef.current = false
         setSubmitting(false)
-        setSubmitError('交卷尚未完成，请重试。')
+        const plan = auto ? scheduleAutoSubmitRetry(true) : null
+        setSubmitError(plan ? plan.announcement : '交卷尚未完成，请重试。')
         return
       }
       submittedRef.current = true
       dirtyRef.current = false
       clearDraftTimer()
+      clearAutoRetryTimer()
+      autoRetryCountRef.current = 0
+      setTimeAnnouncement('')
       onSubmitted(result)
     } catch (error) {
       if (!mountedRef.current) return
@@ -1309,11 +1712,23 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
       setSubmitting(false)
       setConfirmOpen(false)
       const message = errorMessage(error, '交卷失败，请重试。')
-      setSubmitError(message)
-      toast(`交卷失败：${message}`, 'error')
+      if (auto) {
+        const plan = scheduleAutoSubmitRetry(true)
+        setSubmitError(plan.announcement || message)
+        toast(
+          plan.retry
+            ? `自动交卷失败：${message}，将自动重试。`
+            : `自动交卷失败：${message}。${plan.announcement}`,
+          'error',
+        )
+      } else {
+        setSubmitError(message)
+        toast(`交卷失败：${message}`, 'error')
+      }
       if (dirtyRef.current) void flushDraft()
     }
-  }, [clearDraftTimer, flushDraft, onSubmitted, quiz.id, spaceId, toast])
+  }, [clearAutoRetryTimer, clearDraftTimer, currentDraftMeta, flushDraft, onSubmitted, quiz.id, scheduleAutoSubmitRetry, spaceId, toast, waitForPendingUploads])
+  submitQuizRef.current = submitQuiz
 
   const closeConfirm = React.useCallback(() => {
     if (!submittingRef.current) setConfirmOpen(false)
@@ -1328,11 +1743,12 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
     return () => {
       mountedRef.current = false
       clearDraftTimer()
+      clearAutoRetryTimer()
       if (dirtyRef.current && !submittedRef.current && !submittingRef.current) {
-        void api.saveDraft(spaceId, quiz.id, answersRef.current).catch(() => undefined)
+        void api.saveDraft(spaceId, quiz.id, answersRef.current, currentDraftMeta()).catch(() => undefined)
       }
     }
-  }, [clearDraftTimer, quiz.id, spaceId])
+  }, [clearAutoRetryTimer, clearDraftTimer, currentDraftMeta, quiz.id, spaceId])
 
   React.useEffect(() => {
     const tick = () => {
@@ -1365,11 +1781,18 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
       if (document.visibilityState === 'hidden') void flushDraft()
     }
     const onPageHide = () => { void flushDraft() }
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (submittedRef.current || !hasPendingUploads(uploadingRef.current)) return
+      event.preventDefault()
+      event.returnValue = ''
+    }
     document.addEventListener('visibilitychange', onVisibility)
     window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('beforeunload', onBeforeUnload)
     return () => {
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('beforeunload', onBeforeUnload)
     }
   }, [flushDraft])
 
@@ -1410,7 +1833,7 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
     commitAnswer(qid, { ...current, choice: next })
   }
 
-  const handleUploadFiles = React.useCallback(async (qid: string, inputFiles: File[]) => {
+  const handleUploadFiles = React.useCallback((qid: string, inputFiles: File[]) => {
     if (inputFiles.length === 0) return
     const existing = answersRef.current[qid]?.images ?? []
     const remaining = MAX_IMAGES - existing.length
@@ -1423,29 +1846,34 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
       toast(`每题最多上传 ${MAX_IMAGES} 张图片，已选取前 ${remaining} 张。`, 'info')
     }
     setUploadingFor(qid, true)
-    try {
-      for (const file of selected) {
-        if (!mountedRef.current || submittedRef.current || submittingRef.current) break
-        const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|heic|heif|bmp)$/i.test(file.name)
-        if (!isImage) {
-          toast(`“${file.name}”不是支持的图片格式。`, 'error')
-          continue
+    const task = (async () => {
+      try {
+        for (const file of selected) {
+          if (!mountedRef.current || submittedRef.current) break
+          const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|heic|heif|bmp)$/i.test(file.name)
+          if (!isImage) {
+            toast(`“${file.name}”不是支持的图片格式。`, 'error')
+            continue
+          }
+          try {
+            const info = await api.uploadFile(spaceId, file, 'answer')
+            if (!mountedRef.current || submittedRef.current) break
+            setFileNames(previous => ({ ...previous, [info.id]: info.name || file.name }))
+            const current = answersRef.current[qid] ?? {}
+            const images = current.images ?? []
+            if (images.includes(info.id)) continue
+            commitAnswer(qid, { ...current, images: [...images, info.id] })
+          } catch (error) {
+            if (mountedRef.current) toast(`图片上传失败：${errorMessage(error, '请重试。')}`, 'error')
+          }
         }
-        try {
-          const info = await api.uploadFile(spaceId, file, 'answer')
-          if (!mountedRef.current || submittedRef.current || submittingRef.current) break
-          setFileNames(previous => ({ ...previous, [info.id]: info.name || file.name }))
-          const current = answersRef.current[qid] ?? {}
-          const images = current.images ?? []
-          if (images.includes(info.id)) continue
-          commitAnswer(qid, { ...current, images: [...images, info.id] })
-        } catch (error) {
-          if (mountedRef.current) toast(`图片上传失败：${errorMessage(error, '请重试。')}`, 'error')
-        }
+      } finally {
+        setUploadingFor(qid, false)
       }
-    } finally {
-      setUploadingFor(qid, false)
-    }
+    })()
+    uploadTasksRef.current.add(task)
+    void task.finally(() => { uploadTasksRef.current.delete(task) })
+    return task
   }, [commitAnswer, setUploadingFor, spaceId, toast])
 
   const removeImage = (qid: string, imageId: string) => {
@@ -1459,8 +1887,8 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
   }
 
   const openSubmitConfirm = () => {
-    if (submittingRef.current || submittedRef.current || timeUp) return
-    if (Object.keys(uploadingRef.current).length > 0) {
+    if (submittingRef.current || submittedRef.current || submitPreparingRef.current || timeUp) return
+    if (hasPendingUploads(uploadingRef.current)) {
       toast('图片还在上传，请等上传完成后再交卷。', 'error')
       return
     }
@@ -1469,15 +1897,20 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
   }
 
   const openExitConfirm = () => {
-    if (submittingRef.current || submittedRef.current || timeUp || leavingRef.current) return
+    if (submittingRef.current || submittedRef.current || submitPreparingRef.current || timeUp || leavingRef.current) return
     setExitOpen(true)
   }
 
   const handleExitConfirm = async () => {
     if (leavingRef.current) return
-    if (submittingRef.current || submittedRef.current) return
+    if (submittingRef.current || submittedRef.current || submitPreparingRef.current) return
     leavingRef.current = true
     setLeaving(true)
+    if (hasPendingUploads(uploadingRef.current)) {
+      toast('图片仍在上传，正在等待上传完成后再保存退出。', 'info')
+      await waitForPendingUploads()
+      if (!mountedRef.current) return
+    }
     const ok = await flushDraft()
     if (!mountedRef.current) return
     if (submittedRef.current || submittingRef.current) {
@@ -1918,7 +2351,9 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
           {limited && <div><span>剩余</span><strong>{formatClock(remainingMs)}</strong></div>}
         </div>
         {unansweredCount > 0 && (
-          <p className="dsl-quiz-confirm-note">还有 {unansweredCount} 道题没有作答，未答题会按错误计入结果。</p>
+          <p className="dsl-quiz-confirm-note">
+            未作答题会单列，不计入错题/正确率；得分只来自已作答题，满分仍按全部题目计。
+          </p>
         )}
         <p className="dsl-quiz-confirm-note">交卷后不能修改，请确认是否还有想检查的题目。</p>
       </Modal>
@@ -1934,7 +2369,7 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
           <div className="dsl-quiz-modal-actions">
             <Button variant="primary" onClick={closeExit} disabled={leaving} data-autofocus>继续作答</Button>
             <Button variant="secondary" loading={leaving} onClick={() => void handleExitConfirm()}>
-              {leaving ? '正在保存…' : '退出'}
+              {leaving ? (hasUploadingAny ? '正在等待图片上传…' : '正在保存…') : '退出'}
             </Button>
           </div>
         )}
@@ -1942,6 +2377,9 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
         <p className="dsl-quiz-confirm-note">
           已作答内容会保存到草稿，测验会保留在「继续上次测验」里，可以稍后回来接着做。
         </p>
+        {hasUploadingAny && (
+          <p className="dsl-quiz-confirm-note">图片仍在上传，退出时会先等待上传完成再保存退出。</p>
+        )}
       </Modal>
     </div>
   )
@@ -1986,6 +2424,7 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
   const report = quiz.report ?? null
   const [analyzing, setAnalyzing] = React.useState(false)
   const [analyzeError, setAnalyzeError] = React.useState<string | null>(null)
+  const [analysisInvalidated, setAnalysisInvalidated] = React.useState(false)
   const [expanded, setExpanded] = React.useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {}
     for (const item of quiz.results ?? []) {
@@ -2004,17 +2443,19 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
     scrollPageTop(rootRef.current)
   }, [])
 
-  const runAnalyze = React.useCallback(async () => {
+  const runAnalyze = React.useCallback(async (force = false) => {
     if (analyzingRef.current) return
     analyzingRef.current = true
     setAnalyzing(true)
     setAnalyzeError(null)
     try {
-      const updated = await api.analyzeQuiz(spaceId, quiz.id)
+      const updated = await api.analyzeQuiz(spaceId, quiz.id, force)
       if (!mountedRef.current) return
       onUpdate(updated)
       const pending = updated.report?.pendingCount ?? 0
+      const warning = updated.analysisError?.trim()
       if (pending > 0) toast(`AI 批改完成了一部分，仍有 ${pending} 道题待批改。`, 'info')
+      else if (warning) toast(`批改结果已更新，但 AI 学情分析未完成：${warning}`, 'info')
       else if (updated.report?.aiAnalysis) toast('AI 学情分析已更新。', 'success')
       else toast('批改结果已更新。', 'success')
     } catch (error) {
@@ -2040,7 +2481,7 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
         <PageHeader back={{ label: '返回测验首页', onClick: onHome }} eyebrow="测验报告" title={quiz.title || '本次测验'} />
         <Card className="dsl-quiz-empty-report">
           <InlineNotice tone="warn" icon="clock">
-            报告还没有生成。{quiz.status === 'submitted' ? 'AI 可能仍在批改，请稍后再查看。' : '请返回测验首页重新打开这份测验。'}
+            报告还没有生成。请返回测验首页并重新打开这份测验；若题目仍待批改，可继续 AI 批改。
           </InlineNotice>
           <div className="dsl-quiz-review-actions">
             <Button variant="secondary" icon="arrowLeft" onClick={onHome}>返回测验首页</Button>
@@ -2051,8 +2492,14 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
   }
 
   const pendingCount = report.pendingCount ?? 0
-  const gradedCount = Math.max(0, report.total - pendingCount)
+  const unansweredCount = Math.max(
+    0,
+    report.unansweredCount ?? results.filter(item => item.gradedBy === 'unanswered').length,
+  )
+  const gradedCount = Math.max(0, report.total - pendingCount - unansweredCount)
   const accuracyPct = gradedCount > 0 ? Math.round(report.accuracy * 100) : null
+  const originMeta = quizOriginMeta(quiz.config.questionOrigin)
+  const analysisWarning = analyzing ? '' : (quiz.analysisError ?? '').trim()
   const nextAction = report.nextAction
   const nextView = nextAction?.view
   const showNextCard = pendingCount > 0 || (Boolean(nextAction) && nextView !== 'report')
@@ -2091,6 +2538,7 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
         <Card className="dsl-quiz-report-hero">
           <div className="dsl-quiz-report-badges">
             <Badge tone={quiz.mode === 'smart' ? 'ai' : 'neutral'} icon={quiz.mode === 'smart' ? 'sparkles' : 'quiz'}>{modeLabel(quiz.mode)}</Badge>
+            <Badge tone={originMeta.tone}>{originMeta.label}</Badge>
             <Badge tone={statusTone(quiz.status)}>{STATUS_LABEL[quiz.status] ?? quiz.status}</Badge>
             {pendingCount > 0 && <Badge tone="warning" icon="clock">暂定分数</Badge>}
           </div>
@@ -2103,7 +2551,7 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
               <div className="dsl-quiz-report-metric">
                 <span>正确率</span>
                 <strong>{accuracyPct === null ? '—' : `${accuracyPct}%`}</strong>
-                {pendingCount > 0 && <small>已批改部分</small>}
+                {pendingCount > 0 ? <small>已批改部分</small> : unansweredCount > 0 ? <small>按已作答题</small> : null}
               </div>
               <div className="dsl-quiz-report-metric">
                 <span>用时</span>
@@ -2115,12 +2563,21 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
           <div className="dsl-quiz-report-counts">
             <span>答对 {report.correctCount} 题</span>
             <span>答错 {report.wrongCount} 题</span>
+            {unansweredCount > 0 && <span className="is-unanswered">未作答 {unansweredCount} 题</span>}
             {pendingCount > 0 && <span className="is-warning">待批改 {pendingCount} 题</span>}
           </div>
+          {unansweredCount > 0 && (
+            <p className="dsl-quiz-report-counts-note">
+              未作答 {unansweredCount} 题单列，不计入错题/正确率；得分只来自已作答题，满分仍按全部题目计。
+            </p>
+          )}
           {pendingCount > 0 && (
             <div className="dsl-quiz-pending-notice">
               <InlineNotice tone="warn" icon="clock">
-                还有 {pendingCount} 道题等待批改。暂定分数会在批改完成后更新；你仍可展开已批改题目查看解析。
+                {aiAvailable
+                  ? `有 ${pendingCount} 题待批改，可继续 AI 批改。`
+                  : `有 ${pendingCount} 题待批改，AI 当前不可用，恢复后可继续 AI 批改。`}
+                暂定分数会在批改完成后更新；你仍可展开已批改题目查看解析。
               </InlineNotice>
             </div>
           )}
@@ -2144,7 +2601,7 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
                 {pendingCount > 0 && analyzing ? '正在批改与分析…' : primaryLabel}
               </Button>
             ) : pendingCount > 0 && !aiAvailable ? (
-              <p className="dsl-quiz-next-note">AI 当前不可用，批改结果会保留。稍后回到本页即可查看更新。</p>
+              <p className="dsl-quiz-next-note">AI 当前不可用，仍有 {pendingCount} 题待批改；恢复 AI 服务后可继续 AI 批改。</p>
             ) : null}
             {pendingCount > 0 && aiAvailable && (
               <p className="dsl-quiz-next-note">批改与学情分析可能需要一点时间。</p>
@@ -2158,18 +2615,37 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
           icon="sparkles"
           title="AI 学情分析"
           description={report.aiAnalysis ? '结合本次作答与知识点表现生成。' : aiAvailable ? '让 AI 结合本次作答与薄弱点，给出下一步建议。' : undefined}
+          action={report.aiAnalysis ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon="refresh"
+              loading={analyzing}
+              disabled={analyzing}
+              onClick={() => void runAnalyze(true)}
+            >
+              重新分析
+            </Button>
+          ) : undefined}
         />
         {report.aiAnalysis ? (
           <div className="dsl-quiz-ai-analysis"><MathText text={report.aiAnalysis} /></div>
         ) : aiAvailable ? (
           <div className="dsl-quiz-ai-empty">
             <p>还没有生成学情分析。{pendingCount > 0 ? '继续 AI 批改后会一并生成。' : '可以现在让 AI 回顾这次测验。'}</p>
-            <Button variant="secondary" icon="sparkles" loading={analyzing} disabled={analyzing} onClick={() => void runAnalyze()}>
-              {analyzing ? '正在分析…' : '让 AI 分析这次测验'}
+            <Button variant="secondary" icon="sparkles" loading={analyzing} disabled={analyzing} onClick={() => void runAnalyze(analysisInvalidated)}>
+              {analyzing ? '正在分析…' : analysisInvalidated ? '重新分析' : '让 AI 分析这次测验'}
             </Button>
           </div>
         ) : (
           <p className="dsl-quiz-ai-empty-copy">当前未连接可用的 AI 服务，暂时无法生成学情分析。你仍可查看下方得分、知识点表现与逐题解析。</p>
+        )}
+        {analysisWarning && !analyzeError && (
+          <div className="dsl-quiz-analyze-error">
+            <InlineNotice tone="warn" icon="alert">
+              AI 学情分析未完成：{analysisWarning}。批改结果已保留，可稍后重新分析。
+            </InlineNotice>
+          </div>
         )}
         {analyzeError && (
           <div className="dsl-quiz-analyze-error">
@@ -2294,6 +2770,11 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
                   key={item.questionId}
                   item={item}
                   index={index}
+                  spaceId={spaceId}
+                  quizId={quiz.id}
+                  onUpdate={onUpdate}
+                  analysisBefore={report.aiAnalysis ?? ''}
+                  onAnalysisInvalidated={() => setAnalysisInvalidated(true)}
                   open={Boolean(expanded[item.questionId])}
                   onToggle={() => setExpanded(previous => ({ ...previous, [item.questionId]: !previous[item.questionId] }))}
                 />
@@ -2314,8 +2795,8 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
 function getNextActionCopy(view?: string): { title: string; description: string } {
   if (view === 'pending') {
     return {
-      title: '等待 AI 批改',
-      description: '批改完成后会更新暂定分数、逐题反馈与掌握度变化。也可以先展开已批改的题目回顾。',
+      title: '有待批改题目',
+      description: '有题目待批改，可继续 AI 批改；批改完成后会更新暂定分数、逐题反馈与掌握度变化。也可以先展开已批改的题目回顾。',
     }
   }
   if (view === 'wrong') {
@@ -2333,15 +2814,95 @@ function getNextActionCopy(view?: string): { title: string; description: string 
 interface ReviewResultRowProps {
   item: QuizResultItem
   index: number
+  spaceId: string
+  quizId: string
+  onUpdate: (quiz: Quiz) => void
+  analysisBefore: string
+  onAnalysisInvalidated: () => void
   open: boolean
   onToggle: () => void
 }
 
-function ReviewResultRow({ item, index, open, onToggle }: ReviewResultRowProps) {
+function ReviewResultRow({
+  item, index, spaceId, quizId, onUpdate, analysisBefore, onAnalysisInvalidated, open, onToggle,
+}: ReviewResultRowProps) {
+  const { toast } = useDsl()
   const panelId = React.useId()
+  const regradeScoreId = React.useId()
+  const regradeFeedbackId = React.useId()
+  const regradeTagsId = React.useId()
   const status = resultStatus(item)
   const meta = resultStatusMeta(status)
   const errorTags = item.errorTags ?? []
+  const canRegrade = canRegradeResult(item)
+  const regradeLockRef = React.useRef(false)
+  const mountedRef = React.useRef(true)
+  const [regradeOpen, setRegradeOpen] = React.useState(false)
+  const [regradeScore, setRegradeScore] = React.useState('')
+  const [regradeFeedback, setRegradeFeedback] = React.useState('')
+  const [regradeTags, setRegradeTags] = React.useState('')
+  const [regradeError, setRegradeError] = React.useState<string | null>(null)
+  const [regradeSubmitting, setRegradeSubmitting] = React.useState(false)
+
+  React.useEffect(() => () => { mountedRef.current = false }, [])
+
+  const openRegrade = () => {
+    if (regradeLockRef.current || regradeSubmitting || !canRegrade) return
+    setRegradeScore(Number.isFinite(item.score) ? String(item.score) : '0')
+    setRegradeFeedback(item.feedback ?? '')
+    setRegradeTags(errorTags.join('，'))
+    setRegradeError(null)
+    setRegradeOpen(true)
+  }
+
+  const closeRegrade = () => {
+    if (regradeLockRef.current) return
+    setRegradeOpen(false)
+    setRegradeError(null)
+  }
+
+  const submitRegrade = async () => {
+    if (regradeLockRef.current || regradeSubmitting || !canRegrade) return
+    const score = parseRegradeScore(regradeScore)
+    if (score === null) {
+      setRegradeError('得分需为 0–1 之间的数字，可填小数（例如 0.5）。')
+      return
+    }
+    const errorTagList = parseRegradeErrorTags(regradeTags)
+    const itemId = item.itemId
+    regradeLockRef.current = true
+    setRegradeSubmitting(true)
+    setRegradeError(null)
+    try {
+      const updated = await api.regradeQuiz(
+        spaceId,
+        quizId,
+        itemId,
+        score,
+        regradeFeedback.trim(),
+        errorTagList,
+      )
+      if (!mountedRef.current) return
+      const next = clearStaleRegradeAnalysis(updated, analysisBefore)
+      onUpdate(next)
+      setRegradeOpen(false)
+      const hadAnalysis = Boolean(analysisBefore.trim())
+      if (hadAnalysis) {
+        onAnalysisInvalidated()
+        toast('成绩已更新；AI 分析已失效，可重新分析。', 'success')
+      } else if (next.analysisError?.trim()) {
+        toast(`成绩已更新；${next.analysisError.trim()}`, 'info')
+      } else {
+        toast('已改判，成绩与报告已更新。', 'success')
+      }
+    } catch (error) {
+      if (mountedRef.current) setRegradeError(errorMessage(error, '改判失败，请稍后重试。'))
+    } finally {
+      regradeLockRef.current = false
+      if (mountedRef.current) setRegradeSubmitting(false)
+    }
+  }
+
   return (
     <div className={cx('dsl-quiz-result', open && 'is-open', `dsl-quiz-result--${status}`)}>
       <button
@@ -2381,7 +2942,7 @@ function ReviewResultRow({ item, index, open, onToggle }: ReviewResultRowProps) 
               <div className="dsl-quiz-explanation"><MathText text={item.explanation} /></div>
             </div>
           )}
-          {status !== 'pending' && item.feedback && item.feedback.trim() && (
+          {status !== 'pending' && status !== 'unanswered' && item.feedback && item.feedback.trim() && (
             <div className="dsl-quiz-result-section dsl-quiz-feedback">
               <h4 className="dsl-quiz-result-section-title"><Icon name={feedbackIcon(item.gradedBy)} size={15} />{feedbackTitle(item.gradedBy)}</h4>
               <div className="dsl-quiz-feedback-copy"><MathText text={item.feedback} /></div>
@@ -2395,13 +2956,76 @@ function ReviewResultRow({ item, index, open, onToggle }: ReviewResultRowProps) 
               </div>
             </div>
           )}
+          {canRegrade && (
+            <div className="dsl-quiz-regrade-entry">
+              <Button variant="secondary" size="sm" icon="edit" onClick={openRegrade} disabled={regradeSubmitting}>
+                改判
+              </Button>
+              <span>{item.gradedBy === 'manual' ? '已人工改判，可再次调整。' : '可人工调整本题得分、反馈与错因。'}</span>
+            </div>
+          )}
         </div>
       )}
+      <Modal
+        open={regradeOpen}
+        onClose={closeRegrade}
+        title={`改判第 ${index + 1} 题`}
+        description={`当前得分 ${formatScore(item.score)} 分`}
+        icon="edit"
+        size="md"
+        footer={(
+          <div className="dsl-quiz-regrade-foot">
+            <Button variant="secondary" data-autofocus disabled={regradeSubmitting} onClick={closeRegrade}>取消</Button>
+            <Button variant="primary" icon="check" loading={regradeSubmitting} disabled={regradeSubmitting} onClick={() => void submitRegrade()}>
+              保存改判
+            </Button>
+          </div>
+        )}
+      >
+        <div className="dsl-quiz-regrade">
+          <Field label="得分" htmlFor={regradeScoreId} hint="0–1 分，可填小数，例如 0.5。">
+            <input
+              id={regradeScoreId}
+              className="dsl-input dsl-quiz-regrade-score"
+              type="number"
+              min={0}
+              max={1}
+              step={0.01}
+              inputMode="decimal"
+              value={regradeScore}
+              onChange={event => setRegradeScore(event.target.value)}
+              disabled={regradeSubmitting}
+            />
+          </Field>
+          <Field label="反馈" htmlFor={regradeFeedbackId} hint="可选；会替换该题原有的 AI / 人工反馈。">
+            <textarea
+              id={regradeFeedbackId}
+              className="dsl-input dsl-quiz-regrade-feedback"
+              rows={3}
+              value={regradeFeedback}
+              onChange={event => setRegradeFeedback(event.target.value)}
+              disabled={regradeSubmitting}
+            />
+          </Field>
+          <Field label="错因" htmlFor={regradeTagsId} hint="可选；多个错因用逗号、顿号或换行分隔；留空会清除错因。">
+            <input
+              id={regradeTagsId}
+              className="dsl-input dsl-quiz-regrade-tags"
+              value={regradeTags}
+              onChange={event => setRegradeTags(event.target.value)}
+              disabled={regradeSubmitting}
+            />
+          </Field>
+          {item.gradedBy === 'manual' && <p className="dsl-quiz-regrade-note">本题已人工改判，可再次修改。</p>}
+          {regradeError && <InlineNotice tone="error">{regradeError}</InlineNotice>}
+        </div>
+      </Modal>
     </div>
   )
 }
 
 function feedbackTitle(gradedBy: QuizResultItem['gradedBy']): string {
+  if (gradedBy === 'unanswered') return '未作答'
   if (gradedBy === 'ai') return 'AI 反馈'
   if (gradedBy === 'code') return '代码反馈'
   if (gradedBy === 'manual') return '人工反馈'
@@ -2409,6 +3033,7 @@ function feedbackTitle(gradedBy: QuizResultItem['gradedBy']): string {
 }
 
 function feedbackIcon(gradedBy: QuizResultItem['gradedBy']): IconName {
+  if (gradedBy === 'unanswered') return 'info'
   if (gradedBy === 'ai') return 'sparkles'
   if (gradedBy === 'manual') return 'edit'
   return 'check'

@@ -132,28 +132,42 @@ function contentText(content: unknown): string {
   return ''
 }
 
-function installAutoOrganizer(ctx: any, service: LearnService): () => void {
+interface AutoOrganizerTiming {
+  debounceMs?: number
+  retryDelaysMs?: number[]
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)))
+}
+
+export function installAutoOrganizer(ctx: any, service: LearnService, timing: AutoOrganizerTiming = {}): () => void {
   if (typeof ctx.on !== 'function') return () => {}
   let disposed = false
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
-  const done = new Set<string>()
+  const seen = new Set<string>()
   const tails = new Map<string, Promise<void>>()
-  const allowedKinds = new Set(['concept', 'mistake', 'technique', 'formula', 'pitfall', 'example', 'link', 'other'])
+  const debounceMs = Number.isFinite(Number(timing.debounceMs)) ? Math.max(0, Number(timing.debounceMs)) : 1100
+  const retryDelays = Array.isArray(timing.retryDelaysMs)
+    ? timing.retryDelaysMs.slice(0, 2).map(value => Math.max(0, Number(value) || 0))
+    : [1000, 2000]
+
+  const isTutorSession = (session: any): boolean => {
+    const presets = ctx.get?.('agentPresets')
+    if (typeof presets?.presetForSession !== 'function') return false
+    try { return presets.presetForSession(session) === 'ds-learn-tutor' } catch { return false }
+  }
+
   const organizer = async (session: any, event: any): Promise<void> => {
+    if (disposed) return
     const store = service.store
     if (!store.getSettings().autoAnalyze) return
     const sessionId = String(session?.id ?? '')
     if (!sessionId) return
-    const sidKey = `${sessionId}:${event.data?.turn ?? ''}:${event.seq ?? ''}`
-    if (done.has(sidKey)) return
-    const presets = ctx.get?.('agentPresets')
-    if (typeof presets?.presetForSession !== 'function') return
-    try {
-      const preset = presets?.presetForSession?.(session)
-      if (preset !== 'ds-learn-tutor') return
-    } catch { return }
+    if (!isTutorSession(session)) return
     const events: any[] = (() => { try { return session.snapshotEvents?.() ?? [] } catch { return [] } })()
-    const turn = event.data?.turn
+    const rawTurn = Number(event?.data?.turn)
+    const turn = Number.isInteger(rawTurn) && rawTurn >= 0 ? rawTurn : undefined
     let start = -1
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i]?.type === 'turn/start' && events[i]?.data?.turn === turn) { start = i; break }
@@ -174,7 +188,7 @@ function installAutoOrganizer(ctx: any, service: LearnService): () => void {
     }
     const user = userParts.join('\n').trim()
     const assistant = assistantParts.join('\n').trim()
-    if (!assistant || (user + assistant).length < 70) { done.add(sidKey); return }
+    if (!assistant || (user + assistant).length < 70) return
     let cwd = ''
     try { cwd = String(session.header?.cwd ?? session.meta?.cwd ?? '') } catch { cwd = '' }
     let spaceId: string | undefined
@@ -185,68 +199,79 @@ function installAutoOrganizer(ctx: any, service: LearnService): () => void {
     } catch { /* optional */ }
     if (!spaceId) spaceId = store.getSettings().activeSpaceId || store.listSpaces()[0]?.id
     if (!spaceId) return
-    try {
-      const result = await service.ai.analyzeTurn({
-        spaceId, sessionId, text: `学生：${user.slice(0, 4000)}\n\n导师：${assistant.slice(0, 8000)}`,
-        sessionTitle: String(session.title ?? session.header?.title ?? '学习会话'), turn: Number(turn) || undefined,
-      })
-      const source = { kind: 'session' as const, sessionId, sessionTitle: String(session.title ?? session.header?.title ?? '导师会话'), turn: Number(turn) || undefined }
-      const createdNodes: Array<{ id: string; title: string; parentTitle?: string }> = []
-      for (const n of result.data.nodes.slice(0, 4)) {
-        const kind = allowedKinds.has(n.kind) ? n.kind : 'concept'
-        let existing = store.findNodeByTitle(spaceId, n.title, kind as any)
-        if (existing) {
-          const sessions = [...new Set([...existing.sessionIds, sessionId])]
-          if (sessions.length !== existing.sessionIds.length) store.updateNode(spaceId, existing.id, { sessionIds: sessions })
-          continue
-        }
-        if (n.parentTitle) {
-          const p = store.findNodeByTitle(spaceId, n.parentTitle, 'concept')
-          if (!p) {
-            try { store.createNode({ spaceId, kind: 'concept', title: n.parentTitle, summary: '', contentMarkdown: '', source, sessionIds: [sessionId], aiGenerated: true, status: 'pending' }) } catch { /* duplicate */ }
-          }
-        }
-        const node = store.createNode({
-          spaceId, kind: kind as any, title: n.title, summary: n.summary, contentMarkdown: n.contentMarkdown,
-          source, sessionIds: [sessionId], aiGenerated: true, status: 'pending', tags: [],
+    const storedTitle = store.getSessionMeta(spaceId, sessionId)?.title?.trim() || ''
+    let liveTitle = ''
+    try { liveTitle = String(session?.title ?? session?.header?.title ?? '').trim() } catch { liveTitle = '' }
+    const sessionTitle = storedTitle || liveTitle || '学习会话'
+    const text = `学生：${user.slice(0, 4000)}\n\n导师：${assistant.slice(0, 8000)}`
+    const attempts = 1 + retryDelays.length
+    let lastError: any
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (disposed) return
+      try {
+        const result = await service.organizeSession({
+          spaceId, sessionId, sessionTitle, text, source: 'auto', ...(turn !== undefined ? { turn } : {}),
         })
-        createdNodes.push({ id: node.id, title: node.title, parentTitle: n.parentTitle })
+        try {
+          ctx.logger?.info?.(
+            `[ds-learn] auto organizer ${result.skipped ? 'skipped duplicate' : 'completed'}: session=${sessionId}`
+            + `${turn !== undefined ? ` turn=${turn}` : ''} created=${result.created}`,
+          )
+        } catch { /* logging is optional */ }
+        return
+      } catch (error: any) {
+        lastError = error
+        try {
+          ctx.logger?.warn?.(
+            `[ds-learn] auto organizer attempt ${attempt + 1}/${attempts} failed: ${String(error?.message ?? error).slice(0, 240)}`,
+          )
+        } catch { /* ignore */ }
+        if (attempt < retryDelays.length) await delay(retryDelays[attempt]!)
       }
-      for (const c of createdNodes) {
-        if (!c.parentTitle) continue
-        const parent = store.findNodeByTitle(spaceId, c.parentTitle, 'concept')
-        if (parent && parent.id !== c.id) { try { store.updateNode(spaceId, c.id, { parentId: parent.id }) } catch { /* ignore */ } }
-      }
-      for (const e of result.data.edges.slice(0, 6)) {
-        const from = store.findNodeByTitle(spaceId, e.fromTitle)
-        const to = store.findNodeByTitle(spaceId, e.toTitle)
-        if (!from || !to || from.id === to.id) continue
-        try { store.createEdge({ spaceId, from: from.id, to: to.id, relation: e.relation as any, aiGenerated: true, status: 'pending' }) } catch { /* ignore */ }
-      }
-      if (createdNodes.length > 0) {
-        store.recordAudit(spaceId, 'ai.organize', `AI 从会话整理了 ${createdNodes.length} 个待确认知识点`, { sessionId, turn, nodes: createdNodes.map(n => n.title) }, 'session', sessionId)
-      }
-      done.add(sidKey)
-      if (done.size > 2000) for (const key of [...done].slice(0, 500)) done.delete(key)
-    } catch (error: any) {
-      try { ctx.logger?.warn?.('[ds-learn] auto organizer skipped:', error?.message ?? error) } catch { /* ignore */ }
-    } finally { /* queued turns run in order; nothing to clear here */ }
+    }
+    if (disposed) return
+    const errorMessage = String(lastError?.message ?? lastError ?? '未知错误').slice(0, 600)
+    const errorCode = typeof lastError?.code === 'string' ? lastError.code : ''
+    try {
+      store.recordAudit(
+        spaceId, 'ai.organize.failed', `AI 自动整理失败（${attempts} 次尝试）：${errorMessage.slice(0, 180)}`,
+        { sessionId, sessionTitle, turn, source: 'auto', attempts, errorCode, error: errorMessage },
+        'session', sessionId,
+      )
+    } catch { /* failure audit must not hide the original failure */ }
+    try {
+      const log = typeof ctx.logger?.error === 'function' ? ctx.logger.error : ctx.logger?.warn
+      log?.call(ctx.logger, `[ds-learn] auto organizer failed after ${attempts} attempts: ${errorMessage.slice(0, 240)}`)
+    } catch { /* ignore */ }
   }
   let off: any
   try {
     off = ctx.on('session/event', (session: any, event: any) => {
       if (disposed || event?.type !== 'turn/end' || event?.data?.reason?.kind !== 'completed') return
-      const key = `${session?.id}:${event?.data?.turn}:${event?.seq}`
-      if (timers.has(key) || done.has(key)) return
+      if (!service.store.getSettings().autoAnalyze) return
+      const sessionId = String(session?.id ?? '')
+      if (!sessionId) return
+      const rawTurn = Number(event?.data?.turn)
+      const turn = Number.isInteger(rawTurn) && rawTurn >= 0 ? rawTurn : undefined
+      // One key per session + turn (not event seq), so duplicate turn-end events
+      // cannot enqueue the same turn twice while it is pending or after it settled.
+      const key = `${sessionId}:${turn !== undefined ? `turn:${turn}` : `seq:${event?.seq ?? ''}`}`
+      if (timers.has(key) || seen.has(key)) return
+      seen.add(key)
+      if (seen.size > 2000) for (const oldKey of [...seen].slice(0, 500)) {
+        if (!timers.has(oldKey)) seen.delete(oldKey)
+      }
       const timer = setTimeout(() => {
         timers.delete(key)
         if (disposed) return
-        const sid = String(session?.id ?? '')
-        const previous = tails.get(sid) ?? Promise.resolve()
+        const previous = tails.get(sessionId) ?? Promise.resolve()
         const next = previous.catch(() => {}).then(() => organizer(session, event))
-        tails.set(sid, next)
-        void next.then(() => { if (tails.get(sid) === next) tails.delete(sid) }, () => { if (tails.get(sid) === next) tails.delete(sid) })
-      }, 1100)
+        tails.set(sessionId, next)
+        void next.then(
+          () => { if (tails.get(sessionId) === next) tails.delete(sessionId) },
+          () => { if (tails.get(sessionId) === next) tails.delete(sessionId) },
+        )
+      }, debounceMs)
       timers.set(key, timer)
     })
   } catch { return () => {} }
@@ -267,6 +292,12 @@ export async function apply(ctx: any, config?: any): Promise<void> {
   const service = new LearnService(ctx, store, dataDir, bridge)
   ;(globalThis as any).__dsLearnService = service
   void runPendingLegacySessionCleanup(ctx, store, dataDir).catch(() => { /* retried next startup */ })
+  const sweepTimer = setInterval(() => {
+    try { service.sweepExpiredQuizzes() } catch (error: any) {
+      try { ctx.logger?.warn?.(`[ds-learn] quiz sweep failed: ${String(error?.message ?? error).slice(0, 160)}`) } catch { /* ignore */ }
+    }
+  }, 10_000)
+  sweepTimer.unref?.()
 
   const route = ctx.connection.fetch.register({
     path: '/api/ds-learn/rpc',
@@ -307,6 +338,7 @@ export async function apply(ctx: any, config?: any): Promise<void> {
 
   ctx.effect(() => () => {
     try { disposeOrganizer() } catch { /* ignore */ }
+    try { clearInterval(sweepTimer) } catch { /* ignore */ }
     try { route?.() } catch { /* disposed */ }
     try { disposeService?.() } catch { /* disposed */ }
     try { store.close() } catch { /* closed */ }

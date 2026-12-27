@@ -1,17 +1,17 @@
 import React from 'react'
-import type { AIJob, LlmStatus, Settings, Space } from '../../shared/types.ts'
+import type { AIJob, AiBudgetInfo, LlmStatus, Settings, Space } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
 import { Icon, type IconName } from '../icons.tsx'
 import { Badge, Button, Card, EmptyState, Field, InlineNotice, PageHeader, Segmented, Spinner, cx } from '../ui.tsx'
+import { budgetSummary } from './import-state.ts'
 import settingsCss from './settings.css'
 
-const APP_VERSION = '0.9.0'
 const MAX_TAGS = 8
 
 type BadgeTone = NonNullable<React.ComponentProps<typeof Badge>['tone']>
-type InstantKey = 'theme' | 'motion' | 'gradient' | 'highContrast' | 'autoCapture' | 'autoAnalyze' | 'autoVariants'
-type ToggleKey = 'gradient' | 'highContrast' | 'autoCapture' | 'autoAnalyze' | 'autoVariants'
+type InstantKey = 'theme' | 'motion' | 'gradient' | 'highContrast' | 'autoAnalyze' | 'autoVariants'
+type ToggleKey = 'gradient' | 'highContrast' | 'autoAnalyze' | 'autoVariants'
 
 interface RhythmDraft {
   count: string
@@ -51,7 +51,17 @@ const JOB_KIND_LABEL: Record<string, string> = {
   'quiz.variants': 'AI 变式',
   'quiz.grade': 'AI 批改',
   'quiz.analysis': '测验分析',
+  'quiz.analyze': '测验分析',
   'import.analyze': '导入分析',
+  'import.classify': '文档分类',
+  'import.enrich.classify': 'AI 补全分类',
+  'import.answer': 'AI 补答',
+  'import.answer.verify': '答案复核',
+  'import.answer.key_match': '文件答案匹配',
+  'import.answer.knowledge_match': '知识库答案匹配',
+  'import.similar': 'AI 相似题',
+  'handout.generate': '生成讲义',
+  'session.organize': '会话知识点整理',
 }
 
 const JOB_STATUS_META: Record<string, { label: string; tone: BadgeTone; icon: IconName }> = {
@@ -207,6 +217,20 @@ function ToggleRow({ id, label, description, checked, busy, onChange }: {
 export function SettingsPage() {
   const dsl = useDsl()
   const { activeSpace, settings, aiAvailable, refreshSpaces, updateSettings, toast, refreshKey, theme, reducedMotion } = dsl
+
+  // DslAppApi does not expose bootstrap.version yet; load it from the existing
+  // bootstrap response instead of hard-coding a version in the UI.
+  const [appVersion, setAppVersion] = React.useState('')
+  React.useEffect(() => {
+    let alive = true
+    void api.bootstrap().then(data => {
+      if (!alive) return
+      const version = typeof data?.version === 'string' ? data.version.trim() : ''
+      if (version) setAppVersion(version)
+    }).catch(() => { /* keep the explicit unknown placeholder */ })
+    return () => { alive = false }
+  }, [])
+  const versionLabel = appVersion || '未知'
 
   // ── instant-save controls (optimistic overrides; removed after the RPC settles) ──
   const [overrides, setOverrides] = React.useState<Partial<Record<InstantKey, string | boolean>>>({})
@@ -375,6 +399,83 @@ export function SettingsPage() {
     }
   }
 
+  // ── LLM status & today's budget ───────────────────────────────────────────
+  const [llm, setLlm] = React.useState<LlmStatus | null>(null)
+  const [llmLoading, setLlmLoading] = React.useState(false)
+  const [llmError, setLlmError] = React.useState<string | null>(null)
+  const llmSeqRef = React.useRef(0)
+  const [budget, setBudget] = React.useState<AiBudgetInfo | null>(null)
+  const [budgetLoading, setBudgetLoading] = React.useState(true)
+  const [budgetError, setBudgetError] = React.useState<string | null>(null)
+  const budgetSeqRef = React.useRef(0)
+
+  const loadAiStatus = React.useCallback(async () => {
+    const seq = ++llmSeqRef.current
+    setLlmLoading(true)
+    setLlmError(null)
+    try {
+      const status = await api.aiStatus()
+      if (seq !== llmSeqRef.current) return
+      setLlm(status)
+    } catch (error) {
+      if (seq !== llmSeqRef.current) return
+      setLlmError(errorText(error, '检测 AI 状态失败。'))
+    } finally {
+      if (seq === llmSeqRef.current) setLlmLoading(false)
+    }
+  }, [])
+
+  const loadBudget = React.useCallback(async () => {
+    const seq = ++budgetSeqRef.current
+    setBudgetLoading(true)
+    setBudgetError(null)
+    setBudget(null)
+    try {
+      const next = await api.getAiBudget()
+      if (seq !== budgetSeqRef.current) return
+      setBudget(next)
+    } catch (error) {
+      if (seq !== budgetSeqRef.current) return
+      setBudgetError(errorText(error, '读取今日 AI 预算失败。'))
+    } finally {
+      if (seq === budgetSeqRef.current) setBudgetLoading(false)
+    }
+  }, [])
+
+  const recheckAi = React.useCallback(() => {
+    void loadAiStatus()
+    void loadBudget()
+  }, [loadAiStatus, loadBudget])
+
+  React.useEffect(() => {
+    void loadAiStatus()
+    void loadBudget()
+  }, [loadAiStatus, loadBudget])
+
+  const modelOk = llm ? Boolean(llm.available) : aiAvailable
+  const modelDetail = llm?.reason?.trim() || ''
+  const aiLimitOff = settings.dailyAiLimit <= 0
+  const budgetExhausted = budget !== null && budget.dailyLimit > 0
+    && (budget.remainingToday <= 0 || budget.usedToday >= budget.dailyLimit)
+  const aiStatusText = aiLimitOff
+    ? '后台 AI 已关闭'
+    : budgetExhausted
+      ? '今日额度已用完'
+      : !modelOk
+        ? '不可用'
+        : budgetLoading
+          ? '额度检测中'
+          : budgetError
+            ? '额度未知'
+            : '可用'
+  const aiReason = aiLimitOff
+    ? '每日后台 AI 调用上限为 0，后台 AI 已关闭。'
+    : budgetExhausted
+      ? `今日后台 AI 调用已达上限（${budget.usedToday}/${budget.dailyLimit} 次），今日额度已用完。`
+      : modelOk
+        ? (modelDetail || '后台模型可用。')
+        : (modelDetail || '未检测到可用的后台模型；请检查 DSH 的模型登录与默认模型设置。')
+
   // ── AI automation form ────────────────────────────────────────────────────
   const [aiDraft, setAiDraft] = React.useState<AiDraft>(() => aiFrom(settings))
   const [aiFieldError, setAiFieldError] = React.useState<string | null>(null)
@@ -405,6 +506,7 @@ export function SettingsPage() {
     setAiSaving(true)
     try {
       await updateSettings({ dailyAiLimit: limit, backgroundModel })
+      await Promise.all([loadAiStatus(), loadBudget()])
       toast('AI 设置已保存。', 'success')
     } catch (error) {
       const message = errorText(error, '保存 AI 设置失败，请重试。')
@@ -414,36 +516,6 @@ export function SettingsPage() {
       setAiSaving(false)
     }
   }
-
-  // ── LLM status ────────────────────────────────────────────────────────────
-  const [llm, setLlm] = React.useState<LlmStatus | null>(null)
-  const [llmLoading, setLlmLoading] = React.useState(false)
-  const [llmError, setLlmError] = React.useState<string | null>(null)
-  const llmSeqRef = React.useRef(0)
-
-  const loadAiStatus = React.useCallback(async () => {
-    const seq = ++llmSeqRef.current
-    setLlmLoading(true)
-    setLlmError(null)
-    try {
-      const status = await api.aiStatus()
-      if (seq !== llmSeqRef.current) return
-      setLlm(status)
-    } catch (error) {
-      if (seq !== llmSeqRef.current) return
-      setLlmError(errorText(error, '检测 AI 状态失败。'))
-    } finally {
-      if (seq === llmSeqRef.current) setLlmLoading(false)
-    }
-  }, [])
-
-  React.useEffect(() => { void loadAiStatus() }, [loadAiStatus])
-
-  const aiOk = llm ? Boolean(llm.available) : aiAvailable
-  const aiDetail = llm?.reason?.trim() || ''
-  const aiReason = aiOk
-    ? (aiDetail || '后台模型可用。')
-    : (aiDetail || '未检测到可用的后台模型；请检查 DSH 的模型登录与默认模型设置。')
 
   // ── background AI jobs ────────────────────────────────────────────────────
   const [jobs, setJobs] = React.useState<AIJob[]>([])
@@ -476,7 +548,7 @@ export function SettingsPage() {
 
   React.useEffect(() => { void loadJobs() }, [loadJobs, refreshKey])
 
-  // ── backup & diagnostics ──────────────────────────────────────────────────
+  // ── data export & diagnostics ─────────────────────────────────────────────
   const [exporting, setExporting] = React.useState(false)
   const [exportError, setExportError] = React.useState<string | null>(null)
   const [copied, setCopied] = React.useState(false)
@@ -503,9 +575,9 @@ export function SettingsPage() {
         link.remove()
         window.setTimeout(() => URL.revokeObjectURL(url), 1500)
       }
-      toast(`备份已导出：${filename}`, 'success')
+      toast(`数据留档已导出：${filename}`, 'success')
     } catch (error) {
-      const message = errorText(error, '导出备份失败，请重试。')
+      const message = errorText(error, '导出数据留档失败，请重试。')
       setExportError(message)
       toast(message, 'error')
     } finally {
@@ -515,13 +587,14 @@ export function SettingsPage() {
 
   const copyDiagnostics = async () => {
     const lines = [
-      `DS Learn ${APP_VERSION}`,
+      `DS Learn ${versionLabel}`,
       `学习区 ID：${activeSpace.id}`,
       `主题：${settings.theme}（当前显示：${theme === 'dark' ? '深色' : '浅色'}）`,
       `动效：${settings.motion}（当前：${reducedMotion ? '减少动效' : '完整动效'}）`,
       `高对比：${settings.highContrast ? '开启' : '关闭'}`,
-      `AI 状态：${aiOk ? '可用' : '不可用'}`,
+      `AI 状态：${aiStatusText}`,
       `后台任务上限：${settings.dailyAiLimit} 次 / 天`,
+      ...(budget ? [`今日 AI 预算：${budgetSummary(budget)}`] : []),
     ]
     try {
       if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
@@ -541,14 +614,14 @@ export function SettingsPage() {
         <PageHeader
           eyebrow="SETTINGS"
           title="设置"
-          description="管理学习库、学习节奏、AI 自动化、外观与数据备份。学习范围由顶栏的会话标签聚合控制；这里的设置只影响 DS Learn，不改动 DSH 的外观与模型选项。"
+          description="管理学习库、学习节奏、AI 自动化、外观与数据导出。学习范围由顶栏的会话标签聚合控制；这里的设置只影响 DS Learn，不改动 DSH 的外观与模型选项。"
           actions={
             <Badge
-              tone={aiOk ? 'success' : 'warning'}
-              icon={aiOk ? 'sparkles' : 'alert'}
+              tone={aiStatusText === '可用' ? 'success' : 'warning'}
+              icon={aiStatusText === '可用' ? 'sparkles' : 'alert'}
               title={aiReason}
             >
-              AI 状态 · {aiOk ? '可用' : '不可用'}
+              AI 状态 · {aiStatusText}
             </Badge>
           }
         />
@@ -654,7 +727,7 @@ export function SettingsPage() {
                 <div className="dsl-settings-space-kicker">当前学习区</div>
                 <div className="dsl-settings-space-name">{activeSpace.name}</div>
                 <div className="dsl-settings-space-meta">
-                  <span className="dsl-settings-muted">一个学习区就是一个科目</span>
+                  <span className="dsl-settings-muted">所有会话/题库/知识树共用一个学习库，按标签范围聚合</span>
                   <span className="dsl-settings-mono dsl-mono">{activeSpace.id}</span>
                 </div>
               </div>
@@ -807,19 +880,35 @@ export function SettingsPage() {
             )}
           >
             <div className="dsl-settings-ai-status">
-              {llmError ? (
+              {aiLimitOff ? (
+                <InlineNotice
+                  tone="warn"
+                  icon="alert"
+                  action={<Button size="sm" variant="secondary" icon="refresh" loading={llmLoading || budgetLoading} onClick={recheckAi}>重新检测</Button>}
+                >
+                  后台 AI 已关闭：每日后台 AI 调用上限为 0。手动学习与已有题库仍可使用；AI 导入、补题、批改等会提示不可用。
+                </InlineNotice>
+              ) : budgetExhausted ? (
+                <InlineNotice
+                  tone="warn"
+                  icon="alert"
+                  action={<Button size="sm" variant="secondary" icon="refresh" loading={llmLoading || budgetLoading} onClick={recheckAi}>重新检测</Button>}
+                >
+                  今日 AI 额度已用完：已用 {budget?.usedToday ?? 0}/{budget?.dailyLimit ?? settings.dailyAiLimit}，剩余 0。请等待额度重置或调整每日上限。
+                </InlineNotice>
+              ) : llmError ? (
                 <InlineNotice
                   tone="error"
                   icon="alert"
-                  action={<Button size="sm" variant="secondary" icon="refresh" loading={llmLoading} onClick={() => void loadAiStatus()}>重新检测</Button>}
+                  action={<Button size="sm" variant="secondary" icon="refresh" loading={llmLoading || budgetLoading} onClick={recheckAi}>重新检测</Button>}
                 >
-                  检测 AI 状态失败：{llmError}。{aiOk ? '沿用上次状态：AI 可用。' : '沿用上次状态：AI 不可用。'}
+                  检测 AI 状态失败：{llmError}。{modelOk ? '沿用上次状态：AI 模型可用。' : '沿用上次状态：AI 模型不可用。'}
                 </InlineNotice>
-              ) : aiOk ? (
+              ) : modelOk ? (
                 <InlineNotice
                   tone="success"
                   icon="sparkles"
-                  action={<Button size="sm" variant="ghost" icon="refresh" loading={llmLoading} onClick={() => void loadAiStatus()}>重新检测</Button>}
+                  action={<Button size="sm" variant="ghost" icon="refresh" loading={llmLoading || budgetLoading} onClick={recheckAi}>重新检测</Button>}
                 >
                   后台 AI 模型可用{llm?.models?.length ? `，检测到 ${llm.models.length} 个可选模型` : ''}。每日后台调用受下面的上限约束。
                 </InlineNotice>
@@ -827,22 +916,29 @@ export function SettingsPage() {
                 <InlineNotice
                   tone="warn"
                   icon="alert"
-                  action={<Button size="sm" variant="secondary" icon="refresh" loading={llmLoading} onClick={() => void loadAiStatus()}>重新检测</Button>}
+                  action={<Button size="sm" variant="secondary" icon="refresh" loading={llmLoading || budgetLoading} onClick={recheckAi}>重新检测</Button>}
                 >
-                  后台 AI 当前不可用：{aiDetail || '未检测到可用模型。'} 请检查 DSH 的模型登录与默认模型设置；失效期间仍可使用手动学习与已有题库；AI 导入、组卷、补题、讲义等会明确提示不可用（不回退本地文本识别）。
+                  后台 AI 当前不可用：{modelDetail || '未检测到可用模型。'} 请检查 DSH 的模型登录与默认模型设置；失效期间仍可使用手动学习与已有题库；AI 导入、组卷、补题、讲义等会明确提示不可用（不回退本地文本识别）。
                 </InlineNotice>
               )}
             </div>
 
-            <ToggleRow
-              id="dsl-settings-auto-capture"
-              label="自动收录"
-              description="在导师会话中自动收录值得复习的题目与知识点。"
-              checked={Boolean(shown('autoCapture'))}
-              busy={Boolean(pending.autoCapture)}
-              onChange={next => toggleInstant('autoCapture', next)}
-            />
-            <div className="dsl-settings-divider" role="presentation" />
+            <div className="dsl-settings-ai-budget" aria-live="polite" aria-busy={budgetLoading || undefined}>
+              <div className="dsl-settings-ai-budget-text">
+                <div className="dsl-settings-control-label">今日 AI 预算</div>
+                {budgetError ? (
+                  <div className="dsl-settings-ai-budget-error" role="alert">{budgetError}</div>
+                ) : (
+                  <div className="dsl-settings-control-desc">
+                    {budget ? budgetSummary(budget) : budgetLoading ? '正在读取今日 AI 预算…' : '暂无今日 AI 预算信息。'}
+                  </div>
+                )}
+              </div>
+              {budgetError ? (
+                <Button size="sm" variant="secondary" icon="refresh" loading={budgetLoading} onClick={() => void loadBudget()}>重试</Button>
+              ) : null}
+            </div>
+
             <ToggleRow
               id="dsl-settings-auto-analyze"
               label="自动整理"
@@ -917,7 +1013,7 @@ export function SettingsPage() {
           >
             <div className="dsl-settings-card-head">
               <div className="dsl-settings-fieldrow-text">
-                <div className="dsl-settings-control-label">最近 8 条</div>
+                <div className="dsl-settings-control-label">仅显示最近 8 条</div>
                 <div className="dsl-settings-control-desc">只显示当前学习区的记录；其他学习区的任务不会出现在这里。</div>
               </div>
               <Button size="sm" variant="secondary" icon="refresh" loading={jobsLoading} onClick={() => void loadJobs()}>刷新</Button>
@@ -965,32 +1061,32 @@ export function SettingsPage() {
             ) : null}
           </SettingsSection>
 
-          {/* 6. Data & backup */}
+          {/* 6. Data export */}
           <SettingsSection
             id="data"
             icon="download"
-            title="数据与备份"
+            title="数据与导出"
             description={(
               <>
                 <p>学习区数据保存在本机 DSH profile 的私有目录中（SQLite 数据库与文件），不会自动云同步。</p>
-                <p className="dsl-settings-intro-hint">重装、迁移或清理 profile 前，先导出一份 JSON 备份。</p>
+                <p className="dsl-settings-intro-hint">仅导出，不含恢复：当前仅提供 JSON 数据导出留档；附件二进制与导入原文件可能不包含，恢复需另行处理。</p>
               </>
             )}
           >
             <div className="dsl-settings-data-actions">
               <Button variant="primary" icon="download" loading={exporting} disabled={exporting} onClick={() => void exportBackup()}>
-                导出备份（JSON）
+                导出数据留档（仅导出，不含恢复）
               </Button>
               <Button variant="secondary" icon={copied ? 'check' : 'file'} onClick={() => void copyDiagnostics()}>
                 {copied ? '已复制诊断信息' : '复制诊断信息'}
               </Button>
             </div>
-            <p className="dsl-settings-data-note">备份包含当前学习区的学习数据，便于迁移与留档；诊断信息只包含版本、学习区 ID 与外观 / AI 可用性状态，不含密钥或对话内容。</p>
+            <p className="dsl-settings-data-note">导出内容用于留档，当前不包含恢复功能；附件二进制、导入原文件及部分运行数据可能不包含，恢复需另行处理。诊断信息只包含版本、学习区 ID 与外观 / AI 可用性状态，不含密钥或对话内容。</p>
             {exportError ? <InlineNotice tone="error">{exportError}</InlineNotice> : null}
             <dl className="dsl-settings-meta">
               <div className="dsl-settings-meta-row">
                 <dt>应用版本</dt>
-                <dd className="dsl-mono">{APP_VERSION}</dd>
+                <dd className="dsl-mono">{versionLabel}</dd>
               </div>
               <div className="dsl-settings-meta-row">
                 <dt>当前学习区 ID</dt>
@@ -1029,7 +1125,7 @@ export function SettingsPage() {
                 <span className="dsl-settings-about-icon" aria-hidden="true"><Icon name="info" size={16} /></span>
                 <div>
                   <b>版本</b>
-                  <p>DS Learn {APP_VERSION} · 设计主题「晨光书房 × 学习仪表」。</p>
+                  <p>DS Learn {versionLabel} · 设计主题「晨光书房 × 学习仪表」。</p>
                 </div>
               </li>
             </ul>

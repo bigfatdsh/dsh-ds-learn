@@ -235,6 +235,152 @@ function primaryAnswerText(question: Question): string {
   return question.answer?.reference?.trim() ?? ''
 }
 
+// CONFLICT_HELPERS_START
+type ConflictCandidateKey = 'first' | 'second'
+
+interface ConflictCandidateView {
+  key: ConflictCandidateKey
+  label: string
+  answerText: string
+  reasoning: string
+  evidence: string
+  confidence: number | null
+  hasAnswer: boolean
+  adoptable: boolean
+}
+
+interface ConflictDraftView {
+  parsed: boolean
+  candidates: ConflictCandidateView[]
+  judgeReason: string
+  error: string | null
+}
+
+function plainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function draftText(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  return ''
+}
+
+function conflictConfidenceValue(value: unknown): number | null {
+  const parsed = typeof value === 'number'
+    ? value
+    : (typeof value === 'string' && value.trim() ? Number(value) : Number.NaN)
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : null
+}
+
+function conflictConfidenceText(value: number | null): string {
+  return value === null || !Number.isFinite(value) || value < 0 || value > 1
+    ? '未提供'
+    : `${Math.round(value * 100)}%`
+}
+
+/** Turn an AI AnswerSpec (or a plain value) into readable candidate text. */
+function conflictAnswerText(answer: unknown): string {
+  if (answer === null || answer === undefined) return ''
+  if (typeof answer === 'string') return answer.trim()
+  if (typeof answer === 'number' || typeof answer === 'boolean') return String(answer)
+  if (Array.isArray(answer)) return answer.map(conflictAnswerText).filter(Boolean).join('、')
+  if (!plainObject(answer)) return ''
+  const choice = answer.choice
+  if (Array.isArray(choice)) return choice.map(draftText).filter(Boolean).join('、')
+  const choiceText = draftText(choice)
+  if (choiceText) return choiceText
+  const accepted = Array.isArray(answer.accepted) ? answer.accepted.map(draftText).filter(Boolean) : []
+  if (accepted.length > 0) return accepted.join('、')
+  const value = answer.value
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim())) {
+    const unit = draftText(answer.unit)
+    return `${String(value).trim()}${unit ? ` ${unit}` : ''}`
+  }
+  for (const key of ['reference', 'rubric', 'text', 'answerText']) {
+    const text = draftText(answer[key])
+    if (text) return text
+  }
+  return ''
+}
+
+/** Mirror the server's draft validation so the UI never enables an adopt the server will reject. */
+function conflictAnswerAdoptable(answer: unknown): boolean {
+  if (!plainObject(answer)) return false
+  if (Array.isArray(answer.choice)) {
+    if (answer.choice.some(item => String(item).trim() !== '')) return true
+  } else if (typeof answer.choice === 'string' && answer.choice.trim() !== '') {
+    return true
+  }
+  if (Array.isArray(answer.accepted) && answer.accepted.some(item => String(item).trim() !== '')) return true
+  if (typeof answer.reference === 'string' && answer.reference.trim() !== '') return true
+  return typeof answer.value === 'number' && Number.isFinite(answer.value)
+}
+
+function parseConflictCandidate(raw: unknown, key: ConflictCandidateKey, label: string): ConflictCandidateView {
+  const record = plainObject(raw) ? raw : {}
+  const answerText = draftText(record.answerText) || conflictAnswerText(record.answer)
+  const reasoning = draftText(record.reasoning) || draftText(record.explanation)
+  const evidence = draftText(record.evidence)
+  const hasAnswer = answerText.length > 0
+  return {
+    key,
+    label,
+    answerText,
+    reasoning,
+    evidence,
+    confidence: conflictConfidenceValue(record.confidence),
+    hasAnswer,
+    adoptable: hasAnswer && conflictAnswerAdoptable(record.answer),
+  }
+}
+
+function parseConflictDraft(raw: unknown): ConflictDraftView {
+  const candidates = [
+    parseConflictCandidate(undefined, 'first', '第一轮候选'),
+    parseConflictCandidate(undefined, 'second', '第二轮候选'),
+  ]
+  if (raw === null || raw === undefined || (typeof raw === 'string' && !raw.trim())) {
+    return {
+      parsed: false,
+      candidates,
+      judgeReason: '',
+      error: '缺少冲突草稿，无法展示两轮候选答案。请编辑答案或重新补答。',
+    }
+  }
+  let value: unknown = raw
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw)
+    } catch {
+      return {
+        parsed: false,
+        candidates,
+        judgeReason: '',
+        error: '冲突草稿不是合法的 JSON，无法读取候选答案。请编辑答案或重新补答。',
+      }
+    }
+  }
+  if (!plainObject(value)) {
+    return {
+      parsed: false,
+      candidates,
+      judgeReason: '',
+      error: '冲突草稿格式异常，无法读取候选答案。请编辑答案或重新补答。',
+    }
+  }
+  return {
+    parsed: true,
+    candidates: [
+      parseConflictCandidate(value.first, 'first', '第一轮候选'),
+      parseConflictCandidate(value.second, 'second', '第二轮候选'),
+    ],
+    judgeReason: draftText(value.judgeReason),
+    error: null,
+  }
+}
+// CONFLICT_HELPERS_END
+
 interface EditorFormState {
   type: QuestionType
   content: string
@@ -822,7 +968,9 @@ function QuestionCard({
   const source = sourceInfo(question.source)
   const origin = questionOrigin(question)
   const last = attempts === 0
-    ? { text: '尚未作答', tone: 'is-muted' }
+    ? (stats?.pendingAttempts
+      ? { text: '最近待批改', tone: 'is-muted' }
+      : { text: '尚未作答', tone: 'is-muted' })
     : stats?.lastCorrect === true
       ? { text: '最近答对', tone: 'is-success' }
       : stats?.lastCorrect === false
@@ -943,16 +1091,142 @@ interface DetailProps {
   nodeTitles: Record<string, string>
   wrongMode: boolean
   busy: boolean
+  conflictAdopting: ConflictCandidateKey | null
   error: string | null
   onClose: () => void
   onEdit: (question: Question) => void
   onToggleArchive: (question: Question) => void
   onConfirm: (question: Question) => void
   onDelete: (question: Question) => void
+  onAdoptConflict: (question: Question, candidate: ConflictCandidateKey) => void
+}
+
+function ConflictAnswerPanel({ question, adopting, busy, onAdopt }: {
+  question: Question
+  adopting: ConflictCandidateKey | null
+  busy: boolean
+  onAdopt: (question: Question, candidate: ConflictCandidateKey) => void
+}) {
+  const draft = parseConflictDraft(question.answerDraft)
+  const rawDraftText = typeof question.answerDraft === 'string' ? question.answerDraft : ''
+  return (
+    <div className="dsl-bank-conflict">
+      <InlineNotice tone="error" icon="alert">
+        <strong>答案存在冲突，当前没有确定答案：</strong>
+        两次独立 AI 解答不一致，系统没有写入任何一轮答案，也不会自动判分。请从下方两轮候选中采用一个，或编辑题目手动填写答案。
+      </InlineNotice>
+      {draft.error ? <InlineNotice tone="warn" icon="alert">{draft.error}</InlineNotice> : null}
+      {!draft.parsed && rawDraftText.trim() ? (
+        <div className="dsl-bank-conflict-block">
+          <span className="dsl-bank-conflict-label">原始冲突草稿（仅文本，可能已截断）</span>
+          <pre
+            className="dsl-bank-conflict-text dsl-bank-conflict-raw"
+            tabIndex={0}
+            role="region"
+            aria-label="原始冲突草稿"
+          >
+            {rawDraftText}
+          </pre>
+        </div>
+      ) : null}
+      {draft.parsed ? (
+        <>
+          <div className="dsl-bank-conflict-judge">
+            <h4 className="dsl-bank-detail-subheading">复核意见</h4>
+            {draft.judgeReason ? (
+              <div className="dsl-bank-conflict-text" tabIndex={0} role="region" aria-label="冲突复核意见">
+                <MathText text={draft.judgeReason} />
+              </div>
+            ) : <div className="dsl-bank-muted">未提供复核意见。</div>}
+          </div>
+          <div className="dsl-bank-conflict-candidates">
+            {draft.candidates.map(candidate => {
+              const isAdopting = adopting === candidate.key
+              const disabled = busy || adopting !== null || !candidate.adoptable
+              const specMissing = candidate.hasAnswer && !candidate.adoptable
+              return (
+                <article
+                  key={candidate.key}
+                  className={cx('dsl-bank-conflict-candidate', !candidate.hasAnswer && 'is-empty')}
+                  aria-label={`${candidate.label}候选答案`}
+                >
+                  <div className="dsl-bank-conflict-candidate-head">
+                    <div>
+                      <h4 className="dsl-bank-conflict-candidate-title">{candidate.label}</h4>
+                      <span className="dsl-bank-conflict-confidence">置信度：{conflictConfidenceText(candidate.confidence)}</span>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon="check"
+                      loading={isAdopting}
+                      disabled={disabled}
+                      title={!candidate.adoptable
+                        ? (candidate.hasAnswer ? '候选缺少可写入的规范答案，无法采用' : '候选答案为空，无法采用')
+                        : adopting && !isAdopting ? '正在采用另一轮候选，请稍候' : undefined}
+                      onClick={() => onAdopt(question, candidate.key)}
+                    >
+                      采用此答案
+                    </Button>
+                  </div>
+                  {candidate.hasAnswer ? (
+                    <div
+                      className="dsl-bank-conflict-answer"
+                      tabIndex={0}
+                      role="region"
+                      aria-label={`${candidate.label}候选答案`}
+                    >
+                      <MathText text={candidate.answerText} />
+                    </div>
+                  ) : (
+                    <div className="dsl-bank-conflict-empty">
+                      该轮候选答案为空，无法采用；请编辑题目手动填写，或重新补答后再试。
+                    </div>
+                  )}
+                  {specMissing ? (
+                    <div className="dsl-bank-conflict-empty">
+                      该轮候选只有答案文本，缺少可写入的规范答案结构，无法采用；请编辑题目或重新补答。
+                    </div>
+                  ) : null}
+                  <div className="dsl-bank-conflict-block">
+                    <span className="dsl-bank-conflict-label">推理 / 解析</span>
+                    {candidate.reasoning ? (
+                      <div
+                        className="dsl-bank-conflict-text"
+                        tabIndex={0}
+                        role="region"
+                        aria-label={`${candidate.label}推理与解析`}
+                      >
+                        <MathText text={candidate.reasoning} />
+                      </div>
+                    ) : <div className="dsl-bank-muted">未提供推理或解析。</div>}
+                  </div>
+                  <div className="dsl-bank-conflict-block">
+                    <span className="dsl-bank-conflict-label">证据</span>
+                    {candidate.evidence ? (
+                      <div
+                        className="dsl-bank-conflict-text"
+                        tabIndex={0}
+                        role="region"
+                        aria-label={`${candidate.label}证据`}
+                      >
+                        <MathText text={candidate.evidence} />
+                      </div>
+                    ) : <div className="dsl-bank-muted">未提供证据。</div>}
+                  </div>
+                </article>
+              )
+            })}
+          </div>
+        </>
+      ) : null}
+    </div>
+  )
 }
 
 function QuestionDetailDrawer({
-  question, nodeTitles, wrongMode, busy, error, onClose, onEdit, onToggleArchive, onConfirm, onDelete,
+  question, nodeTitles, wrongMode, busy, conflictAdopting, error, onClose, onEdit, onToggleArchive, onConfirm, onDelete,
+  onAdoptConflict,
 }: DetailProps) {
   const isChoice = question.type === 'single' || question.type === 'multiple'
   const isSubjective = question.type === 'short' || question.type === 'calculation' || question.type === 'essay'
@@ -973,6 +1247,8 @@ function QuestionDetailDrawer({
     .filter((item): item is { id: string; title: string } => Boolean(item.title))
   const unknownKnowledge = (question.knowledgeNodeIds ?? []).length - knowledgeTitles.length
   const archived = question.status === 'archived'
+  const isConflict = question.answerSource === 'ai_conflict'
+  const actionsBusy = busy || conflictAdopting !== null
   const reference = question.answer?.reference?.trim() ?? ''
   const rubric = question.answer?.rubric?.trim() ?? ''
   const numericValue = question.answer?.value
@@ -991,24 +1267,24 @@ function QuestionDetailDrawer({
       subtitle={<span className="dsl-bank-detail-subtitle">{TYPE_LABEL[question.type]} · {origin.label} · {source.text}</span>}
       footer={(
         <>
-          {question.status === 'needs_review' ? (
-            <Button variant="secondary" icon="check" loading={busy} disabled={busy} onClick={() => onConfirm(question)}>确认采用</Button>
+          {question.status === 'needs_review' && question.answerSource !== 'ai_conflict' ? (
+            <Button variant="secondary" icon="check" loading={busy} disabled={actionsBusy} onClick={() => onConfirm(question)}>确认采用</Button>
           ) : null}
           <Button
             variant="ghost"
             icon={archived ? 'undo' : 'flag'}
             className="dsl-bank-detail-archive"
             loading={busy}
-            disabled={busy}
+            disabled={actionsBusy}
             onClick={() => onToggleArchive(question)}
           >
             {archived ? '恢复' : '归档'}
           </Button>
-          <Button variant="danger" icon="trash" disabled={busy} onClick={() => onDelete(question)}>
+          <Button variant="danger" icon="trash" disabled={actionsBusy} onClick={() => onDelete(question)}>
             永久删除题目
           </Button>
-          <Button variant="secondary" onClick={onClose} disabled={busy}>关闭</Button>
-          <Button variant="primary" icon="edit" onClick={() => onEdit(question)} disabled={busy}>编辑</Button>
+          <Button variant="secondary" onClick={onClose} disabled={actionsBusy}>关闭</Button>
+          <Button variant="primary" icon="edit" onClick={() => onEdit(question)} disabled={actionsBusy}>编辑</Button>
         </>
       )}
     >
@@ -1052,8 +1328,20 @@ function QuestionDetailDrawer({
           </section>
         ) : null}
 
-        <section className="dsl-bank-detail-section">
-          <h3 className="dsl-bank-detail-heading"><Icon name="check" size={14} /> 答案与解析</h3>
+        <section
+          id={`dsl-bank-detail-answer-${question.id}`}
+          className="dsl-bank-detail-section"
+          tabIndex={-1}
+        >
+          <h3 className="dsl-bank-detail-heading"><Icon name="check" size={14} /> {isConflict ? '答案冲突待处理' : '答案与解析'}</h3>
+          {isConflict ? (
+            <ConflictAnswerPanel
+              question={question}
+              adopting={conflictAdopting}
+              busy={busy}
+              onAdopt={onAdoptConflict}
+            />
+          ) : (
           <div className="dsl-bank-answer-block">
             <div className="dsl-bank-answer-label">{answerLabel}</div>
             {mainAnswer
@@ -1124,13 +1412,16 @@ function QuestionDetailDrawer({
               </div>
             ) : null}
           </div>
+          )}
 
-          <div className="dsl-bank-detail-subsection">
-            <h4 className="dsl-bank-detail-subheading">解析</h4>
-            {question.explanation?.trim()
-              ? <MathText text={question.explanation} className="dsl-bank-detail-explain" />
-              : <div className="dsl-bank-detail-note">暂无解析。</div>}
-          </div>
+          {(!isConflict || question.explanation?.trim()) ? (
+            <div className="dsl-bank-detail-subsection">
+              <h4 className="dsl-bank-detail-subheading">解析</h4>
+              {question.explanation?.trim()
+                ? <MathText text={question.explanation} className="dsl-bank-detail-explain" />
+                : <div className="dsl-bank-detail-note">暂无解析。</div>}
+            </div>
+          ) : null}
         </section>
 
         <section className="dsl-bank-detail-section">
@@ -1374,13 +1665,21 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
   const [editor, setEditor] = React.useState<{ key: string; question: Question | null } | null>(null)
   const [archiveBusyId, setArchiveBusyId] = React.useState<string | null>(null)
   const [questionDelete, setQuestionDelete] = React.useState<QuestionDeleteState | null>(null)
+  const [conflictAdopting, setConflictAdopting] = React.useState<{ questionId: string; candidate: ConflictCandidateKey } | null>(null)
   const graphSequence = React.useRef(0)
   const questionDeleteSeqRef = React.useRef(0)
   const questionDeleteLockRef = React.useRef(false)
+  const conflictAdoptSeqRef = React.useRef(0)
+  const conflictAdoptLockRef = React.useRef<string | null>(null)
 
-  React.useEffect(() => () => {
-    questionDeleteSeqRef.current += 1
-    questionDeleteLockRef.current = false
+  React.useEffect(() => {
+    setConflictAdopting(null)
+    return () => {
+      questionDeleteSeqRef.current += 1
+      questionDeleteLockRef.current = false
+      conflictAdoptSeqRef.current += 1
+      conflictAdoptLockRef.current = null
+    }
   }, [spaceId])
 
   React.useEffect(() => {
@@ -1544,18 +1843,61 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
 
   const confirmFromDetail = React.useCallback(async (question: Question) => {
     if (detailBusy) return
+    if (question.answerSource === 'ai_conflict') {
+      setDetailError('这道题存在答案冲突，请先从两轮候选中采用一个答案，或编辑题目填写答案；不能只改状态。')
+      return
+    }
     setDetailBusy(true)
     setDetailError(null)
     try {
       const updated = await api.updateQuestion(spaceId, question.id, { status: 'active' })
       const origin = questionOrigin(question)
+      const hasAnswer = primaryAnswerText(question).trim().length > 0
       setDetail(prev => prev && prev.id === updated.id ? updated : prev)
       rememberSubjects([updated])
       invalidate()
-      toast(origin.ai ? '已确认采用这道 AI 生成的题目，可用于测验。' : '已确认采用这道题目，可用于测验。', 'success')
+      const confirmedToast = origin.ai ? '已确认采用这道 AI 生成的题目，可用于测验。' : '已确认采用这道题目，可用于测验。'
+      const missingAnswerToast = origin.ai
+        ? '已确认采用这道 AI 生成的题目；当前仍缺少确定答案，请先补充答案后再使用。'
+        : '已确认采用这道题目；当前仍缺少确定答案，请先补充答案后再使用。'
+      toast(hasAnswer ? confirmedToast : missingAnswerToast, 'success')
     } catch (err) {
       setDetailError(errorMessage(err, '确认题目失败，请重试。'))
     } finally { setDetailBusy(false) }
+  }, [detailBusy, invalidate, rememberSubjects, spaceId, toast])
+
+  const adoptConflictAnswer = React.useCallback(async (question: Question, candidate: ConflictCandidateKey) => {
+    if (question.answerSource !== 'ai_conflict') return
+    if (detailBusy || conflictAdoptLockRef.current) return
+    const requestSeq = ++conflictAdoptSeqRef.current
+    const token = `${question.id}:${candidate}`
+    conflictAdoptLockRef.current = token
+    setConflictAdopting({ questionId: question.id, candidate })
+    setDetailError(null)
+    try {
+      const updated = await api.adoptConflictAnswer(spaceId, question.id, candidate)
+      if (requestSeq !== conflictAdoptSeqRef.current) return
+      if (!updated || updated.id !== question.id) {
+        throw new Error('采用结果与当前题目不一致，请刷新后重试。')
+      }
+      setDetail(prev => prev && prev.id === updated.id ? updated : prev)
+      setItems(prev => prev.map(item => item.id === updated.id ? updated : item))
+      rememberSubjects([updated])
+      invalidate()
+      toast(`已采用${candidate === 'first' ? '第一轮' : '第二轮'}候选答案，冲突已解决。`, 'success')
+      window.setTimeout(() => {
+        document.getElementById(`dsl-bank-detail-answer-${question.id}`)?.focus({ preventScroll: true })
+      }, 0)
+    } catch (err) {
+      if (requestSeq === conflictAdoptSeqRef.current) {
+        setDetailError(errorMessage(err, '采用候选答案失败，请重试。'))
+      }
+    } finally {
+      if (conflictAdoptLockRef.current === token) conflictAdoptLockRef.current = null
+      if (requestSeq === conflictAdoptSeqRef.current) {
+        setConflictAdopting(prev => prev && prev.questionId === question.id && prev.candidate === candidate ? null : prev)
+      }
+    }
   }, [detailBusy, invalidate, rememberSubjects, spaceId, toast])
 
   const loadQuestionDeleteImpact = React.useCallback((question: Question, restoreDetail: boolean) => {
@@ -2004,12 +2346,14 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
           nodeTitles={nodeTitles}
           wrongMode={wrongMode}
           busy={detailBusy}
+          conflictAdopting={conflictAdopting && conflictAdopting.questionId === detail.id ? conflictAdopting.candidate : null}
           error={detailError}
           onClose={closeDetail}
           onEdit={openEdit}
           onToggleArchive={toggleArchiveFromDetail}
           onConfirm={confirmFromDetail}
           onDelete={question => openQuestionDelete(question, true)}
+          onAdoptConflict={adoptConflictAnswer}
         />
       ) : null}
 

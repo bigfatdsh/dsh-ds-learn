@@ -9,7 +9,7 @@ export type QuestionType =
 
 export type AttemptContext = 'quiz' | 'practice' | 'review' | 'manual' | 'import'
 export type Confidence = 'sure' | 'unsure' | 'guess'
-export type GradedBy = 'code' | 'ai' | 'manual' | 'pending'
+export type GradedBy = 'code' | 'ai' | 'manual' | 'pending' | 'unanswered'
 export type QuestionStatus = 'active' | 'archived' | 'needs_review'
 export type QuizMode = 'basic' | 'smart'
 export type QuizStatus = 'active' | 'submitted' | 'graded' | 'analyzed' | 'cancelled'
@@ -102,6 +102,8 @@ export interface WrongState {
 
 export interface QuestionStats {
   attempts: number
+  /** Attempts awaiting AI grading; not counted as answered/graded evidence. */
+  pendingAttempts?: number
   correct: number
   lastCorrect: boolean | null
   lastAttemptAt?: ISODate
@@ -189,6 +191,12 @@ export interface Attempt {
   createdAt: ISODate
 }
 
+export interface QuizDraftMeta {
+  confidence?: Record<string, Confidence>
+  hintsUsed?: Record<string, number>
+  durationMs?: Record<string, number>
+}
+
 export interface QuizConfig {
   subject?: string
   count: number
@@ -197,6 +205,8 @@ export interface QuizConfig {
   wrongFirst?: boolean
   knowledgeNodeIds?: string[]
   includeAiVariants?: boolean
+  /** Which question origins may enter the final quiz. */
+  questionOrigin?: 'original' | 'ai' | 'mixed'
   difficulty?: 'mixed' | 'easy' | 'medium' | 'hard'
   /** Per-question-type quotas. When present, `count` must equal their sum. */
   typeCounts?: Partial<Record<QuestionType, number>>
@@ -241,9 +251,15 @@ export interface Quiz {
   /** Report rows exist once submitted. */
   results?: QuizResultItem[]
   report?: QuizReport | null
+  /** Saved metadata for the active draft; cleared after submission. */
+  draftMeta?: QuizDraftMeta
+  /** Transient: grading succeeded but AI analysis failed. Never persisted. */
+  analysisError?: string
 }
 
 export interface QuizResultItem {
+  /** Stable quiz_items.id, used for per-item regrading. */
+  itemId: string
   questionId: string
   order: number
   content: string
@@ -279,6 +295,7 @@ export interface QuizReport {
   correctCount: number
   wrongCount: number
   pendingCount: number
+  unansweredCount?: number
   byKnowledge: Array<{ nodeId: string; title: string; correct: number; total: number; rate: number }>
   masteryDelta: KnowledgeDelta[]
   errorTags: Array<{ tag: string; count: number }>
@@ -454,16 +471,22 @@ export interface Settings {
 export interface TodayPayload {
   spaceId: string
   headline: string
+  /** Number of confirmed concept nodes whose interval review is due, before the daily limit. */
+  dueTotal: number
   due: Array<{ nodeId: string; title: string; value: number; band: MasteryBand; reason: string }>
   weakNodes: Array<{ nodeId: string; title: string; value: number; band: MasteryBand }>
   wrongQuestions: Array<{ question: Question; wrong: WrongState }>
   recentQuizzes: Array<{ id: string; title: string; score: number | null; total: number | null; mode: QuizMode; submittedAt?: ISODate; status: QuizStatus }>
+  /** Currently usable questions for a new quiz (activeTag/space scope, not archived/conflict/missing). */
+  quizBasicAvailable: number
+  quizSmartAvailable: number
   stats: {
     questions: number
     wrong: number
     nodes: number
     mastered: number
-    avgMastery: number
+    /** Average mastery of confirmed concepts with evidence; null when none has been assessed yet. */
+    avgMastery: number | null
     attempts: number
     correct: number
     sessions: number
@@ -475,11 +498,20 @@ export interface ReportPayload {
   spaceId: string
   masteryDistribution: Array<{ band: MasteryBand; count: number }>
   radar: Array<{ nodeId: string; title: string; value: number; band: MasteryBand }>
+  /** Highest-mastery confirmed concept with evidence, across the whole report scope (not only radar). */
+  strongest: { nodeId: string; title: string; value: number; band: MasteryBand } | null
+  /** Active (non-archived) questions in scope, used to cap quiz prefill counts. */
+  activeQuestionCount: number
+  /** Currently usable questions for a new quiz (activeTag/space scope, not archived/conflict/missing). */
+  quizBasicAvailable: number
+  quizSmartAvailable: number
   trend: Array<{ date: string; attempts: number; correct: number; accuracy: number }>
   errorTags: Array<{ tag: string; count: number }>
   totalAttempts: number
   accuracy: number
-  independentAccuracy: number
+  /** Accuracy on graded attempts made without hints; null when there is no such sample. */
+  independentAccuracy: number | null
+  independentCount: number
   retention: number | null
   quizCount: number
   studyDays: number
@@ -729,6 +761,7 @@ export interface KnowledgeDeleteResult {
   ok: true
   clearedAnswerRefs: number
   deletedChunks: number
+  warnings?: string[]
 }
 
 export interface GraphNodeDeleteImpact {
@@ -823,6 +856,10 @@ export interface KnowledgeSearchHit {
   heading?: string
   text: string
   score: number
+  /** True when this document is a page-import question index, not the full source text. */
+  indexOnly?: boolean
+  /** Original import mode when known (for example `pages` or `text`). */
+  inputMode?: string
 }
 
 export interface ApiErrorShape {

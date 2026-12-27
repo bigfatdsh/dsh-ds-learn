@@ -496,6 +496,8 @@ type GraphDeletionTarget =
   | { kind: 'node'; node: KnowledgeNode }
   | { kind: 'edge'; edge: KnowledgeEdge }
 
+interface EdgeActionError { edgeId: string; message: string }
+
 type Gesture =
   | { mode: 'none' }
   | { mode: 'pan'; pointerId: number; startX: number; startY: number; startCam: { x: number; y: number; k: number }; moved: boolean }
@@ -709,6 +711,9 @@ export function GraphPage(): React.ReactElement {
   const [addRequest, setAddRequest] = React.useState<{ parentId?: string; kind?: NodeKind } | null>(null)
   const [editOpen, setEditOpen] = React.useState(false)
   const [edgeOpen, setEdgeOpen] = React.useState(false)
+  const [edgeEditTarget, setEdgeEditTarget] = React.useState<KnowledgeEdge | null>(null)
+  const [confirmingEdgeId, setConfirmingEdgeId] = React.useState<string | null>(null)
+  const [edgeActionError, setEdgeActionError] = React.useState<EdgeActionError | null>(null)
   const [deleteTarget, setDeleteTarget] = React.useState<GraphDeletionTarget | null>(null)
   const [deleteImpact, setDeleteImpact] = React.useState<GraphNodeDeleteImpact | GraphEdgeDeleteImpact | null>(null)
   const [deleteImpactLoading, setDeleteImpactLoading] = React.useState(false)
@@ -718,6 +723,8 @@ export function GraphPage(): React.ReactElement {
   const deleteSeqRef = React.useRef(0)
   const deletingRef = React.useRef(false)
   deletingRef.current = deleting
+  const edgeConfirmSeqRef = React.useRef(0)
+  const confirmingEdgeRef = React.useRef<string | null>(null)
 
   const stageRef = React.useRef<HTMLDivElement>(null)
   const canvasRef = React.useRef<HTMLCanvasElement>(null)
@@ -889,6 +896,7 @@ export function GraphPage(): React.ReactElement {
     setDetailError(null)
     setDetailLoading(false)
     setPanelError(null)
+    setEdgeActionError(null)
     setAdopting(false)
     scheduleDraw()
   }, [scheduleDraw])
@@ -902,6 +910,14 @@ export function GraphPage(): React.ReactElement {
     setDeleteImpactError(null)
     setDeleteError(null)
     setDeleting(false)
+  }, [])
+
+  const resetEdgeActions = React.useCallback(() => {
+    edgeConfirmSeqRef.current += 1
+    confirmingEdgeRef.current = null
+    setConfirmingEdgeId(null)
+    setEdgeActionError(null)
+    setEdgeEditTarget(null)
   }, [])
 
   const refreshDetail = React.useCallback(async (nodeId: string, opts: { silent?: boolean } = {}) => {
@@ -937,6 +953,7 @@ export function GraphPage(): React.ReactElement {
       setDetail(null)
       setDetailError(null)
       setPanelError(null)
+      setEdgeActionError(null)
       setAdopting(false)
       void refreshDetail(id, { silent: false })
     }
@@ -992,8 +1009,9 @@ export function GraphPage(): React.ReactElement {
     setEditOpen(false)
     setEdgeOpen(false)
     resetDeleteModal()
+    resetEdgeActions()
     scheduleDraw()
-  }, [spaceId, scheduleDraw, resetDeleteModal])
+  }, [spaceId, scheduleDraw, resetDeleteModal, resetEdgeActions])
 
   React.useEffect(() => {
     if (sessionFilterRef.current !== sessionFilter) return
@@ -1642,6 +1660,7 @@ export function GraphPage(): React.ReactElement {
     pointerCleanup()
     clearSelection()
     resetDeleteModal()
+    resetEdgeActions()
     setGraph(null)
     setGraphError(null)
     setGraphLoading(true)
@@ -1687,6 +1706,31 @@ export function GraphPage(): React.ReactElement {
     }
   }
 
+  const handleConfirmEdge = async (edge: KnowledgeEdge) => {
+    if (confirmingEdgeRef.current) return
+    const reqSpace = spaceIdRef.current
+    const seq = ++edgeConfirmSeqRef.current
+    confirmingEdgeRef.current = edge.id
+    setConfirmingEdgeId(edge.id)
+    setEdgeActionError(null)
+    try {
+      await api.updateEdge(reqSpace, edge.id, { status: 'confirmed' })
+      if (seq !== edgeConfirmSeqRef.current || reqSpace !== spaceIdRef.current) return
+      toast('已确认知识关系。', 'success')
+      markReload()
+      const selected = selectedIdRef.current
+      if (selected) await refreshDetail(selected, { silent: true })
+    } catch (error) {
+      if (seq !== edgeConfirmSeqRef.current || reqSpace !== spaceIdRef.current) return
+      setEdgeActionError({ edgeId: edge.id, message: errorText(error, '确认知识关系失败，请重试。') })
+    } finally {
+      if (seq === edgeConfirmSeqRef.current && reqSpace === spaceIdRef.current) {
+        confirmingEdgeRef.current = null
+        setConfirmingEdgeId(null)
+      }
+    }
+  }
+
   const loadNodeDeleteImpact = async (node: KnowledgeNode) => {
     const seq = ++deleteSeqRef.current
     const reqSpace = spaceIdRef.current
@@ -1717,6 +1761,7 @@ export function GraphPage(): React.ReactElement {
   const loadEdgeDeleteImpact = async (edge: KnowledgeEdge) => {
     const seq = ++deleteSeqRef.current
     const reqSpace = spaceIdRef.current
+    const rejecting = edge.status === 'pending'
     deletingRef.current = false
     setDeleting(false)
     setDeleteTarget({ kind: 'edge', edge })
@@ -1729,7 +1774,7 @@ export function GraphPage(): React.ReactElement {
       if (seq !== deleteSeqRef.current || reqSpace !== spaceIdRef.current) return
       if (impact.edgeId !== edge.id) {
         setDeleteImpactLoading(false)
-        setDeleteImpactError('删除影响数据与当前知识关系不一致，请重试检查。')
+        setDeleteImpactError(rejecting ? '拒绝影响数据与当前待确认关系不一致，请重试检查。' : '删除影响数据与当前知识关系不一致，请重试检查。')
         return
       }
       setDeleteImpact(impact)
@@ -1737,12 +1782,21 @@ export function GraphPage(): React.ReactElement {
     } catch (error) {
       if (seq !== deleteSeqRef.current || reqSpace !== spaceIdRef.current) return
       setDeleteImpactLoading(false)
-      setDeleteImpactError(errorText(error, '加载关系删除影响失败，请重试。'))
+      setDeleteImpactError(errorText(error, rejecting ? '加载拒绝影响失败，请重试。' : '加载关系删除影响失败，请重试。'))
     }
   }
 
   const openNodeDelete = (node: KnowledgeNode) => { void loadNodeDeleteImpact(node) }
-  const openEdgeDelete = (edge: KnowledgeEdge) => { void loadEdgeDeleteImpact(edge) }
+  const openEdgeDelete = (edge: KnowledgeEdge) => {
+    if (confirmingEdgeRef.current) return
+    setEdgeActionError(null)
+    void loadEdgeDeleteImpact(edge)
+  }
+  const openEdgeEdit = (edge: KnowledgeEdge) => {
+    if (confirmingEdgeRef.current) return
+    setEdgeActionError(null)
+    setEdgeEditTarget(edge)
+  }
   const retryDeleteImpact = () => {
     if (deletingRef.current || !deleteTarget) return
     if (deleteTarget.kind === 'node') void loadNodeDeleteImpact(deleteTarget.node)
@@ -1788,7 +1842,7 @@ export function GraphPage(): React.ReactElement {
         await api.deleteEdge(reqSpace, target.edge.id)
         if (seq !== deleteSeqRef.current || reqSpace !== spaceIdRef.current) return
         resetDeleteModal()
-        toast('知识关系已删除。', 'success')
+        toast(target.edge.status === 'pending' ? '已拒绝待确认关系。' : '知识关系已删除。', 'success')
         markReload()
         const selected = selectedIdRef.current
         if (selected) {
@@ -1800,7 +1854,10 @@ export function GraphPage(): React.ReactElement {
       }
     } catch (error) {
       if (seq !== deleteSeqRef.current || reqSpace !== spaceIdRef.current) return
-      setDeleteError(errorText(error, target.kind === 'node' ? '删除失败，请重试。' : '删除关系失败，请重试。'))
+      const fallback = target.kind === 'node'
+        ? '删除失败，请重试。'
+        : target.edge.status === 'pending' ? '拒绝待确认关系失败，请重试。' : '删除关系失败，请重试。'
+      setDeleteError(errorText(error, fallback))
     } finally {
       if (seq === deleteSeqRef.current && reqSpace === spaceIdRef.current) {
         deletingRef.current = false
@@ -1837,6 +1894,13 @@ export function GraphPage(): React.ReactElement {
     toast('已添加知识关联。', 'success')
     if (selectedIdRef.current) void refreshDetail(selectedIdRef.current, { silent: true })
     markReload()
+  }
+
+  const handleEdgeEdited = (_edge: KnowledgeEdge) => {
+    setEdgeEditTarget(null)
+    toast('已保存知识关系修改。', 'success')
+    markReload()
+    if (selectedIdRef.current) void refreshDetail(selectedIdRef.current, { silent: true })
   }
 
   const handlePractice = () => {
@@ -2173,6 +2237,10 @@ export function GraphPage(): React.ReactElement {
               onAddEdge={() => setEdgeOpen(true)}
               onDelete={openNodeDelete}
               onDeleteEdge={openEdgeDelete}
+              onConfirmEdge={edge => void handleConfirmEdge(edge)}
+              onEditEdge={openEdgeEdit}
+              confirmingEdgeId={confirmingEdgeId}
+              edgeActionError={edgeActionError}
               onAdopt={() => void handleAdopt()}
               onPractice={handlePractice}
               onAddChild={openAddChild}
@@ -2213,6 +2281,16 @@ export function GraphPage(): React.ReactElement {
           onSaved={handleEdgeSaved}
         />
       ) : null}
+      {edgeEditTarget ? (
+        <EdgeEditModal
+          key={edgeEditTarget.id}
+          spaceId={spaceId}
+          edge={edgeEditTarget}
+          nodes={graph?.nodes ?? []}
+          onClose={() => setEdgeEditTarget(null)}
+          onSaved={handleEdgeEdited}
+        />
+      ) : null}
       {deleteTarget ? (
         <DeleteConfirmModal
           target={deleteTarget}
@@ -2246,15 +2324,20 @@ function DeleteConfirmModal({
   onConfirm: () => void
 }) {
   const pendingNode = target.kind === 'node' && target.node.status === 'pending'
+  const pendingEdge = target.kind === 'edge' && target.edge.status === 'pending'
   const nodeTarget = target.kind === 'node' ? target.node : null
   const nodeImpact = target.kind === 'node' && impact && 'nodeId' in impact ? impact : null
   const edgeImpact = target.kind === 'edge' && impact && 'edgeId' in impact ? impact : null
   const edgeView = edgeImpact ? edgeDeleteImpactView(edgeImpact) : null
   const nodeRows = nodeImpact ? nodeDeleteImpactRows(nodeImpact) : []
   const messages = nodeImpact ? usableImpactMessages(nodeImpact.messages) : []
-  const title = target.kind === 'edge' ? '删除知识关系' : pendingNode ? '移除待确认知识点' : '删除知识点'
+  const title = target.kind === 'edge'
+    ? pendingEdge ? '拒绝此待确认关系' : '删除知识关系'
+    : pendingNode ? '移除待确认知识点' : '删除知识点'
   const description = target.kind === 'edge'
-    ? '核对要删除的关系后再确认，此操作不可撤销。'
+    ? pendingEdge
+      ? '拒绝后会移除这条待确认关系，不会删除两端知识点。此操作不可撤销。'
+      : '核对要删除的关系后再确认，此操作不可撤销。'
     : '核对删除影响后再确认，此操作不可撤销。'
   const confirmable = canConfirmDeletion({
     impactReady: target.kind === 'node' ? !!nodeImpact : !!edgeView,
@@ -2262,7 +2345,9 @@ function DeleteConfirmModal({
     busy: deleting,
     impactError: !!impactError,
   })
-  const confirmLabel = target.kind === 'edge' ? '确认删除关系' : pendingNode ? '确认移除' : '确认删除'
+  const confirmLabel = target.kind === 'edge'
+    ? pendingEdge ? '拒绝此待确认关系' : '确认删除关系'
+    : pendingNode ? '确认移除' : '确认删除'
 
   return (
     <Modal
@@ -2283,7 +2368,7 @@ function DeleteConfirmModal({
         {loading ? (
           <div className="dsl-graph-delete-loading" role="status">
             <span className="dsl-btn-spinner" aria-hidden="true" />
-            <span>{target.kind === 'edge' ? '正在读取关系删除影响…' : '正在读取知识点删除影响…'}</span>
+            <span>{target.kind === 'edge' ? pendingEdge ? '正在读取拒绝影响…' : '正在读取关系删除影响…' : '正在读取知识点删除影响…'}</span>
           </div>
         ) : impactError ? (
           <InlineNotice tone="error" action={<Button variant="ghost" size="sm" onClick={onRetry}>重试</Button>}>
@@ -2309,7 +2394,7 @@ function DeleteConfirmModal({
           </>
         ) : target.kind === 'edge' && edgeView && edgeImpact ? (
           <>
-            <p>确定要删除下面这条知识关系吗？</p>
+            <p>{pendingEdge ? '确定要拒绝下面这条待确认关系吗？' : '确定要删除下面这条知识关系吗？'}</p>
             <div className="dsl-graph-edge-delete">
               <div className="dsl-graph-edge-delete-nodes" role="group" aria-label={`${edgeView.fromTitle} → ${edgeView.toTitle}`}>
                 <span className="dsl-graph-edge-delete-node">{edgeView.fromTitle}</span>
@@ -2321,15 +2406,17 @@ function DeleteConfirmModal({
                 {edgeView.label ? <span className="dsl-graph-edge-delete-label">{edgeView.label}</span> : null}
               </div>
             </div>
-            <InlineNotice tone="warn" icon="alert">{EDGE_DELETE_POLICY}</InlineNotice>
+            <InlineNotice tone="warn" icon="alert">
+              {pendingEdge ? '拒绝只会移除这条待确认关系，不会删除两端知识点。' : EDGE_DELETE_POLICY}
+            </InlineNotice>
           </>
         ) : (
-          <InlineNotice tone="error">没有读取到删除影响，请关闭后重试。</InlineNotice>
+          <InlineNotice tone="error">{pendingEdge ? '没有读取到拒绝影响，请关闭后重试。' : '没有读取到删除影响，请关闭后重试。'}</InlineNotice>
         )}
         {confirmError ? <InlineNotice tone="error">{confirmError}</InlineNotice> : null}
         {deleting ? (
           <div className="dsl-graph-delete-busy" role="status">
-            正在{target.kind === 'edge' ? '删除关系' : pendingNode ? '移除知识点' : '删除知识点'}…
+            正在{target.kind === 'edge' ? pendingEdge ? '拒绝待确认关系' : '删除关系' : pendingNode ? '移除知识点' : '删除知识点'}…
           </div>
         ) : null}
       </div>
@@ -2409,6 +2496,10 @@ interface NodePanelProps {
   onAddEdge: () => void
   onDelete: (node: KnowledgeNode) => void
   onDeleteEdge: (edge: KnowledgeEdge) => void
+  onConfirmEdge: (edge: KnowledgeEdge) => void
+  onEditEdge: (edge: KnowledgeEdge) => void
+  confirmingEdgeId: string | null
+  edgeActionError: EdgeActionError | null
   onAdopt: () => void
   onPractice: () => void
   onAddChild: (parentId: string) => void
@@ -2430,7 +2521,7 @@ function kindBadgeTone(kind: NodeKind): 'accent' | 'error' | 'warning' | 'ai' | 
 }
 
 function NodePanel(props: NodePanelProps) {
-  const { node, detail, loading, error, panelError, adopting, nodeById, onClose, onRetry, onSelectNode, onEdit, onAddEdge, onDelete, onDeleteEdge, onAdopt, onPractice, onAddChild, onOpenQuestion, onOpenWrong } = props
+  const { node, detail, loading, error, panelError, adopting, nodeById, onClose, onRetry, onSelectNode, onEdit, onAddEdge, onDelete, onDeleteEdge, onConfirmEdge, onEditEdge, confirmingEdgeId, edgeActionError, onAdopt, onPractice, onAddChild, onOpenQuestion, onOpenWrong } = props
   const bodyRef = React.useRef<HTMLDivElement>(null)
   React.useEffect(() => {
     const el = bodyRef.current
@@ -2464,6 +2555,7 @@ function NodePanel(props: NodePanelProps) {
   const questions = detail?.questions ?? []
   const children = detail?.children ?? []
   const edges = dedupeEdgesById(detail?.edges ?? [])
+  const pendingEdgeCount = edges.filter(edge => edge.status === 'pending').length
   const evidenceAll = detail?.evidence ? [...detail.evidence].sort((a, b) => b.createdAt.localeCompare(a.createdAt)) : []
   const evidence = evidenceAll.slice(0, 8)
   const unresolvedFromQuestions = questions.filter(q => q.stats?.wrong?.unresolved).length
@@ -2600,7 +2692,9 @@ function NodePanel(props: NodePanelProps) {
 
             {edges.length ? (
               <section className="dsl-graph-panel-section">
-                <div className="dsl-graph-section-head"><h3>跨知识点关系 <span className="dsl-graph-count-note">{edges.length}</span></h3></div>
+                <div className="dsl-graph-section-head">
+                  <h3>跨知识点关系 <span className="dsl-graph-count-note">{edges.length}{pendingEdgeCount ? ` · 待确认 ${pendingEdgeCount}` : ''}</span></h3>
+                </div>
                 <div className="dsl-graph-rel-list">
                   {edges.map(edge => {
                     const outgoing = edge.from === shownNode.id
@@ -2609,25 +2703,55 @@ function NodePanel(props: NodePanelProps) {
                     const meta = REL_STYLES[edge.relation]
                     const fromTitle = nodeById.get(edge.from)?.title ?? '已移除的知识点'
                     const toTitle = nodeById.get(edge.to)?.title ?? '已移除的知识点'
+                    const pendingEdge = edge.status === 'pending'
+                    const confirming = confirmingEdgeId === edge.id
+                    const actionsLocked = confirmingEdgeId !== null
                     return (
                       <div key={edge.id} className="dsl-graph-rel-row">
-                        <button type="button" className="dsl-graph-rel-item" disabled={!other} onClick={() => { if (other) onSelectNode(other.id) }} title={other ? `查看：${other.title}` : undefined}>
+                        <button type="button" className={cx('dsl-graph-rel-item', pendingEdge && 'is-pending')} disabled={!other} onClick={() => { if (other) onSelectNode(other.id) }} title={other ? `查看：${other.title}` : undefined}>
                           <span className={cx('dsl-graph-rel-tag', `rel-${edge.relation}`)}>{meta?.label ?? edge.relation}</span>
                           <span className="dsl-graph-rel-dir" aria-hidden="true">{outgoing ? '→' : '←'}</span>
                           <span className="dsl-graph-rel-name">{other?.title ?? '已移除的知识点'}</span>
                           {edge.label && edge.label !== meta?.label ? <span className="dsl-graph-rel-label">{edge.label}</span> : null}
-                          {edge.status === 'pending' ? <span className="dsl-graph-rel-pending">待确认</span> : null}
+                          {pendingEdge ? <span className="dsl-graph-rel-pending">待确认</span> : null}
                         </button>
-                        <button
-                          type="button"
-                          className="dsl-graph-rel-delete"
-                          aria-label={`删除关系：${fromTitle} → ${toTitle}`}
-                          title="删除关系"
-                          onClick={() => onDeleteEdge(edge)}
-                        >
-                          <Icon name="trash" size={14} />
-                          <span>删除关系</span>
-                        </button>
+                        <div className="dsl-graph-rel-actions">
+                          {pendingEdge ? (
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              icon="check"
+                              loading={confirming}
+                              disabled={actionsLocked && !confirming}
+                              aria-label={`确认关系：${fromTitle} → ${toTitle}`}
+                              onClick={() => onConfirmEdge(edge)}
+                            >
+                              确认
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon="edit"
+                            disabled={actionsLocked}
+                            aria-label={`编辑关系：${fromTitle} → ${toTitle}`}
+                            onClick={() => onEditEdge(edge)}
+                          >
+                            编辑
+                          </Button>
+                          <button
+                            type="button"
+                            className="dsl-graph-rel-delete"
+                            aria-label={pendingEdge ? `拒绝关系：${fromTitle} → ${toTitle}` : `删除关系：${fromTitle} → ${toTitle}`}
+                            title={pendingEdge ? '拒绝此待确认关系' : '删除关系'}
+                            disabled={actionsLocked}
+                            onClick={() => onDeleteEdge(edge)}
+                          >
+                            <Icon name="trash" size={14} />
+                            <span>{pendingEdge ? '拒绝' : '删除关系'}</span>
+                          </button>
+                        </div>
+                        {edgeActionError?.edgeId === edge.id ? <InlineNotice tone="error">{edgeActionError.message}</InlineNotice> : null}
                       </div>
                     )
                   })}
@@ -2955,6 +3079,117 @@ function EdgeFormModal({
         </Field>
         <Field label="边标签（可选）" htmlFor={`${baseId}-label`} hint="留空时使用关系类型名称；例如填写「容易混淆的条件」。">
           <input id={`${baseId}-label`} className="dsl-input" value={label} maxLength={40} placeholder={REL_STYLES[relation].label} onChange={e => setLabel(e.target.value)} />
+        </Field>
+      </form>
+    </Modal>
+  )
+}
+
+/* ─────────────────────────────  Edit relation  ───────────────────────────── */
+
+function EdgeEditModal({
+  spaceId, edge, nodes, onClose, onSaved,
+}: {
+  spaceId: string
+  edge: KnowledgeEdge
+  nodes: KnowledgeNode[]
+  onClose: () => void
+  onSaved: (edge: KnowledgeEdge) => void
+}) {
+  const baseId = React.useId()
+  const formId = `${baseId}-form`
+  const fromTitle = nodes.find(node => node.id === edge.from)?.title ?? '已移除的知识点'
+  const toTitle = nodes.find(node => node.id === edge.to)?.title ?? '已移除的知识点'
+  const [relation, setRelation] = React.useState<EdgeRelation>(edge.relation)
+  const [label, setLabel] = React.useState(edge.label ?? '')
+  const [status, setStatus] = React.useState<'pending' | 'confirmed'>(edge.status)
+  const [saving, setSaving] = React.useState(false)
+  const [error, setError] = React.useState<string | null>(null)
+  const savingRef = React.useRef(false)
+  const saveSeqRef = React.useRef(0)
+  const spaceIdRef = React.useRef(spaceId)
+  spaceIdRef.current = spaceId
+  const onCloseRef = React.useRef(onClose)
+  onCloseRef.current = onClose
+  const close = React.useCallback(() => { if (!savingRef.current) onCloseRef.current() }, [])
+  React.useEffect(() => () => { saveSeqRef.current += 1 }, [])
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (savingRef.current) return
+    const reqSpace = spaceId
+    const seq = ++saveSeqRef.current
+    savingRef.current = true
+    setSaving(true)
+    setError(null)
+    try {
+      const updated = await api.updateEdge(reqSpace, edge.id, {
+        relation,
+        label: label.trim(),
+        status,
+      })
+      if (seq !== saveSeqRef.current || reqSpace !== spaceIdRef.current) return
+      onSaved(updated)
+    } catch (err) {
+      if (seq !== saveSeqRef.current || reqSpace !== spaceIdRef.current) return
+      setError(errorText(err, '保存知识关系失败，请重试。'))
+    } finally {
+      if (seq === saveSeqRef.current) {
+        savingRef.current = false
+        setSaving(false)
+      }
+    }
+  }
+
+  return (
+    <Modal
+      open
+      onClose={close}
+      title="编辑知识关系"
+      description="只修改关系类型、标签或状态，不会改动或删除两端知识点。"
+      icon="link"
+      size="md"
+      footer={
+        <>
+          <Button variant="secondary" disabled={saving} onClick={close}>取消</Button>
+          <Button type="submit" form={formId} variant="primary" icon="check" loading={saving} disabled={saving}>保存修改</Button>
+        </>
+      }
+    >
+      <form id={formId} className="dsl-graph-form" onSubmit={e => void submit(e)} noValidate>
+        {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
+        <div className="dsl-graph-form-row">
+          <Field label="关系类型" htmlFor={`${baseId}-relation`} hint={relationHint(relation)}>
+            <select
+              id={`${baseId}-relation`}
+              className="dsl-select"
+              value={relation}
+              onChange={e => {
+                const next = e.target.value as EdgeRelation
+                if (label.trim() === REL_STYLES[relation]?.label) setLabel(REL_STYLES[next]?.label ?? '')
+                setRelation(next)
+                if (error) setError(null)
+              }}
+            >
+              {REL_ORDER.map(rel => <option key={rel} value={rel}>{REL_STYLES[rel].label}（{rel}）</option>)}
+            </select>
+          </Field>
+          <Field label="确认状态" htmlFor={`${baseId}-status`} hint="待确认关系保留独立确认入口；确认后成为正式知识关系。">
+            <select id={`${baseId}-status`} className="dsl-select" value={status} onChange={e => { setStatus(e.target.value as 'pending' | 'confirmed'); if (error) setError(null) }}>
+              <option value="pending">待确认</option>
+              <option value="confirmed">已确认</option>
+            </select>
+          </Field>
+        </div>
+        <Field label="边标签 / 说明（可选）" htmlFor={`${baseId}-label`} hint="留空时回到关系类型名称；例如填写「容易混淆的条件」。">
+          <input id={`${baseId}-label`} className="dsl-input" value={label} maxLength={40} placeholder={REL_STYLES[relation].label} onChange={e => { setLabel(e.target.value); if (error) setError(null) }} />
+        </Field>
+        <Field label="方向（起点 → 终点）" hint="当前更新接口不支持交换起点和终点；如需反向关系，请删除后重新添加。">
+          <div className="dsl-graph-edge-direction" role="group" aria-label={`方向：${fromTitle} → ${toTitle}`}>
+            <span className="dsl-graph-edge-direction-node">{fromTitle}</span>
+            <span className="dsl-graph-edge-direction-arrow" aria-hidden="true">→</span>
+            <span className="dsl-graph-edge-direction-node">{toTitle}</span>
+          </div>
         </Field>
       </form>
     </Modal>

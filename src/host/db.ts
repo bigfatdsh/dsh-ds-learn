@@ -428,6 +428,10 @@ const MIGRATIONS: string[] = [
     AND json_valid(source)=1
     AND CASE WHEN json_valid(source)=1 THEN json_extract(source, '$.kind') ELSE NULL END IN ('file', 'share', 'text');
   `,
+  `
+  -- v11: preserve draft confidence/hints/duration through late auto-submit
+  ALTER TABLE quizzes ADD COLUMN draft_meta TEXT NOT NULL DEFAULT '{}';
+  `,
 ]
 
 const V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL = `
@@ -458,8 +462,9 @@ const V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL = `
     ) = 1
 `
 
-function tableHasColumn(db: Db, table: 'ai_jobs' | 'import_batches', column: string): boolean {
-  const sql = table === 'ai_jobs' ? 'PRAGMA table_info(ai_jobs)' : 'PRAGMA table_info(import_batches)'
+function tableHasColumn(db: Db, table: 'ai_jobs' | 'import_batches' | 'quizzes', column: string): boolean {
+  const sql = table === 'ai_jobs' ? 'PRAGMA table_info(ai_jobs)'
+    : table === 'import_batches' ? 'PRAGMA table_info(import_batches)' : 'PRAGMA table_info(quizzes)'
   const columns = db.prepare(sql).all() as Array<{ name?: string }>
   return columns.some(item => item.name === column)
 }
@@ -484,7 +489,12 @@ export function openDatabase(file: string): Db {
   for (let i = current; i < MIGRATIONS.length; i++) {
       db.exec('BEGIN')
       try {
-        db.exec(MIGRATIONS[i]!)
+        if (i === 10) {
+          const hasQuizTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quizzes'").get())
+          if (hasQuizTable && !tableHasColumn(db, 'quizzes', 'draft_meta')) db.exec(MIGRATIONS[i]!)
+        } else {
+          db.exec(MIGRATIONS[i]!)
+        }
         if (i === 8) backfillLegacyImportAiJobBatches(db)
         db.exec(`PRAGMA user_version = ${i + 1}`)
       db.exec('COMMIT')

@@ -81,6 +81,10 @@
 .dsl-settings-ai-status { padding: 14px 0 6px; }
 .dsl-settings-ai-status .dsl-notice { flex-wrap: wrap; align-items: center; }
 .dsl-settings-ai-status .dsl-notice-action { margin-left: auto; }
+.dsl-settings-ai-budget { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; margin: 2px 0 6px; padding: 10px 12px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-sm); background: var(--dsl-surface-2); min-width: 0; }
+.dsl-settings-ai-budget-text { flex: 1 1 240px; min-width: 0; }
+.dsl-settings-ai-budget .dsl-settings-control-desc { font-variant-numeric: tabular-nums; }
+.dsl-settings-ai-budget-error { margin-top: 2px; font-size: 12px; line-height: 1.6; color: var(--dsl-error); overflow-wrap: anywhere; }
 .dsl-settings-ai-form { margin-top: 2px; border-top: 1px solid var(--dsl-border); }
 
 /* ── Background AI jobs */

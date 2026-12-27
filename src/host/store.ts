@@ -6,7 +6,7 @@ import type {
   GraphEdgeDeleteImpact, GraphNodeDeleteImpact, ImportDeleteBlocker, ImportDeleteImpact,
   KnowledgeDeleteImpact, KnowledgeDeleteResult, QuestionDeleteImpact, QuestionDeleteResult,
   KnowledgeNode, KnowledgeNodeInput, MasteryEvidence, MasteryView, NodeDetail, NodeKind, Question, QuestionInput,
-  QuestionOption, QuestionStats, QuestionType, Quiz, QuizConfig, QuizMode, QuizQuestionView, QuizReport,
+  QuestionOption, QuestionStats, QuestionType, Quiz, QuizConfig, QuizDraftMeta, QuizMode, QuizQuestionView, QuizReport,
   QuizResultItem, QuizSubmission, QuizStatus, ReportPayload, Settings, SourceRef, Space, TodayPayload, WrongState,
   SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeChunk, KnowledgeSearchHit,
 } from '../shared/types.ts'
@@ -51,6 +51,13 @@ interface ImportDeleteContentResult {
 
 const QUESTION_TYPE_ORDER: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const MAX_IMPORT_CHUNK_FAILURES = 20
+const DAY_MS = 86_400_000
+
+/** Review spacing grows with mastery; halfLifeDays scales the whole schedule. */
+function reviewIntervalDays(value: number, halfLifeDays: number): number {
+  const factor = value >= 80 ? 1 : value >= 62 ? 0.25 : value >= 45 ? 0.1 : 0.03
+  return Math.max(1, Math.round(Math.max(1, halfLifeDays) * factor))
+}
 const IMPORT_BATCH_PRIORITY_SQL = `CASE
   WHEN status IN ('queued', 'analyzing', 'answering') THEN 0
   WHEN status IN ('failed', 'partial', 'blocked') THEN 1
@@ -84,6 +91,72 @@ interface ImportBatchRuntime {
 
 function isRecord(value: unknown): value is Record<string, any> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function hasAttemptAnswer(answer: AttemptAnswer | null | undefined): boolean {
+  if (!answer || typeof answer !== 'object') return false
+  if (Array.isArray(answer.choice)) {
+    if (answer.choice.some(item => String(item).trim() !== '')) return true
+  } else if (typeof answer.choice === 'string' && answer.choice.trim() !== '') {
+    return true
+  }
+  if (typeof answer.boolean === 'boolean') return true
+  if (typeof answer.text === 'string' && answer.text.trim() !== '') return true
+  return Array.isArray(answer.images) && answer.images.length > 0
+}
+
+function quizQuestionBlocked(answerSource: unknown, answerStatus: unknown): boolean {
+  return answerSource === 'missing' || answerSource === 'ai_conflict' || answerStatus === 'conflict'
+}
+
+function adoptableConflictAnswer(answer: unknown): answer is AnswerSpec {
+  if (!isRecord(answer)) return false
+  if (Array.isArray(answer.choice)) {
+    if (answer.choice.some((item: unknown) => String(item).trim() !== '')) return true
+  } else if (typeof answer.choice === 'string' && answer.choice.trim() !== '') {
+    return true
+  }
+  if (Array.isArray(answer.accepted) && answer.accepted.some((item: unknown) => String(item).trim() !== '')) return true
+  if (typeof answer.reference === 'string' && answer.reference.trim() !== '') return true
+  return typeof answer.value === 'number' && Number.isFinite(answer.value)
+}
+
+function conflictAnswerDisplayText(answer: AnswerSpec): string {
+  if (Array.isArray(answer.choice)) return answer.choice.join('、')
+  if (answer.choice !== undefined && answer.choice !== null) return String(answer.choice)
+  if (Array.isArray(answer.accepted) && answer.accepted.length > 0) return answer.accepted.join('、')
+  if (answer.reference?.trim()) return answer.reference.trim()
+  if (answer.value !== undefined) return `${answer.value}${answer.unit ? ` ${answer.unit}` : ''}`
+  return ''
+}
+
+function normalizeQuizDraftMeta(meta: QuizDraftMeta | undefined): QuizDraftMeta {
+  const out: QuizDraftMeta = {}
+  if (!isRecord(meta)) return out
+  if (isRecord(meta.confidence)) {
+    const confidence: Record<string, Confidence> = {}
+    for (const [qid, value] of Object.entries(meta.confidence)) {
+      if (value === 'sure' || value === 'unsure' || value === 'guess') confidence[qid] = value
+    }
+    out.confidence = confidence
+  }
+  if (isRecord(meta.hintsUsed)) {
+    const hintsUsed: Record<string, number> = {}
+    for (const [qid, value] of Object.entries(meta.hintsUsed)) {
+      const number = Number(value)
+      if (Number.isFinite(number) && number >= 0) hintsUsed[qid] = Math.trunc(number)
+    }
+    out.hintsUsed = hintsUsed
+  }
+  if (isRecord(meta.durationMs)) {
+    const durationMs: Record<string, number> = {}
+    for (const [qid, value] of Object.entries(meta.durationMs)) {
+      const number = Number(value)
+      if (Number.isFinite(number) && number >= 0) durationMs[qid] = Math.round(number)
+    }
+    out.durationMs = durationMs
+  }
+  return out
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -184,6 +257,20 @@ function chunkKnowledgeText(text: string, maxChars = 1400): Array<{ heading: str
   }
   flush()
   return out.length > 0 ? out : [{ heading: '', text: String(text ?? '').slice(0, maxChars) }]
+}
+
+const PAGE_INDEX_CHUNK_PREFIX = '【题目索引｜非全文】'
+
+/** A legacy page import may only carry its marker at the very start of the document. */
+function knowledgeSourceIsIndexOnly(source: unknown, text?: string): boolean {
+  if (isRecord(source) && source.inputMode === 'pages') return true
+  return typeof text === 'string' && text.trimStart().startsWith('【题目优先索引：')
+}
+
+function knowledgeChunksForText(text: string, indexOnly: boolean): Array<{ heading: string; text: string }> {
+  const chunks = chunkKnowledgeText(text)
+  if (!indexOnly) return chunks
+  return chunks.map(chunk => ({ ...chunk, text: `${PAGE_INDEX_CHUNK_PREFIX}\n${chunk.text}` }))
 }
 /** Shared by saveDraft/getQuiz/listQuizzes/expiry/submit so a late write can never slip between different grace windows. */
 const QUIZ_GRACE_MS = 1500
@@ -313,6 +400,7 @@ function relationLabel(relation: EdgeRelation): string {
 
 export interface QuestionListFilters {
   view?: 'all' | 'wrong' | 'archived' | 'needs_review' | 'ai'
+  includeArchived?: boolean
   search?: string
   subject?: string
   tag?: string
@@ -468,6 +556,14 @@ export class LearnStore {
     return this.all<Row>('SELECT * FROM session_meta WHERE space_id=? ORDER BY updated_at DESC', spaceId).map(r => this.sessionMetaFromRow(r))
   }
 
+  getSessionMeta(spaceId: string, sessionId: string): SessionMeta | undefined {
+    this.getSpace(spaceId)
+    const id = String(sessionId ?? '').trim()
+    if (!id) return undefined
+    const row = this.one<Row>('SELECT * FROM session_meta WHERE space_id=? AND session_id=?', spaceId, id)
+    return row ? this.sessionMetaFromRow(row) : undefined
+  }
+
   private sessionMetaFromRow(r: Row): SessionMeta {
     return { sessionId: r.session_id, spaceId: r.space_id, title: r.title, tags: json<string[]>(r.tags, []), createdAt: r.created_at, updatedAt: r.updated_at }
   }
@@ -510,7 +606,9 @@ export class LearnStore {
   getKnowledgeDoc(spaceId: string, id: string): KnowledgeDoc {
     const r = this.one<Row>('SELECT d.*, (SELECT COUNT(*) FROM knowledge_chunks c WHERE c.doc_id=d.id) AS chunk_count FROM knowledge_docs d WHERE d.id=? AND d.space_id=?', id, spaceId)
     if (!r) throw new LearnError('KNOWLEDGE_NOT_FOUND', '资料不存在。')
-    return { ...this.knowledgeSummaryFromRow(r, Number(r.chunk_count) || 0), text: r.text, meta: json<Record<string, unknown>>(r.meta, {}) }
+    const chunkCount = Number(r.chunk_count) || 0
+    const meta = { ...json<Record<string, unknown>>(r.meta, {}), chunkCount }
+    return { ...this.knowledgeSummaryFromRow(r, chunkCount), text: r.text, meta }
   }
 
   createKnowledgeDoc(input: { spaceId: string; title: string; kind: KnowledgeDoc['kind']; tags?: unknown; source?: unknown; text: string; meta?: unknown; importBatchId?: string }): KnowledgeDoc {
@@ -520,22 +618,51 @@ export class LearnStore {
     if (!text.trim()) throw new LearnError('EMPTY_TEXT', '资料内容为空。')
     const id = `kn_${randomUUID()}`
     const now = nowIso()
-    const chunks = chunkKnowledgeText(text)
+    const chunks = knowledgeChunksForText(text, knowledgeSourceIsIndexOnly(input.source, text))
+    const meta = { ...(isRecord(input.meta) ? input.meta : {}), chunkCount: chunks.length }
     this.tx(() => {
       this.run(
         `INSERT INTO knowledge_docs(id, space_id, title, kind, tags, source, text, meta, import_batch_id, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        id, input.spaceId, title, input.kind, JSON.stringify(normalizeTags(input.tags)), JSON.stringify(input.source ?? {}), text, JSON.stringify(input.meta ?? {}), input.importBatchId ?? null, now, now,
+        id, input.spaceId, title, input.kind, JSON.stringify(normalizeTags(input.tags)), JSON.stringify(input.source ?? {}), text, JSON.stringify(meta), input.importBatchId ?? null, now, now,
       )
       chunks.forEach((c, i) => this.run('INSERT INTO knowledge_chunks(id, doc_id, ordinal, heading, text) VALUES(?, ?, ?, ?, ?)', `kc_${randomUUID()}`, id, i, c.heading, c.text))
     })
     return this.getKnowledgeDoc(input.spaceId, id)
   }
 
-  updateKnowledgeDoc(spaceId: string, id: string, patch: { title?: string; tags?: unknown }): KnowledgeDoc {
+  updateKnowledgeDoc(spaceId: string, id: string, patch: { title?: string; tags?: unknown; text?: unknown }): KnowledgeDoc {
     const existing = this.getKnowledgeDoc(spaceId, id)
     const title = patch.title !== undefined ? (String(patch.title).trim() || existing.title) : existing.title
     const tags = patch.tags !== undefined ? normalizeTags(patch.tags) : existing.tags
-    this.run('UPDATE knowledge_docs SET title=?, tags=?, updated_at=? WHERE id=? AND space_id=?', title, JSON.stringify(tags), nowIso(), id, spaceId)
+    if (patch.text !== undefined && typeof patch.text !== 'string') throw new LearnError('BAD_REQUEST', '资料正文必须是文本。')
+    const text = patch.text !== undefined ? String(patch.text ?? '') : existing.text
+    if (!text.trim()) throw new LearnError('EMPTY_TEXT', '资料内容为空。')
+    const textChanged = text !== existing.text
+    const chunks = textChanged ? knowledgeChunksForText(text, knowledgeSourceIsIndexOnly(existing.source, text)) : []
+    const nextChunkCount = textChanged ? chunks.length : existing.chunkCount
+    const meta = { ...(existing.meta ?? {}), chunkCount: nextChunkCount }
+    let clearedAnswerRefs = 0
+    this.tx(() => {
+      if (textChanged) {
+        this.run('DELETE FROM knowledge_chunks WHERE doc_id=?', id)
+        chunks.forEach((c, i) => this.run('INSERT INTO knowledge_chunks(id, doc_id, ordinal, heading, text) VALUES(?, ?, ?, ?, ?)', `kc_${randomUUID()}`, id, i, c.heading, c.text))
+        // Answer evidence points at a chunk ordinal, so a text edit invalidates it too.
+        clearedAnswerRefs = this.clearAnswerRefsForDocs(spaceId, [id])
+      }
+      this.run(
+        'UPDATE knowledge_docs SET title=?, tags=?, text=?, meta=?, updated_at=? WHERE id=? AND space_id=?',
+        title, JSON.stringify(tags), text, JSON.stringify(meta), nowIso(), id, spaceId,
+      )
+      this.recordAudit(
+        spaceId, 'knowledge.update', `更新资料「${compactLabel(title, 80)}」`,
+        {
+          docId: id, textChanged, titleChanged: title !== existing.title, tagsChanged: JSON.stringify(tags) !== JSON.stringify(existing.tags),
+          charsBefore: existing.text.length, charsAfter: text.length, chunksBefore: existing.chunkCount, chunksAfter: nextChunkCount,
+          clearedAnswerRefs,
+        },
+        'knowledge', id,
+      )
+    })
     return this.getKnowledgeDoc(spaceId, id)
   }
 
@@ -585,7 +712,11 @@ export class LearnStore {
         spaceId, 'knowledge.delete', `删除资料「${compactLabel(doc.title, 80)}」`,
         { docId: id, clearedAnswerRefs, deletedChunks }, 'knowledge', id,
       )
-      return { ok: true as const, clearedAnswerRefs, deletedChunks }
+      const result: KnowledgeDeleteResult = { ok: true as const, clearedAnswerRefs, deletedChunks }
+      if (clearedAnswerRefs > 0) {
+        result.warnings = [`已清理 ${clearedAnswerRefs} 条答案出处引用；答案正文与既有来源标记保留，可按需人工核对。`]
+      }
+      return result
     })
   }
 
@@ -606,6 +737,10 @@ export class LearnStore {
     const allowedDocs = tags && tags.length > 0 ? docs.filter(d => d.tags.some(t => tags.includes(t))) : docs
     const hits: KnowledgeSearchHit[] = []
     for (const d of allowedDocs) {
+      const indexOnly = knowledgeSourceIsIndexOnly(d.source)
+      const inputMode = isRecord(d.source) && typeof d.source.inputMode === 'string'
+        ? d.source.inputMode
+        : (indexOnly ? 'pages' : undefined)
       for (const c of this.all<Row>('SELECT * FROM knowledge_chunks WHERE doc_id=? ORDER BY ordinal ASC', d.id)) {
         const hay = `${d.title}\n${c.heading ?? ''}\n${c.text}`.toLowerCase()
         let score = 0
@@ -613,7 +748,10 @@ export class LearnStore {
           const occurrences = hay.split(term).length - 1
           if (occurrences > 0) score += occurrences * (term.length >= 2 ? 2 : 1)
         }
-        if (score > 0) hits.push({ docId: d.id, title: d.title, tags: d.tags, ordinal: Number(c.ordinal), heading: c.heading || undefined, text: String(c.text), score })
+        if (score > 0) hits.push({
+          docId: d.id, title: d.title, tags: d.tags, ordinal: Number(c.ordinal), heading: c.heading || undefined,
+          text: String(c.text), score, indexOnly, ...(inputMode ? { inputMode } : {}),
+        })
       }
     }
     return hits.sort((a, b) => b.score - a.score).slice(0, clamp(limit, 1, 20))
@@ -776,10 +914,13 @@ export class LearnStore {
     }
     const last = graded[graded.length - 1]
     const ws = deriveWrongState(graded)
-    return {
+    const stats: QuestionStats = {
       attempts: graded.length, correct: correct.length, lastCorrect: last ? last.score >= 0.5 : null,
       lastAttemptAt: last?.createdAt, streak, wrong: ws,
     }
+    const pendingAttempts = sorted.length - graded.length
+    if (pendingAttempts > 0) stats.pendingAttempts = pendingAttempts
+    return stats
   }
 
   private questionFromRow(row: Row, nodeIds: string[], stats?: QuestionStats): Question {
@@ -817,7 +958,7 @@ export class LearnStore {
     return this.questionFromRow(row, nodeIds, this.statsFromAttempts(attempts))
   }
 
-  listQuestions(spaceId: string, filters: QuestionListFilters = {}): { items: Question[]; total: number } {
+  listQuestions(spaceId: string, filters: QuestionListFilters = {}, tagOverride?: string): { items: Question[]; total: number } {
     this.getSpace(spaceId)
     const links = this.allQuestionNodeLinks(spaceId)
     const attempts = this.allAttempts(spaceId)
@@ -830,7 +971,7 @@ export class LearnStore {
     const view = filters.view ?? 'all'
     if (view === 'archived') questions = questions.filter(q => q.status === 'archived')
     else {
-      questions = questions.filter(q => q.status !== 'archived')
+      if (!filters.includeArchived) questions = questions.filter(q => q.status !== 'archived')
       if (view === 'wrong') questions = questions.filter(q => filters.includeRecovered ? q.stats?.wrong.everWrong : q.stats?.wrong.unresolved)
       else if (view === 'needs_review') questions = questions.filter(q => q.status === 'needs_review')
       else if (view === 'ai') questions = questions.filter(q => q.aiGenerated)
@@ -839,7 +980,7 @@ export class LearnStore {
     if (filters.tag) questions = questions.filter(q => q.tags.includes(filters.tag!))
     if (filters.type) questions = questions.filter(q => q.type === filters.type)
     if (filters.sourceKind) questions = questions.filter(q => q.source.kind === filters.sourceKind)
-    const activeTag = this.getActiveTag()
+    const activeTag = tagOverride !== undefined ? tagOverride : this.getActiveTag()
     if (activeTag) {
       const allowedSessions = this.sessionIdsForTag(spaceId, activeTag)
       questions = questions.filter(q => q.tags.includes(activeTag) || Boolean(q.sessionId && allowedSessions.has(q.sessionId)))
@@ -997,6 +1138,52 @@ export class LearnStore {
     return this.getQuestion(spaceId, id)
   }
 
+  adoptConflictAnswer(spaceId: string, id: string, candidate: 'first' | 'second'): Question {
+    const q = this.getQuestion(spaceId, id)
+    if (candidate !== 'first' && candidate !== 'second') {
+      throw new LearnError('BAD_REQUEST', '候选答案只能是 first 或 second。')
+    }
+    if (q.answerSource !== 'ai_conflict') {
+      throw new LearnError('BAD_REQUEST', '当前题目不是待复核的 AI 冲突题，不能采用冲突候选答案。')
+    }
+    let draft: unknown
+    try { draft = JSON.parse(q.answerDraft ?? '') } catch { draft = null }
+    if (!isRecord(draft)) {
+      throw new LearnError('BAD_REQUEST', '该冲突题缺少可解析的冲突草稿，请重新补答或手动编辑答案。')
+    }
+    const picked = draft[candidate]
+    if (!isRecord(picked) || !adoptableConflictAnswer(picked.answer)) {
+      throw new LearnError('BAD_REQUEST', '该候选没有可采用的答案，请选择另一候选或手动编辑。')
+    }
+    const answer = { ...picked.answer, type: q.type } as AnswerSpec
+    const candidateText = typeof picked.answerText === 'string' ? picked.answerText.trim() : ''
+    const answerText = candidateText || conflictAnswerDisplayText(answer)
+    const confidence = typeof picked.confidence === 'number' && Number.isFinite(picked.confidence)
+      ? clamp(picked.confidence, 0, 1)
+      : q.answerConfidence
+    return this.tx(() => {
+      const updated = this.updateQuestion(spaceId, id, {
+        answer,
+        answerText,
+        answerSource: 'manual',
+        answerStatus: 'ready',
+        answerConfidence: confidence,
+        answerVerifiedAt: nowIso(),
+        answerReasoning: typeof picked.reasoning === 'string' ? picked.reasoning : '',
+        answerEvidence: typeof picked.evidence === 'string' ? picked.evidence : '',
+        answerDraft: '',
+        status: 'active',
+      })
+      this.recordAudit(
+        spaceId, 'question.conflict.adopt',
+        `采用${candidate === 'first' ? '第一' : '第二'}候选答案：${q.content.replace(/\s+/g, ' ').slice(0, 80)}`,
+        { questionId: id, candidate, answerSource: 'manual', previousAnswerConfidence: q.answerConfidence },
+        'question', id,
+      )
+      return updated
+    })
+  }
+
   archiveQuestion(spaceId: string, id: string): Question {
     this.getQuestion(spaceId, id)
     this.run('UPDATE questions SET status=?, updated_at=? WHERE id=? AND space_id=?', 'archived', nowIso(), id, spaceId)
@@ -1058,8 +1245,38 @@ export class LearnStore {
       s, s >= 0.5 ? 1 : 0, 'manual', feedback, JSON.stringify(errorTags ?? json<string[]>(row.error_tags, [])), attemptId,
     )
     const updated = this.attemptFromRow(this.one<Row>('SELECT * FROM attempts WHERE id=?', attemptId)!)
-    if (row.quiz_id) this.rebuildQuizReport(spaceId, row.quiz_id)
+    if (row.quiz_id) this.rebuildQuizReport(spaceId, row.quiz_id, undefined, { invalidateAnalysis: true })
     return updated
+  }
+
+  regradeQuizItem(spaceId: string, quizId: string, itemId: string, score: number, feedback = '', errorTags?: string[]): Quiz {
+    const quizRow = this.one<Row>('SELECT id FROM quizzes WHERE id=? AND space_id=?', quizId, spaceId)
+    if (!quizRow) throw new LearnError('QUIZ_NOT_FOUND', '测验不存在。')
+    const itemRow = this.one<Row>('SELECT * FROM quiz_items WHERE id=? AND quiz_id=?', itemId, quizId)
+    if (!itemRow) throw new LearnError('BAD_REQUEST', '测验题目不存在。')
+    const s = Number(score)
+    if (!Number.isFinite(s) || s < 0 || s > 1) throw new LearnError('BAD_REQUEST', '改判分数必须在 0 到 1 之间。')
+    if (errorTags !== undefined && (!Array.isArray(errorTags) || errorTags.some(tag => typeof tag !== 'string'))) {
+      throw new LearnError('BAD_REQUEST', '错因标签必须是字符串数组。')
+    }
+    const attemptRow = this.one<Row>(
+      'SELECT * FROM attempts WHERE space_id=? AND quiz_id=? AND quiz_item_id=? ORDER BY created_at DESC LIMIT 1',
+      spaceId, quizId, itemId,
+    )
+    if (!attemptRow) throw new LearnError('ATTEMPT_NOT_FOUND', '该题没有可改判的作答记录。')
+    const previous = this.attemptFromRow(attemptRow)
+    return this.tx(() => {
+      this.regradeAttempt(spaceId, previous.id, s, String(feedback ?? ''), errorTags === undefined ? undefined : normalizeTags(errorTags))
+      this.recordAudit(
+        spaceId, 'quiz.regrade', `人工改判测验题目：${String(itemRow.content ?? '').replace(/\s+/g, ' ').slice(0, 80)}`,
+        {
+          quizId, itemId, attemptId: previous.id, score: s, feedback: String(feedback ?? ''),
+          previousScore: previous.score, previousCorrect: previous.correct, previousGradedBy: previous.gradedBy,
+        },
+        'quiz', quizId,
+      )
+      return this.getQuiz(spaceId, quizId, { expire: false })
+    })
   }
 
   // ── knowledge graph ──────────────────────────────────────────────────────
@@ -1077,10 +1294,10 @@ export class LearnStore {
     return node
   }
 
-  listNodes(spaceId: string): KnowledgeNode[] {
+  listNodes(spaceId: string, tagOverride?: string, includeAncestors = true): KnowledgeNode[] {
     this.getSpace(spaceId)
     const nodes = this.all<Row>('SELECT * FROM nodes WHERE space_id=? ORDER BY created_at ASC', spaceId).map(r => this.nodeFromRow(r))
-    const activeTag = this.getActiveTag()
+    const activeTag = tagOverride !== undefined ? tagOverride : this.getActiveTag()
     if (!activeTag) return nodes
     const allowedSessions = this.sessionIdsForTag(spaceId, activeTag)
     const byId = new Map(nodes.map(n => [n.id, n]))
@@ -1089,10 +1306,12 @@ export class LearnStore {
       if (n.tags.includes(activeTag) || n.sessionIds.some(id => allowedSessions.has(id))) keep.add(n.id)
     }
     // Keep ancestors so parent links of in-scope nodes still resolve in the graph.
-    for (const id of [...keep]) {
-      let cur = byId.get(id)?.parentId
-      let guard = 0
-      while (cur && guard++ < 64) { keep.add(cur); cur = byId.get(cur)?.parentId }
+    if (includeAncestors) {
+      for (const id of [...keep]) {
+        let cur = byId.get(id)?.parentId
+        let guard = 0
+        while (cur && guard++ < 64) { keep.add(cur); cur = byId.get(cur)?.parentId }
+      }
     }
     return nodes.filter(n => keep.has(n.id))
   }
@@ -1381,7 +1600,7 @@ export class LearnStore {
     views: Record<string, MasteryView>; wrongStates: Record<string, WrongState>
   } {
     const nodes = this.listNodes(spaceId)
-    const questions = this.listQuestions(spaceId, { limit: 100000 } as QuestionListFilters).items
+    const questions = this.listQuestions(spaceId, { limit: 100000, includeArchived: true } as QuestionListFilters).items
     const qids = new Set(questions.map(q => q.id))
     const attempts = this.allAttempts(spaceId).filter(a => qids.has(a.questionId))
     const wrongStates = wrongStatesByQuestion(attempts)
@@ -1492,6 +1711,9 @@ export class LearnStore {
 
   /** Record a standalone practice / tutor / review attempt. */
   recordAttempt(spaceId: string, input: AttemptInput): Attempt {
+    if (input.quizId !== undefined || input.quizItemId !== undefined) {
+      throw new LearnError('BAD_REQUEST', '独立练习不能写入测验作答，请通过 quizzes.submit 交卷。')
+    }
     const q = this.getQuestion(spaceId, input.questionId)
     let graded: { score: number; correct: boolean; gradedBy: Attempt['gradedBy']; feedback: string; errorTags?: string[] }
     if (q.autoGradable) {
@@ -1510,6 +1732,12 @@ export class LearnStore {
     this.getSpace(spaceId)
     let pool = this.listQuestions(spaceId, { limit: 100000 } as QuestionListFilters).items
       .filter(q => q.status === 'active' || q.status === 'needs_review')
+      .filter(q => q.answerSource !== 'ai_conflict' && q.answerStatus !== 'conflict' && q.answerSource !== 'missing')
+    if (config.questionOrigin === 'original') {
+      pool = pool.filter(q => !q.aiGenerated && q.source?.kind !== 'ai')
+    } else if (config.questionOrigin === 'ai') {
+      pool = pool.filter(q => q.aiGenerated || q.source?.kind === 'ai')
+    }
     if (config.mode === 'basic') pool = pool.filter(q => q.autoGradable)
     if (config.subject) {
       const subject = config.subject.trim()
@@ -1533,8 +1761,24 @@ export class LearnStore {
       }
       return a
     }
-    if (config.typeCounts && typeof config.typeCounts === 'object') {
+    if (config.typeCounts !== undefined && config.typeCounts !== null) {
+      if (typeof config.typeCounts !== 'object' || Array.isArray(config.typeCounts)) {
+        throw new LearnError('BAD_REQUEST', '题型数量配置格式无效。')
+      }
+      let total = 0
+      for (const [key, raw] of Object.entries(config.typeCounts as Record<string, unknown>)) {
+        if (!QUESTION_TYPE_ORDER.includes(key as QuestionType)) {
+          throw new LearnError('BAD_REQUEST', `未知题型：${key}`)
+        }
+        if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 20) {
+          throw new LearnError('BAD_REQUEST', `题型 ${key} 的数量必须是 0–20 的整数。`)
+        }
+        total += raw
+      }
+      if (total < 1) throw new LearnError('BAD_REQUEST', '请至少为一个题型选择数量。')
+      if (total > 60) throw new LearnError('BAD_REQUEST', '总题量不能超过 60 道。')
       const chosen: Question[] = []
+      const chosenWrongIds = new Set<string>()
       for (const type of QUESTION_TYPE_ORDER) {
         const quota = Math.max(0, Math.min(30, Math.trunc(Number(config.typeCounts[type]) || 0)))
         if (quota <= 0) continue
@@ -1542,7 +1786,16 @@ export class LearnStore {
         const ordered = config.wrongFirst
           ? [...shuffle(typePool.filter(q => q.stats?.wrong.unresolved)), ...shuffle(typePool.filter(q => !q.stats?.wrong.unresolved))]
           : shuffle(typePool)
-        chosen.push(...ordered.slice(0, quota))
+        const typeChosen = ordered.slice(0, quota)
+        chosen.push(...typeChosen)
+        if (config.wrongFirst) {
+          for (const q of typeChosen) if (q.stats?.wrong.unresolved) chosenWrongIds.add(q.id)
+        }
+      }
+      if (config.wrongFirst) {
+        const wrong = chosen.filter(q => chosenWrongIds.has(q.id))
+        const rest = chosen.filter(q => !chosenWrongIds.has(q.id))
+        return [...shuffle(wrong), ...shuffle(rest)].slice(0, count)
       }
       return chosen.slice(0, count)
     }
@@ -1615,7 +1868,11 @@ export class LearnStore {
     if (row.submitted_at) quiz.submittedAt = row.submitted_at
     if (row.graded_at) quiz.gradedAt = row.graded_at
     if (questions) quiz.questions = questions
-    if (row.status === 'active') quiz.answers = json<Record<string, AttemptAnswer>>(row.draft_answers, {})
+    if (row.status === 'active') {
+      quiz.answers = json<Record<string, AttemptAnswer>>(row.draft_answers, {})
+      const draftMeta = json<QuizDraftMeta>(row.draft_meta, {})
+      if (isRecord(draftMeta) && Object.keys(draftMeta).length > 0) quiz.draftMeta = draftMeta
+    }
     return quiz
   }
 
@@ -1636,20 +1893,25 @@ export class LearnStore {
   private quizResults(spaceId: string, quizId: string, items: Row[]): QuizResultItem[] {
     const attempts = this.all<Row>('SELECT * FROM attempts WHERE quiz_id=? ORDER BY created_at ASC', quizId).map(r => this.attemptFromRow(r))
     const byItem = new Map<string, Attempt>()
-    const byQuestion = new Map<string, Attempt>()
     for (const a of attempts) {
       if (a.quizItemId) byItem.set(a.quizItemId, a)
-      byQuestion.set(a.questionId, a)
     }
+    const currentQuestions = new Map(this.all<Row>(
+      'SELECT id, answer_source, answer_status FROM questions WHERE space_id=?', spaceId,
+    ).map(row => [String(row.id), row]))
     return items.map(it => {
-      const a = byItem.get(it.id) ?? byQuestion.get(it.question_id)
+      const current = currentQuestions.get(String(it.question_id))
+      const blocked = !current || quizQuestionBlocked(current.answer_source, current.answer_status)
+      const a = blocked ? undefined : byItem.get(it.id)
       const answer: AttemptAnswer = a?.answer ?? {}
       return {
-        questionId: it.question_id, order: Number(it.position), content: it.content, type: it.type as QuestionType,
+        itemId: String(it.id), questionId: it.question_id, order: Number(it.position), content: it.content, type: it.type as QuestionType,
         options: json<QuestionOption[]>(it.options, []), yourAnswer: answer,
         answer: { ...json<AnswerSpec>(it.answer, { type: it.type as QuestionType }), type: it.type as QuestionType },
         answerText: it.answer_text, explanation: it.explanation, correct: a?.correct ?? false, score: a?.score ?? 0,
-        gradedBy: a?.gradedBy ?? 'pending', feedback: a?.feedback ?? '', errorTags: a?.errorTags ?? [],
+        gradedBy: a?.gradedBy ?? 'unanswered',
+        feedback: a?.feedback ?? (blocked ? '题目状态已变化，未判分' : '未作答'),
+        errorTags: a?.errorTags ?? [],
         knowledgeNodeIds: json<string[]>(it.knowledge_node_ids, []), aiGenerated: bool(it.ai_generated),
         source: json<SourceRef>(it.source, { kind: 'manual' }),
       } as QuizResultItem & { errorTags: string[] }
@@ -1657,14 +1919,15 @@ export class LearnStore {
   }
 
   private makeReport(spaceId: string, quizRow: Row, items: Row[], before: ReturnType<LearnStore['masterySnapshot']>, after: ReturnType<LearnStore['masterySnapshot']>, results: QuizResultItem[]): QuizReport {
-    const graded = results.filter(r => r.gradedBy !== 'pending')
+    const unansweredCount = results.filter(r => r.gradedBy === 'unanswered').length
+    const graded = results.filter(r => r.gradedBy !== 'pending' && r.gradedBy !== 'unanswered')
     const correctCount = graded.filter(r => r.score >= 0.5).length
     const wrongCount = graded.filter(r => r.score < 0.5).length
-    const pendingCount = results.length - graded.length
+    const pendingCount = results.filter(r => r.gradedBy === 'pending').length
     const accuracy = graded.length > 0 ? correctCount / graded.length : 0
     const byK = new Map<string, { nodeId: string; title: string; correct: number; total: number; rate: number }>()
     for (const r of results) {
-      if (r.gradedBy === 'pending') continue
+      if (r.gradedBy === 'pending' || r.gradedBy === 'unanswered') continue
       for (const nodeId of r.knowledgeNodeIds) {
         const node = after.nodes.find(n => n.id === nodeId)
         if (!node || node.kind !== 'concept') continue
@@ -1691,6 +1954,7 @@ export class LearnStore {
     const errorTags = [...tagCounts.entries()].map(([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count)
     let headline = '这一轮做完了，先看一眼错在哪。'
     if (pendingCount > 0) headline = `已交卷，还有 ${pendingCount} 道题等待 AI 批改。`
+    else if (unansweredCount > 0) headline = `还有 ${unansweredCount} 道题未作答，成绩按已作答题目统计。`
     else if (accuracy >= 0.8) headline = '状态很稳，挑一组变式把手感固化下来。'
     else if (wrongCount > 0 && wrongCount <= 2) headline = '只差一两个细节，先把这两道错题弄清楚。'
     else if (wrongCount > 2) headline = '错题已经替你收好，今天先补最薄的一处。'
@@ -1703,19 +1967,20 @@ export class LearnStore {
           : { label: '回看知识树', view: 'graph' }
     return {
       score: Math.round(results.reduce((s, r) => s + r.score, 0) * 100) / 100, total: results.length,
-      accuracy: Math.round(accuracy * 1000) / 1000, correctCount, wrongCount, pendingCount,
+      accuracy: Math.round(accuracy * 1000) / 1000, correctCount, wrongCount, pendingCount, unansweredCount,
       durationMs: Math.max(0, (quizRow.submitted_at ? Date.parse(quizRow.submitted_at) : Date.now()) - Date.parse(quizRow.started_at)),
       byKnowledge: [...byK.values()].sort((a, b) => a.rate - b.rate),
       masteryDelta, errorTags, headline, nextAction,
     }
   }
 
-  saveQuizDraft(spaceId: string, quizId: string, answers: Record<string, AttemptAnswer>): Quiz {
+  saveQuizDraft(spaceId: string, quizId: string, answers: Record<string, AttemptAnswer>, meta?: QuizDraftMeta): Quiz {
     const row = this.one<Row>('SELECT * FROM quizzes WHERE id=? AND space_id=?', quizId, spaceId)
     if (!row) throw new LearnError('QUIZ_NOT_FOUND', '测验不存在。')
     if (row.status !== 'active') return this.getQuiz(spaceId, quizId, { expire: false })
     if (Date.now() > Date.parse(row.deadline_at) + QUIZ_GRACE_MS) return this.getQuiz(spaceId, quizId)
-    this.run('UPDATE quizzes SET draft_answers=?, updated_at=? WHERE id=?', JSON.stringify(answers ?? {}), nowIso(), quizId)
+    const draftMeta = meta === undefined ? row.draft_meta : JSON.stringify(normalizeQuizDraftMeta(meta))
+    this.run('UPDATE quizzes SET draft_answers=?, draft_meta=?, updated_at=? WHERE id=?', JSON.stringify(answers ?? {}), draftMeta, nowIso(), quizId)
     return this.getQuiz(spaceId, quizId, { expire: false })
   }
 
@@ -1738,7 +2003,7 @@ export class LearnStore {
     return quiz
   }
 
-  submitQuiz(spaceId: string, quizId: string, submission: QuizSubmission): Quiz {
+  submitQuiz(spaceId: string, quizId: string, submission: QuizSubmission, opts: { nowMs?: number } = {}): Quiz {
     let row = this.one<Row>('SELECT * FROM quizzes WHERE id=? AND space_id=?', quizId, spaceId)
     if (!row) throw new LearnError('QUIZ_NOT_FOUND', '测验不存在。')
     if (row.status !== 'active') return this.getQuiz(spaceId, quizId, { expire: false })
@@ -1746,9 +2011,18 @@ export class LearnStore {
     // A submission arriving after the server deadline may only use the answers that were
     // already saved as a draft before time ran out. Never trust newly supplied answers or
     // client-provided AI grades.
-    const late = Date.now() > Date.parse(row.deadline_at) + QUIZ_GRACE_MS
+    const evaluationNow = opts.nowMs ?? Date.now()
+    const late = evaluationNow > Date.parse(row.deadline_at) + QUIZ_GRACE_MS
     const effectiveAnswers = late ? json<Record<string, AttemptAnswer>>(row.draft_answers, {}) : (submission.answers ?? {})
-    const meta: QuizSubmission = late ? { answers: effectiveAnswers } : submission
+    const draftMeta = json<QuizDraftMeta>(row.draft_meta, {})
+    const meta: QuizSubmission = late
+      ? { ...draftMeta, answers: effectiveAnswers }
+      : {
+          ...submission,
+          confidence: { ...(draftMeta.confidence ?? {}), ...(submission.confidence ?? {}) },
+          hintsUsed: { ...(draftMeta.hintsUsed ?? {}), ...(submission.hintsUsed ?? {}) },
+          durationMs: { ...(draftMeta.durationMs ?? {}), ...(submission.durationMs ?? {}) },
+        }
     const before = this.masterySnapshot(spaceId)
     const now = nowIso()
     let pendingCount = 0
@@ -1756,7 +2030,10 @@ export class LearnStore {
     this.tx(() => {
       for (const it of items) {
         const qid = it.question_id
+        const current = this.one<Row>('SELECT answer_source, answer_status FROM questions WHERE id=? AND space_id=?', qid, spaceId)
+        if (!current || quizQuestionBlocked(current.answer_source, current.answer_status)) continue
         const answer: AttemptAnswer = effectiveAnswers?.[qid] ?? {}
+        if (!hasAttemptAnswer(answer)) continue
         const itemQ: any = {
           type: it.type, options: json(it.options, []), answer: { type: it.type, ...json(it.answer, {}) },
         }
@@ -1782,22 +2059,30 @@ export class LearnStore {
         )
       }
       const status: QuizStatus = pendingCount > 0 ? 'submitted' : 'graded'
+      const submittedAt = late ? row.deadline_at : now
       this.run(
-        `UPDATE quizzes SET status=?, submitted_at=?, graded_at=?, score=?, total=?, draft_answers='{}', updated_at=? WHERE id=?`,
-        status, now, pendingCount > 0 ? null : now, Math.round(score * 100) / 100, items.length, now, quizId,
+        `UPDATE quizzes SET status=?, submitted_at=?, graded_at=?, score=?, total=?, draft_answers='{}', draft_meta='{}', updated_at=? WHERE id=?`,
+        status, submittedAt, pendingCount > 0 ? null : now, Math.round(score * 100) / 100, items.length, now, quizId,
       )
     })
     this.rebuildQuizReport(spaceId, quizId, before)
     return this.getQuiz(spaceId, quizId, { expire: false })
   }
 
-  private rebuildQuizReport(spaceId: string, quizId: string, beforeOverride?: ReturnType<LearnStore['masterySnapshot']>): void {
+  private rebuildQuizReport(
+    spaceId: string, quizId: string, beforeOverride?: ReturnType<LearnStore['masterySnapshot']>,
+    opts: { invalidateAnalysis?: boolean } = {},
+  ): void {
     const row = this.one<Row>('SELECT * FROM quizzes WHERE id=? AND space_id=?', quizId, spaceId)
     if (!row) return
     const items = this.loadQuizItems(quizId)
     const results = this.quizResults(spaceId, quizId, items)
     const attempts = this.allAttempts(spaceId)
     const quizAttempts = this.all<Row>('SELECT * FROM attempts WHERE quiz_id=?', quizId).map(r => this.attemptFromRow(r))
+    const previousReportRow = this.one<Row>('SELECT report FROM quiz_reports WHERE quiz_id=?', quizId)
+    const previousAnalysis = !opts.invalidateAnalysis && previousReportRow
+      ? json<QuizReport>(previousReportRow.report, null as any)?.aiAnalysis
+      : undefined
     let before = beforeOverride
     if (!before) {
       const snap = this.masterySnapshot(spaceId)
@@ -1809,6 +2094,7 @@ export class LearnStore {
     }
     const after = this.masterySnapshot(spaceId)
     const report = this.makeReport(spaceId, row, items, before, after, results)
+    if (previousAnalysis) report.aiAnalysis = previousAnalysis
     const now = nowIso()
     this.run(
       `INSERT INTO quiz_reports(quiz_id, report, created_at, updated_at) VALUES(?, ?, ?, ?)
@@ -1816,12 +2102,30 @@ export class LearnStore {
       quizId, JSON.stringify(report), now, now,
     )
     const pendingCount = results.filter(r => r.gradedBy === 'pending').length
-    const status: QuizStatus = pendingCount > 0 ? 'submitted' : 'graded'
+    const status: QuizStatus = pendingCount > 0 ? 'submitted' : (report.aiAnalysis ? 'analyzed' : 'graded')
     const score = Math.round(results.reduce((s, r) => s + (r.gradedBy === 'pending' ? 0 : r.score), 0) * 100) / 100
     this.run('UPDATE quizzes SET score=?, total=?, status=?, graded_at=?, updated_at=? WHERE id=?',
       score, results.length, status, pendingCount > 0 ? null : (row.graded_at ?? now), now, quizId)
     // Keep attempt rows for the page; attempts table stays the evidence source.
     void attempts
+  }
+
+  /** Drop legacy pending attempts whose source question has since become unanswerable. */
+  dropIneligiblePendingQuizAttempts(spaceId: string, quizId: string): number {
+    const rows = this.all<{ id: string }>(
+      `SELECT a.id FROM attempts a
+       JOIN quiz_items qi ON qi.id=a.quiz_item_id AND qi.quiz_id=a.quiz_id
+       LEFT JOIN questions q ON q.id=qi.question_id AND q.space_id=a.space_id
+       WHERE a.space_id=? AND a.quiz_id=? AND a.graded_by='pending'
+         AND (q.id IS NULL OR q.answer_source IN ('missing','ai_conflict') OR q.answer_status='conflict')`,
+      spaceId, quizId,
+    )
+    if (rows.length === 0) return 0
+    this.tx(() => {
+      for (const row of rows) this.run('DELETE FROM attempts WHERE id=? AND space_id=?', row.id, spaceId)
+    })
+    this.rebuildQuizReport(spaceId, quizId)
+    return rows.length
   }
 
   applyAiGrades(spaceId: string, quizId: string, grades: Record<string, { score: number; feedback?: string; errorTags?: string[]; correct?: boolean }>): Quiz {
@@ -1841,9 +2145,31 @@ export class LearnStore {
     return this.getQuiz(spaceId, quizId, { expire: false })
   }
 
+  countQuizzes(spaceId: string): number {
+    this.getSpace(spaceId)
+    const activeTag = this.getActiveTag()
+    const row = activeTag
+      ? this.one<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM quizzes
+           WHERE space_id=? AND CASE WHEN json_valid(config)=1 THEN json_extract(config, '$.tag') END = ?`,
+          spaceId, activeTag,
+        )
+      : this.one<{ n: number }>('SELECT COUNT(*) AS n FROM quizzes WHERE space_id=?', spaceId)
+    return Number(row?.n ?? 0)
+  }
+
   listQuizzes(spaceId: string, limit = 20): Quiz[] {
     this.getSpace(spaceId)
-    let rows = this.all<Row>('SELECT * FROM quizzes WHERE space_id=? ORDER BY created_at DESC LIMIT ?', spaceId, clamp(limit, 1, 100))
+    const activeTag = this.getActiveTag()
+    const tagClause = activeTag
+      ? " AND CASE WHEN json_valid(config)=1 THEN json_extract(config, '$.tag') END = ?"
+      : ''
+    const params: any[] = activeTag ? [spaceId, activeTag] : [spaceId]
+    const selectRows = () => this.all<Row>(
+      `SELECT * FROM quizzes WHERE space_id=?${tagClause} ORDER BY created_at DESC LIMIT ?`,
+      ...params, clamp(limit, 1, 100),
+    )
+    let rows = selectRows()
     let finalized = false
     for (const r of rows) {
       if (r.status === 'active' && Date.now() > Date.parse(r.deadline_at) + QUIZ_GRACE_MS) {
@@ -1851,10 +2177,8 @@ export class LearnStore {
         finalized = true
       }
     }
-    if (finalized) rows = this.all<Row>('SELECT * FROM quizzes WHERE space_id=? ORDER BY created_at DESC LIMIT ?', spaceId, clamp(limit, 1, 100))
-    let quizzes = rows.map(r => this.quizFromRow(r))
-    const activeTag = this.getActiveTag()
-    if (activeTag) quizzes = quizzes.filter(q => q.config?.tag === activeTag)
+    if (finalized) rows = selectRows()
+    const quizzes = rows.map(r => this.quizFromRow(r))
     return quizzes.slice(0, limit)
   }
 
@@ -1869,7 +2193,11 @@ export class LearnStore {
     const report = json<QuizReport>(row.report, null as any)
     if (!report) throw new LearnError('QUIZ_REPORT_INVALID', '测验报告损坏。')
     report.aiAnalysis = analysis
-    this.run('UPDATE quiz_reports SET report=?, updated_at=? WHERE quiz_id=?', JSON.stringify(report), nowIso(), quizId)
+    const now = nowIso()
+    this.tx(() => {
+      this.run('UPDATE quiz_reports SET report=?, updated_at=? WHERE quiz_id=?', JSON.stringify(report), now, quizId)
+      this.run("UPDATE quizzes SET status='analyzed', updated_at=? WHERE id=? AND space_id=?", now, quizId, spaceId)
+    })
     return this.getQuiz(spaceId, quizId, { expire: false })
   }
 
@@ -1893,6 +2221,20 @@ export class LearnStore {
 
   // ── today / report ────────────────────────────────────────────────────────
 
+  /** Finalize every active quiz past its deadline + grace window. Returns how many were submitted. */
+  sweepExpiredQuizzes(nowMs = Date.now()): number {
+    const rows = this.all<Row>("SELECT id, space_id, deadline_at, draft_answers FROM quizzes WHERE status='active'")
+    let swept = 0
+    for (const row of rows) {
+      if (nowMs <= Date.parse(row.deadline_at) + QUIZ_GRACE_MS) continue
+      try {
+        this.submitQuiz(row.space_id, row.id, { answers: json<Record<string, AttemptAnswer>>(row.draft_answers, {}), autoSubmit: true }, { nowMs })
+        swept += 1
+      } catch { /* a broken quiz must not block the rest of the sweep */ }
+    }
+    return swept
+  }
+
   /** Finalize expired active quizzes before taking any snapshot used by Today/Report. */
   private expireDueQuizzes(spaceId: string): void {
     const rows = this.all<{ id: string; deadline_at: string }>("SELECT id, deadline_at FROM quizzes WHERE space_id=? AND status='active'", spaceId)
@@ -1900,6 +2242,16 @@ export class LearnStore {
       if (Date.now() > Date.parse(row.deadline_at) + QUIZ_GRACE_MS) {
         try { this.getQuiz(spaceId, row.id) } catch { /* a broken quiz must not block reporting */ }
       }
+    }
+  }
+
+  private quizAvailabilityCounts(spaceId: string): { quizBasicAvailable: number; quizSmartAvailable: number } {
+    const usable = this.listQuestions(spaceId, { limit: 100000 } as QuestionListFilters).items.filter(q =>
+      (q.status === 'active' || q.status === 'needs_review')
+      && q.answerSource !== 'missing' && q.answerSource !== 'ai_conflict' && q.answerStatus !== 'conflict')
+    return {
+      quizBasicAvailable: usable.filter(q => q.autoGradable).length,
+      quizSmartAvailable: usable.length,
     }
   }
 
@@ -1911,13 +2263,30 @@ export class LearnStore {
     const activeQuestions = snap.questions.filter(q => q.status !== 'archived')
     const concepts = snap.nodes.filter(n => n.kind === 'concept' && n.status === 'confirmed')
     const withMastery = concepts.map(n => ({ node: n, m: snap.views[n.id] })).filter(x => x.m)
-    const due = withMastery
-      .filter(x => x.m!.evidenceCount > 0 && (x.m!.redFlag || x.m!.value < 80))
+    const nowMs = Date.now()
+    const dueCandidates = withMastery
+      .filter(x => x.m!.evidenceCount > 0)
+      .map(x => {
+        const intervalDays = reviewIntervalDays(x.m!.value, settings.halfLifeDays)
+        const lastMs = x.m!.lastEvidenceAt ? Date.parse(x.m!.lastEvidenceAt) : Number.NaN
+        const overdueMs = Number.isFinite(lastMs) ? nowMs - lastMs : Number.POSITIVE_INFINITY
+        const due = x.m!.redFlag || overdueMs >= intervalDays * DAY_MS
+        return {
+          ...x,
+          intervalDays,
+          urgency: x.m!.redFlag ? Number.POSITIVE_INFINITY : overdueMs / (intervalDays * DAY_MS),
+          due,
+        }
+      })
+      .filter(x => x.due)
       .sort((a, b) => {
         if (a.m!.redFlag !== b.m!.redFlag) return a.m!.redFlag ? -1 : 1
+        if (a.urgency !== b.urgency) return b.urgency - a.urgency
         return a.m!.value - b.m!.value || (a.m!.lastEvidenceAt ?? '').localeCompare(b.m!.lastEvidenceAt ?? '')
       })
-      .slice(0, clamp(settings.dailyReviewLimit, 3, 30))
+    const dueTotal = dueCandidates.length
+    const due = dueCandidates
+      .slice(0, clamp(settings.dailyReviewLimit, 3, 60))
       .map(x => ({
         nodeId: x.node.id, title: x.node.title, value: x.m!.value, band: x.m!.band,
         reason: x.m!.redFlag ? `还有 ${x.m!.wrongCount} 道错题未清` : x.m!.value < 62 ? '掌握度偏低，需要再次回忆' : '间隔复习到期',
@@ -1927,23 +2296,24 @@ export class LearnStore {
       .sort((a, b) => a.m!.value - b.m!.value)
       .slice(0, 5)
       .map(x => ({ nodeId: x.node.id, title: x.node.title, value: x.m!.value, band: x.m!.band }))
-    const wrongList = this.listQuestions(spaceId, { view: 'wrong', sort: 'wrong', limit: 8 })
+    const wrongList = this.listQuestions(spaceId, { view: 'wrong', sort: 'wrong', limit: 8, includeArchived: true })
     const wrongQuestions = wrongList.items.map(q => ({ question: q, wrong: q.stats!.wrong }))
     const recentQuizzes = this.listQuizzes(spaceId, 5).map(q => ({
       id: q.id, title: q.title, score: q.score, total: q.total, mode: q.mode, submittedAt: q.submittedAt, status: q.status,
     }))
     const graded = snap.attempts.filter(a => a.gradedBy !== 'pending')
     const mastered = withMastery.filter(x => x.m!.band === 'green').length
-    const avgMastery = withMastery.length ? withMastery.reduce((s, x) => s + x.m!.value, 0) / withMastery.length : 0
+    const evaluatedMastery = withMastery.filter(x => x.m!.evidenceCount > 0)
+    const avgMastery = evaluatedMastery.length ? evaluatedMastery.reduce((s, x) => s + x.m!.value, 0) / evaluatedMastery.length : null
     const sessionIds = new Set<string>()
     for (const n of snap.nodes) for (const sid of n.sessionIds) sessionIds.add(sid)
     for (const q of snap.questions) if (q.source.sessionId) sessionIds.add(q.source.sessionId)
     const stats = {
       questions: activeQuestions.length,
-      wrong: this.listQuestions(spaceId, { view: 'wrong', limit: 1 }).total,
+      wrong: Object.values(snap.wrongStates).filter(state => state.unresolved).length,
       nodes: concepts.length,
       mastered,
-      avgMastery: Math.round(avgMastery * 10) / 10,
+      avgMastery: avgMastery === null ? null : Math.round(avgMastery * 10) / 10,
       attempts: graded.length,
       correct: graded.filter(a => a.score >= 0.5).length,
       sessions: sessionIds.size,
@@ -1962,23 +2332,30 @@ export class LearnStore {
     }
     const headline = stats.attempts === 0
       ? `${space.name}，从第一小步开始。`
-      : due.length > 0
-        ? '今天先把到期的回忆做完。'
-        : stats.wrong > 0
-          ? '错题还在这里，今天挑一道弄懂。'
+      : stats.wrong > 0
+        ? '错题还在这里，今天挑一道弄懂。'
+        : due.length > 0
+          ? '今天先把到期的回忆做完。'
           : '状态在长，今天往前学一小步。'
-    return { spaceId, headline, due, weakNodes, wrongQuestions, recentQuizzes, stats, plan }
+    const quizAvailability = this.quizAvailabilityCounts(spaceId)
+    return {
+      spaceId, headline, dueTotal, due, weakNodes, wrongQuestions, recentQuizzes, stats, plan,
+      quizBasicAvailable: quizAvailability.quizBasicAvailable,
+      quizSmartAvailable: quizAvailability.quizSmartAvailable,
+    }
   }
 
   getReport(spaceId: string): ReportPayload {
     this.getSpace(spaceId)
     this.expireDueQuizzes(spaceId)
     const snap = this.masterySnapshot(spaceId)
+    const activeQuestions = snap.questions.filter(q => q.status !== 'archived')
     const attempts = snap.attempts.filter(a => a.gradedBy !== 'pending').sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     const totalAttempts = attempts.length
     const accuracy = totalAttempts ? attempts.filter(a => a.score >= 0.5).length / totalAttempts : 0
-    const independent = attempts.filter(a => a.hintsUsed === 0 && a.context !== 'import')
-    const independentAccuracy = independent.length ? independent.filter(a => a.score >= 0.5).length / independent.length : 0
+    const independent = attempts.filter(a => a.hintsUsed === 0)
+    const independentCount = independent.length
+    const independentAccuracy = independentCount ? independent.filter(a => a.score >= 0.5).length / independentCount : null
 
     // Retention: accuracy on attempts made at least 24h after an earlier attempt of the same question.
     const byQ = new Map<string, Attempt[]>()
@@ -2008,12 +2385,16 @@ export class LearnStore {
         accuracy: list.length ? Math.round((list.filter(a => a.score >= 0.5).length / list.length) * 1000) / 1000 : 0,
       })
     }
-    const concepts = snap.nodes.filter(n => n.kind === 'concept')
+    const concepts = snap.nodes.filter(n => n.kind === 'concept' && n.status === 'confirmed')
     const dist: Record<string, number> = { none: 0, red: 0, orange: 0, lime: 0, green: 0 }
     for (const n of concepts) dist[snap.views[n.id]?.band ?? 'none'] += 1
     const withM = concepts.map(n => ({ node: n, m: snap.views[n.id] })).filter(x => x.m && x.m.evidenceCount > 0)
       .sort((a, b) => a.m!.value - b.m!.value)
     const radar = withM.slice(0, 10).map(x => ({ nodeId: x.node.id, title: x.node.title, value: x.m!.value, band: x.m!.band }))
+    const strongestNode = withM[withM.length - 1]
+    const strongest = strongestNode
+      ? { nodeId: strongestNode.node.id, title: strongestNode.node.title, value: strongestNode.m!.value, band: strongestNode.m!.band }
+      : null
     const tagCounts = new Map<string, number>()
     for (const a of attempts) for (const t of a.errorTags) tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1)
     const errorTags = [...tagCounts.entries()].map(([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count)
@@ -2021,11 +2402,13 @@ export class LearnStore {
     return {
       spaceId,
       masteryDistribution: (['none', 'red', 'orange', 'lime', 'green'] as const).map(band => ({ band, count: dist[band] ?? 0 })),
-      radar, trend, errorTags, totalAttempts,
+      radar, strongest, activeQuestionCount: activeQuestions.length, trend, errorTags, totalAttempts,
+      ...this.quizAvailabilityCounts(spaceId),
       accuracy: Math.round(accuracy * 1000) / 1000,
-      independentAccuracy: Math.round(independentAccuracy * 1000) / 1000,
+      independentAccuracy: independentAccuracy === null ? null : Math.round(independentAccuracy * 1000) / 1000,
+      independentCount,
       retention: retention === null ? null : Math.round(retention * 1000) / 1000,
-      quizCount: this.listQuizzes(spaceId, 1000).length, studyDays, generatedAt: nowIso(),
+      quizCount: this.countQuizzes(spaceId), studyDays, generatedAt: nowIso(),
     }
   }
 
@@ -2792,6 +3175,20 @@ export class LearnStore {
       id: r.id, at: r.at, kind: r.kind, entity: r.entity, entityId: r.entity_id, summary: r.summary,
       diff: json(r.diff, {}), undone: bool(r.undone),
     }))
+  }
+
+  findOrganizeAudit(spaceId: string, dedupeKey: string): { id: string; at: string; summary: string; diff: Record<string, any> } | undefined {
+    const key = String(dedupeKey ?? '').trim()
+    if (!key) return undefined
+    const r = this.one<Row>(
+      `SELECT id, at, summary, diff FROM audit
+       WHERE space_id=? AND kind='ai.organize' AND undone=0
+         AND json_valid(diff)=1 AND json_extract(diff, '$.dedupeKey')=?
+       ORDER BY at DESC LIMIT 1`,
+      spaceId, key,
+    )
+    if (!r) return undefined
+    return { id: r.id, at: r.at, summary: r.summary, diff: json<Record<string, any>>(r.diff, {}) }
   }
 
   createAiJob(input: {

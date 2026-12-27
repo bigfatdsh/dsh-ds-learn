@@ -57,9 +57,24 @@
 .dsl-kn-delete-blockers > strong { display: block; }
 .dsl-kn-delete-blockers ul { margin: 5px 0 0; padding-left: 1.15em; display: flex; flex-direction: column; gap: 3px; overflow-wrap: anywhere; }
 
+/* ── Markdown document editor */
+.dsl-kn-edit { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.dsl-kn-edit-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.dsl-kn-edit-field > label, .dsl-kn-edit-label-row label { color: var(--dsl-ink); font-size: 13px; font-weight: 650; }
+.dsl-kn-edit-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.dsl-kn-edit-label-row > span { color: var(--dsl-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.dsl-kn-edit-input, .dsl-kn-edit-textarea { width: 100%; min-width: 0; box-sizing: border-box; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-sm); background: var(--dsl-surface-2); color: var(--dsl-ink); font: inherit; font-size: 13.5px; line-height: 1.65; padding: 9px 11px; }
+.dsl-kn-edit-input:focus-visible, .dsl-kn-edit-textarea:focus-visible { outline: 2px solid var(--dsl-focus); outline-offset: 2px; }
+.dsl-kn-edit-input:disabled, .dsl-kn-edit-textarea:disabled { opacity: .64; cursor: not-allowed; }
+.dsl-kn-edit-input::placeholder, .dsl-kn-edit-textarea::placeholder { color: var(--dsl-muted); }
+.dsl-kn-edit-textarea { min-height: 340px; max-height: min(60vh, 640px); resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.7; tab-size: 2; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dsl-kn-edit-hint { color: var(--dsl-muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.dsl-kn-warnings > div span { min-width: 0; overflow-wrap: anywhere; }
+
 @media (max-width: 720px) {
   .dsl-kn-head-actions { align-items: flex-start; }
   .dsl-kn-head-buttons { justify-content: flex-start; }
   .dsl-kn-row { align-items: flex-start; }
   .dsl-kn-card { padding: 15px; }
+  .dsl-kn-edit-textarea { min-height: 260px; }
 }

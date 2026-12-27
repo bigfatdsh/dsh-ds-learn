@@ -1,6 +1,40 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.12.0）**：当前版本是「提交后 AI 补全 + 原题来源修复」（`package.json` / `APP_VERSION` = 0.12.0），离线 **264/264** 通过，且**真实补全已实际跑完**（真实批 `imp_c33da686…` 经 2 轮达到 `done`）。**仍有 17 个 `ai_conflict` 无答案、需人工复核，不能写“全部答案已生成”。** v0.12.0 已安装（`application:"applied"`，version 0.12.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。v0.10.0 真实 provider 6/6（`imp_9714…`）与 v0.10.1 公式修复（离线验证）等历史保留；本文件从「以下为历史记录」起为旧记录。
+> **当前状态指引（2026-12-27，v0.13.0）**：当前版本是「全模块稳定 + 测验来源选择」（`package.json` / `APP_VERSION` = 0.13.0），离线 **382/382** 通过；真实库已迁至 v11（integrity ok、142 题 / 71 相似 / 17 冲突 / 1 资料 / **quizzes 0 / attempts 0** / jobs 101），**本次没有真实调用模型做测验组卷或判分**。真实 v10→v11 迁移与 142 题快照副本通过 fake AI 验证；真实模型批改/分析质量未验证。v0.13.0 已安装（`application:"applied"`，version 0.13.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。v0.12 的 17 个 `ai_conflict` 仍需人工复核；本文件旧章节保留。
+
+## v0.13.0 — 2026-12-27（全模块稳定 + 测验来源选择；`package.json` / `APP_VERSION` = 0.13.0）
+
+**结论先行**：离线 **382/382** 通过；真实 v10→v11 迁移副本无损、真实 142 题快照副本的 fake AI 验证通过；**没有真实调用模型做测验组卷或判分**，真实库仍无 quizzes/attempts，真实模型批改/分析质量未验证。真实库只读核对：`user_version=11`、integrity ok、142 题 / 71 相似 / 17 冲突 / 1 资料 / quizzes 0 / attempts 0 / jobs 101。v0.13.0 已安装（`application:"applied"`，version 0.13.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+
+### 已执行离线证据（2026-12-27 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **382/382** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 21.6s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 382 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，**0 次真实 provider 调用**）。新增 `test/v013-backend.test.mjs`（11）、`test/v013-batch2.test.mjs`（11）、`test/v013-today-report.test.mjs`（14）、`test/v013-tutor-tools.test.mjs`（10）、`test/v013-knowledge-handout.test.mjs`（9）、`test/ai-quiz-variants.test.mjs`（5）、`test/client-conflict-answer.test.mjs`（8）、`test/client-graph-edge-actions.test.mjs`（7）、`test/client-knowledge-edit.test.mjs`（9）、`test/client-quiz-state.test.mjs`（22）、`test/client-settings-ui.test.mjs`（6）、`test/session-organizer.test.mjs`（6）及 import-state / deletion / enrichment / store 回归。
+- 覆盖：测验 `questionOrigin`（original/ai/mixed、strict quota、原题模式禁 AI 补题、冲突/missing 排除、空答不建 Attempt）、冲突人工采用/旧假确认拦截/retryConflicts、AI 变式严格过滤与去重、判分/分析部分成功/改判/延迟恢复/sweeper、工具与知识库/讲义/备份、Today/Reports 口径、pending 边与自动整理等。
+
+### 真实库只读与副本验证
+
+- 真实库只读：`user_version=11`、`integrity_check=ok`、`foreign_key_check=0` 行；142 题（71 相似子题）、17 个 ai_conflict、1 份资料、**quizzes 0 / attempts 0**、ai_jobs 101。本次未写入测验/作答，也未真实调用模型做测验组卷/判分。
+- 真实 v10→v11 迁移副本：旧 19 张表旧列逐行一致，v11 加 `quizzes.draft_meta`；无损。
+- 真实 142 题快照副本（fake AI）：count-only 5 basic 成功、三种来源（original/ai/mixed）、冲突/missing 选中 0、空答 attempts 0 / unanswered 4。
+- 独立审查：backend PASS（P2 version / 知识索引 / 审计事务已补）、quiz-gen PASS、ui-review 无 P0/P1（后续已补节点范围清除 / 可用题量 / 上传等待 / 改判 stale / reject 文案）、test PASS、migration PASS。
+
+### 安装与状态
+
+- v0.13.0 已构建并通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装：`application:"applied"`，version 0.13.0；profile `node_modules/dsh-ds-learn` 指向当前仓库；`list_plugins` 中 `include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`；当前运行实例已加载新 host；页面刷新后生效。
+
+### 残余边界
+
+- 真实模型批改/分析质量未真实验证；真实库仍无 quizzes/attempts。
+- 客观题无 errorTags（不伪造）；讲义顺序重复生成仍可新建（并发单飞已做）；backup 无恢复（UI 明示）；页面索引正文编辑后仍保守保留 indexOnly/前缀；`callsUsed` 可为逻辑计数。
+- 旧 settings autoCapture 字段遗留但 UI 已移除；`sessions.organize` 无历史正文读取须显式传 text、无 UI 按钮。
+- v0.12 的 17 个 `ai_conflict` 仍需人工复核；v0.13.0 新增采用候选流程，不等同于自动清零。
 
 ## v0.12.0 — 2026-12-27（提交后 AI 补全与来源修复；`package.json` / `APP_VERSION` = 0.12.0）
 

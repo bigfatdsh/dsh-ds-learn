@@ -83793,6 +83793,10 @@ var MIGRATIONS = [
   WHERE ai_generated=1
     AND json_valid(source)=1
     AND CASE WHEN json_valid(source)=1 THEN json_extract(source, '$.kind') ELSE NULL END IN ('file', 'share', 'text');
+  `,
+  `
+  -- v11: preserve draft confidence/hints/duration through late auto-submit
+  ALTER TABLE quizzes ADD COLUMN draft_meta TEXT NOT NULL DEFAULT '{}';
   `
 ];
 var V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL = `
@@ -83823,7 +83827,7 @@ var V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL = `
     ) = 1
 `;
 function tableHasColumn(db, table, column) {
-  const sql = table === "ai_jobs" ? "PRAGMA table_info(ai_jobs)" : "PRAGMA table_info(import_batches)";
+  const sql = table === "ai_jobs" ? "PRAGMA table_info(ai_jobs)" : table === "import_batches" ? "PRAGMA table_info(import_batches)" : "PRAGMA table_info(quizzes)";
   const columns = db.prepare(sql).all();
   return columns.some((item) => item.name === column);
 }
@@ -83852,7 +83856,12 @@ function openDatabase(file) {
   for (let i3 = current; i3 < MIGRATIONS.length; i3++) {
     db.exec("BEGIN");
     try {
-      db.exec(MIGRATIONS[i3]);
+      if (i3 === 10) {
+        const hasQuizTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quizzes'").get());
+        if (hasQuizTable && !tableHasColumn(db, "quizzes", "draft_meta")) db.exec(MIGRATIONS[i3]);
+      } else {
+        db.exec(MIGRATIONS[i3]);
+      }
       if (i3 === 8) backfillLegacyImportAiJobBatches(db);
       db.exec(`PRAGMA user_version = ${i3 + 1}`);
       db.exec("COMMIT");
@@ -83889,6 +83898,11 @@ var LearnError = class extends Error {
 var IMPORT_ACTIVE_STATUSES = /* @__PURE__ */ new Set(["queued", "analyzing", "answering", "paused"]);
 var QUESTION_TYPE_ORDER = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var MAX_IMPORT_CHUNK_FAILURES = 20;
+var DAY_MS = 864e5;
+function reviewIntervalDays(value, halfLifeDays) {
+  const factor = value >= 80 ? 1 : value >= 62 ? 0.25 : value >= 45 ? 0.1 : 0.03;
+  return Math.max(1, Math.round(Math.max(1, halfLifeDays) * factor));
+}
 var IMPORT_BATCH_PRIORITY_SQL = `CASE
   WHEN status IN ('queued', 'analyzing', 'answering') THEN 0
   WHEN status IN ('failed', 'partial', 'blocked') THEN 1
@@ -83904,6 +83918,67 @@ var IMPORT_BATCH_PRIORITY_SQL = `CASE
   ELSE 3 END`;
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function hasAttemptAnswer(answer) {
+  if (!answer || typeof answer !== "object") return false;
+  if (Array.isArray(answer.choice)) {
+    if (answer.choice.some((item) => String(item).trim() !== "")) return true;
+  } else if (typeof answer.choice === "string" && answer.choice.trim() !== "") {
+    return true;
+  }
+  if (typeof answer.boolean === "boolean") return true;
+  if (typeof answer.text === "string" && answer.text.trim() !== "") return true;
+  return Array.isArray(answer.images) && answer.images.length > 0;
+}
+function quizQuestionBlocked(answerSource, answerStatus) {
+  return answerSource === "missing" || answerSource === "ai_conflict" || answerStatus === "conflict";
+}
+function adoptableConflictAnswer(answer) {
+  if (!isRecord(answer)) return false;
+  if (Array.isArray(answer.choice)) {
+    if (answer.choice.some((item) => String(item).trim() !== "")) return true;
+  } else if (typeof answer.choice === "string" && answer.choice.trim() !== "") {
+    return true;
+  }
+  if (Array.isArray(answer.accepted) && answer.accepted.some((item) => String(item).trim() !== "")) return true;
+  if (typeof answer.reference === "string" && answer.reference.trim() !== "") return true;
+  return typeof answer.value === "number" && Number.isFinite(answer.value);
+}
+function conflictAnswerDisplayText(answer) {
+  if (Array.isArray(answer.choice)) return answer.choice.join("\u3001");
+  if (answer.choice !== void 0 && answer.choice !== null) return String(answer.choice);
+  if (Array.isArray(answer.accepted) && answer.accepted.length > 0) return answer.accepted.join("\u3001");
+  if (answer.reference?.trim()) return answer.reference.trim();
+  if (answer.value !== void 0) return `${answer.value}${answer.unit ? ` ${answer.unit}` : ""}`;
+  return "";
+}
+function normalizeQuizDraftMeta(meta) {
+  const out = {};
+  if (!isRecord(meta)) return out;
+  if (isRecord(meta.confidence)) {
+    const confidence = {};
+    for (const [qid, value] of Object.entries(meta.confidence)) {
+      if (value === "sure" || value === "unsure" || value === "guess") confidence[qid] = value;
+    }
+    out.confidence = confidence;
+  }
+  if (isRecord(meta.hintsUsed)) {
+    const hintsUsed = {};
+    for (const [qid, value] of Object.entries(meta.hintsUsed)) {
+      const number = Number(value);
+      if (Number.isFinite(number) && number >= 0) hintsUsed[qid] = Math.trunc(number);
+    }
+    out.hintsUsed = hintsUsed;
+  }
+  if (isRecord(meta.durationMs)) {
+    const durationMs = {};
+    for (const [qid, value] of Object.entries(meta.durationMs)) {
+      const number = Number(value);
+      if (Number.isFinite(number) && number >= 0) durationMs[qid] = Math.round(number);
+    }
+    out.durationMs = durationMs;
+  }
+  return out;
 }
 function finiteNumber(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : void 0;
@@ -83993,6 +84068,17 @@ function chunkKnowledgeText(text, maxChars = 1400) {
   }
   flush();
   return out.length > 0 ? out : [{ heading: "", text: String(text ?? "").slice(0, maxChars) }];
+}
+var PAGE_INDEX_CHUNK_PREFIX = "\u3010\u9898\u76EE\u7D22\u5F15\uFF5C\u975E\u5168\u6587\u3011";
+function knowledgeSourceIsIndexOnly(source, text) {
+  if (isRecord(source) && source.inputMode === "pages") return true;
+  return typeof text === "string" && text.trimStart().startsWith("\u3010\u9898\u76EE\u4F18\u5148\u7D22\u5F15\uFF1A");
+}
+function knowledgeChunksForText(text, indexOnly) {
+  const chunks = chunkKnowledgeText(text);
+  if (!indexOnly) return chunks;
+  return chunks.map((chunk2) => ({ ...chunk2, text: `${PAGE_INDEX_CHUNK_PREFIX}
+${chunk2.text}` }));
 }
 var QUIZ_GRACE_MS = 1500;
 function asStringArray(value) {
@@ -84241,6 +84327,13 @@ var LearnStore = class {
     this.getSpace(spaceId);
     return this.all("SELECT * FROM session_meta WHERE space_id=? ORDER BY updated_at DESC", spaceId).map((r2) => this.sessionMetaFromRow(r2));
   }
+  getSessionMeta(spaceId, sessionId) {
+    this.getSpace(spaceId);
+    const id = String(sessionId ?? "").trim();
+    if (!id) return void 0;
+    const row = this.one("SELECT * FROM session_meta WHERE space_id=? AND session_id=?", spaceId, id);
+    return row ? this.sessionMetaFromRow(row) : void 0;
+  }
   sessionMetaFromRow(r2) {
     return { sessionId: r2.session_id, spaceId: r2.space_id, title: r2.title, tags: json(r2.tags, []), createdAt: r2.created_at, updatedAt: r2.updated_at };
   }
@@ -84285,7 +84378,9 @@ var LearnStore = class {
   getKnowledgeDoc(spaceId, id) {
     const r2 = this.one("SELECT d.*, (SELECT COUNT(*) FROM knowledge_chunks c WHERE c.doc_id=d.id) AS chunk_count FROM knowledge_docs d WHERE d.id=? AND d.space_id=?", id, spaceId);
     if (!r2) throw new LearnError("KNOWLEDGE_NOT_FOUND", "\u8D44\u6599\u4E0D\u5B58\u5728\u3002");
-    return { ...this.knowledgeSummaryFromRow(r2, Number(r2.chunk_count) || 0), text: r2.text, meta: json(r2.meta, {}) };
+    const chunkCount = Number(r2.chunk_count) || 0;
+    const meta = { ...json(r2.meta, {}), chunkCount };
+    return { ...this.knowledgeSummaryFromRow(r2, chunkCount), text: r2.text, meta };
   }
   createKnowledgeDoc(input) {
     this.getSpace(input.spaceId);
@@ -84294,7 +84389,8 @@ var LearnStore = class {
     if (!text.trim()) throw new LearnError("EMPTY_TEXT", "\u8D44\u6599\u5185\u5BB9\u4E3A\u7A7A\u3002");
     const id = `kn_${randomUUID()}`;
     const now = nowIso();
-    const chunks = chunkKnowledgeText(text);
+    const chunks = knowledgeChunksForText(text, knowledgeSourceIsIndexOnly(input.source, text));
+    const meta = { ...isRecord(input.meta) ? input.meta : {}, chunkCount: chunks.length };
     this.tx(() => {
       this.run(
         `INSERT INTO knowledge_docs(id, space_id, title, kind, tags, source, text, meta, import_batch_id, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -84305,7 +84401,7 @@ var LearnStore = class {
         JSON.stringify(normalizeTags(input.tags)),
         JSON.stringify(input.source ?? {}),
         text,
-        JSON.stringify(input.meta ?? {}),
+        JSON.stringify(meta),
         input.importBatchId ?? null,
         now,
         now
@@ -84318,7 +84414,49 @@ var LearnStore = class {
     const existing = this.getKnowledgeDoc(spaceId, id);
     const title = patch.title !== void 0 ? String(patch.title).trim() || existing.title : existing.title;
     const tags = patch.tags !== void 0 ? normalizeTags(patch.tags) : existing.tags;
-    this.run("UPDATE knowledge_docs SET title=?, tags=?, updated_at=? WHERE id=? AND space_id=?", title, JSON.stringify(tags), nowIso(), id, spaceId);
+    if (patch.text !== void 0 && typeof patch.text !== "string") throw new LearnError("BAD_REQUEST", "\u8D44\u6599\u6B63\u6587\u5FC5\u987B\u662F\u6587\u672C\u3002");
+    const text = patch.text !== void 0 ? String(patch.text ?? "") : existing.text;
+    if (!text.trim()) throw new LearnError("EMPTY_TEXT", "\u8D44\u6599\u5185\u5BB9\u4E3A\u7A7A\u3002");
+    const textChanged = text !== existing.text;
+    const chunks = textChanged ? knowledgeChunksForText(text, knowledgeSourceIsIndexOnly(existing.source, text)) : [];
+    const nextChunkCount = textChanged ? chunks.length : existing.chunkCount;
+    const meta = { ...existing.meta ?? {}, chunkCount: nextChunkCount };
+    let clearedAnswerRefs = 0;
+    this.tx(() => {
+      if (textChanged) {
+        this.run("DELETE FROM knowledge_chunks WHERE doc_id=?", id);
+        chunks.forEach((c2, i3) => this.run("INSERT INTO knowledge_chunks(id, doc_id, ordinal, heading, text) VALUES(?, ?, ?, ?, ?)", `kc_${randomUUID()}`, id, i3, c2.heading, c2.text));
+        clearedAnswerRefs = this.clearAnswerRefsForDocs(spaceId, [id]);
+      }
+      this.run(
+        "UPDATE knowledge_docs SET title=?, tags=?, text=?, meta=?, updated_at=? WHERE id=? AND space_id=?",
+        title,
+        JSON.stringify(tags),
+        text,
+        JSON.stringify(meta),
+        nowIso(),
+        id,
+        spaceId
+      );
+      this.recordAudit(
+        spaceId,
+        "knowledge.update",
+        `\u66F4\u65B0\u8D44\u6599\u300C${compactLabel(title, 80)}\u300D`,
+        {
+          docId: id,
+          textChanged,
+          titleChanged: title !== existing.title,
+          tagsChanged: JSON.stringify(tags) !== JSON.stringify(existing.tags),
+          charsBefore: existing.text.length,
+          charsAfter: text.length,
+          chunksBefore: existing.chunkCount,
+          chunksAfter: nextChunkCount,
+          clearedAnswerRefs
+        },
+        "knowledge",
+        id
+      );
+    });
     return this.getKnowledgeDoc(spaceId, id);
   }
   questionIdsReferencingDocs(spaceId, docIds) {
@@ -84369,7 +84507,11 @@ var LearnStore = class {
         "knowledge",
         id
       );
-      return { ok: true, clearedAnswerRefs, deletedChunks };
+      const result2 = { ok: true, clearedAnswerRefs, deletedChunks };
+      if (clearedAnswerRefs > 0) {
+        result2.warnings = [`\u5DF2\u6E05\u7406 ${clearedAnswerRefs} \u6761\u7B54\u6848\u51FA\u5904\u5F15\u7528\uFF1B\u7B54\u6848\u6B63\u6587\u4E0E\u65E2\u6709\u6765\u6E90\u6807\u8BB0\u4FDD\u7559\uFF0C\u53EF\u6309\u9700\u4EBA\u5DE5\u6838\u5BF9\u3002`];
+      }
+      return result2;
     });
   }
   knowledgeChunks(spaceId, tagOverride) {
@@ -84392,6 +84534,8 @@ var LearnStore = class {
     const allowedDocs = tags && tags.length > 0 ? docs.filter((d2) => d2.tags.some((t5) => tags.includes(t5))) : docs;
     const hits = [];
     for (const d2 of allowedDocs) {
+      const indexOnly = knowledgeSourceIsIndexOnly(d2.source);
+      const inputMode = isRecord(d2.source) && typeof d2.source.inputMode === "string" ? d2.source.inputMode : indexOnly ? "pages" : void 0;
       for (const c2 of this.all("SELECT * FROM knowledge_chunks WHERE doc_id=? ORDER BY ordinal ASC", d2.id)) {
         const hay = `${d2.title}
 ${c2.heading ?? ""}
@@ -84401,7 +84545,17 @@ ${c2.text}`.toLowerCase();
           const occurrences = hay.split(term).length - 1;
           if (occurrences > 0) score += occurrences * (term.length >= 2 ? 2 : 1);
         }
-        if (score > 0) hits.push({ docId: d2.id, title: d2.title, tags: d2.tags, ordinal: Number(c2.ordinal), heading: c2.heading || void 0, text: String(c2.text), score });
+        if (score > 0) hits.push({
+          docId: d2.id,
+          title: d2.title,
+          tags: d2.tags,
+          ordinal: Number(c2.ordinal),
+          heading: c2.heading || void 0,
+          text: String(c2.text),
+          score,
+          indexOnly,
+          ...inputMode ? { inputMode } : {}
+        });
       }
     }
     return hits.sort((a2, b2) => b2.score - a2.score).slice(0, clamp(limit, 1, 20));
@@ -84579,7 +84733,7 @@ ${c2.text}`.toLowerCase();
     }
     const last2 = graded[graded.length - 1];
     const ws = deriveWrongState(graded);
-    return {
+    const stats = {
       attempts: graded.length,
       correct: correct.length,
       lastCorrect: last2 ? last2.score >= 0.5 : null,
@@ -84587,6 +84741,9 @@ ${c2.text}`.toLowerCase();
       streak,
       wrong: ws
     };
+    const pendingAttempts = sorted.length - graded.length;
+    if (pendingAttempts > 0) stats.pendingAttempts = pendingAttempts;
+    return stats;
   }
   questionFromRow(row, nodeIds, stats) {
     const type = row.type;
@@ -84632,7 +84789,7 @@ ${c2.text}`.toLowerCase();
     const attempts = this.all("SELECT * FROM attempts WHERE question_id=? ORDER BY created_at ASC", id).map((r2) => this.attemptFromRow(r2));
     return this.questionFromRow(row, nodeIds, this.statsFromAttempts(attempts));
   }
-  listQuestions(spaceId, filters = {}) {
+  listQuestions(spaceId, filters = {}, tagOverride) {
     this.getSpace(spaceId);
     const links = this.allQuestionNodeLinks(spaceId);
     const attempts = this.allAttempts(spaceId);
@@ -84651,7 +84808,7 @@ ${c2.text}`.toLowerCase();
     const view = filters.view ?? "all";
     if (view === "archived") questions = questions.filter((q2) => q2.status === "archived");
     else {
-      questions = questions.filter((q2) => q2.status !== "archived");
+      if (!filters.includeArchived) questions = questions.filter((q2) => q2.status !== "archived");
       if (view === "wrong") questions = questions.filter((q2) => filters.includeRecovered ? q2.stats?.wrong.everWrong : q2.stats?.wrong.unresolved);
       else if (view === "needs_review") questions = questions.filter((q2) => q2.status === "needs_review");
       else if (view === "ai") questions = questions.filter((q2) => q2.aiGenerated);
@@ -84660,7 +84817,7 @@ ${c2.text}`.toLowerCase();
     if (filters.tag) questions = questions.filter((q2) => q2.tags.includes(filters.tag));
     if (filters.type) questions = questions.filter((q2) => q2.type === filters.type);
     if (filters.sourceKind) questions = questions.filter((q2) => q2.source.kind === filters.sourceKind);
-    const activeTag = this.getActiveTag();
+    const activeTag = tagOverride !== void 0 ? tagOverride : this.getActiveTag();
     if (activeTag) {
       const allowedSessions = this.sessionIdsForTag(spaceId, activeTag);
       questions = questions.filter((q2) => q2.tags.includes(activeTag) || Boolean(q2.sessionId && allowedSessions.has(q2.sessionId)));
@@ -84858,6 +85015,55 @@ ${c2.text}`.toLowerCase();
     });
     return this.getQuestion(spaceId, id);
   }
+  adoptConflictAnswer(spaceId, id, candidate) {
+    const q2 = this.getQuestion(spaceId, id);
+    if (candidate !== "first" && candidate !== "second") {
+      throw new LearnError("BAD_REQUEST", "\u5019\u9009\u7B54\u6848\u53EA\u80FD\u662F first \u6216 second\u3002");
+    }
+    if (q2.answerSource !== "ai_conflict") {
+      throw new LearnError("BAD_REQUEST", "\u5F53\u524D\u9898\u76EE\u4E0D\u662F\u5F85\u590D\u6838\u7684 AI \u51B2\u7A81\u9898\uFF0C\u4E0D\u80FD\u91C7\u7528\u51B2\u7A81\u5019\u9009\u7B54\u6848\u3002");
+    }
+    let draft;
+    try {
+      draft = JSON.parse(q2.answerDraft ?? "");
+    } catch {
+      draft = null;
+    }
+    if (!isRecord(draft)) {
+      throw new LearnError("BAD_REQUEST", "\u8BE5\u51B2\u7A81\u9898\u7F3A\u5C11\u53EF\u89E3\u6790\u7684\u51B2\u7A81\u8349\u7A3F\uFF0C\u8BF7\u91CD\u65B0\u8865\u7B54\u6216\u624B\u52A8\u7F16\u8F91\u7B54\u6848\u3002");
+    }
+    const picked = draft[candidate];
+    if (!isRecord(picked) || !adoptableConflictAnswer(picked.answer)) {
+      throw new LearnError("BAD_REQUEST", "\u8BE5\u5019\u9009\u6CA1\u6709\u53EF\u91C7\u7528\u7684\u7B54\u6848\uFF0C\u8BF7\u9009\u62E9\u53E6\u4E00\u5019\u9009\u6216\u624B\u52A8\u7F16\u8F91\u3002");
+    }
+    const answer = { ...picked.answer, type: q2.type };
+    const candidateText = typeof picked.answerText === "string" ? picked.answerText.trim() : "";
+    const answerText = candidateText || conflictAnswerDisplayText(answer);
+    const confidence = typeof picked.confidence === "number" && Number.isFinite(picked.confidence) ? clamp(picked.confidence, 0, 1) : q2.answerConfidence;
+    return this.tx(() => {
+      const updated = this.updateQuestion(spaceId, id, {
+        answer,
+        answerText,
+        answerSource: "manual",
+        answerStatus: "ready",
+        answerConfidence: confidence,
+        answerVerifiedAt: nowIso(),
+        answerReasoning: typeof picked.reasoning === "string" ? picked.reasoning : "",
+        answerEvidence: typeof picked.evidence === "string" ? picked.evidence : "",
+        answerDraft: "",
+        status: "active"
+      });
+      this.recordAudit(
+        spaceId,
+        "question.conflict.adopt",
+        `\u91C7\u7528${candidate === "first" ? "\u7B2C\u4E00" : "\u7B2C\u4E8C"}\u5019\u9009\u7B54\u6848\uFF1A${q2.content.replace(/\s+/g, " ").slice(0, 80)}`,
+        { questionId: id, candidate, answerSource: "manual", previousAnswerConfidence: q2.answerConfidence },
+        "question",
+        id
+      );
+      return updated;
+    });
+  }
   archiveQuestion(spaceId, id) {
     this.getQuestion(spaceId, id);
     this.run("UPDATE questions SET status=?, updated_at=? WHERE id=? AND space_id=?", "archived", nowIso(), id, spaceId);
@@ -84925,8 +85131,48 @@ ${c2.text}`.toLowerCase();
       attemptId
     );
     const updated = this.attemptFromRow(this.one("SELECT * FROM attempts WHERE id=?", attemptId));
-    if (row.quiz_id) this.rebuildQuizReport(spaceId, row.quiz_id);
+    if (row.quiz_id) this.rebuildQuizReport(spaceId, row.quiz_id, void 0, { invalidateAnalysis: true });
     return updated;
+  }
+  regradeQuizItem(spaceId, quizId, itemId, score, feedback = "", errorTags) {
+    const quizRow = this.one("SELECT id FROM quizzes WHERE id=? AND space_id=?", quizId, spaceId);
+    if (!quizRow) throw new LearnError("QUIZ_NOT_FOUND", "\u6D4B\u9A8C\u4E0D\u5B58\u5728\u3002");
+    const itemRow = this.one("SELECT * FROM quiz_items WHERE id=? AND quiz_id=?", itemId, quizId);
+    if (!itemRow) throw new LearnError("BAD_REQUEST", "\u6D4B\u9A8C\u9898\u76EE\u4E0D\u5B58\u5728\u3002");
+    const s2 = Number(score);
+    if (!Number.isFinite(s2) || s2 < 0 || s2 > 1) throw new LearnError("BAD_REQUEST", "\u6539\u5224\u5206\u6570\u5FC5\u987B\u5728 0 \u5230 1 \u4E4B\u95F4\u3002");
+    if (errorTags !== void 0 && (!Array.isArray(errorTags) || errorTags.some((tag) => typeof tag !== "string"))) {
+      throw new LearnError("BAD_REQUEST", "\u9519\u56E0\u6807\u7B7E\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u6570\u7EC4\u3002");
+    }
+    const attemptRow = this.one(
+      "SELECT * FROM attempts WHERE space_id=? AND quiz_id=? AND quiz_item_id=? ORDER BY created_at DESC LIMIT 1",
+      spaceId,
+      quizId,
+      itemId
+    );
+    if (!attemptRow) throw new LearnError("ATTEMPT_NOT_FOUND", "\u8BE5\u9898\u6CA1\u6709\u53EF\u6539\u5224\u7684\u4F5C\u7B54\u8BB0\u5F55\u3002");
+    const previous = this.attemptFromRow(attemptRow);
+    return this.tx(() => {
+      this.regradeAttempt(spaceId, previous.id, s2, String(feedback ?? ""), errorTags === void 0 ? void 0 : normalizeTags(errorTags));
+      this.recordAudit(
+        spaceId,
+        "quiz.regrade",
+        `\u4EBA\u5DE5\u6539\u5224\u6D4B\u9A8C\u9898\u76EE\uFF1A${String(itemRow.content ?? "").replace(/\s+/g, " ").slice(0, 80)}`,
+        {
+          quizId,
+          itemId,
+          attemptId: previous.id,
+          score: s2,
+          feedback: String(feedback ?? ""),
+          previousScore: previous.score,
+          previousCorrect: previous.correct,
+          previousGradedBy: previous.gradedBy
+        },
+        "quiz",
+        quizId
+      );
+      return this.getQuiz(spaceId, quizId, { expire: false });
+    });
   }
   // ── knowledge graph ──────────────────────────────────────────────────────
   nodeFromRow(row) {
@@ -84951,10 +85197,10 @@ ${c2.text}`.toLowerCase();
     if (row.source) node.source = json(row.source, { kind: "manual" });
     return node;
   }
-  listNodes(spaceId) {
+  listNodes(spaceId, tagOverride, includeAncestors = true) {
     this.getSpace(spaceId);
     const nodes = this.all("SELECT * FROM nodes WHERE space_id=? ORDER BY created_at ASC", spaceId).map((r2) => this.nodeFromRow(r2));
-    const activeTag = this.getActiveTag();
+    const activeTag = tagOverride !== void 0 ? tagOverride : this.getActiveTag();
     if (!activeTag) return nodes;
     const allowedSessions = this.sessionIdsForTag(spaceId, activeTag);
     const byId = new Map(nodes.map((n2) => [n2.id, n2]));
@@ -84962,12 +85208,14 @@ ${c2.text}`.toLowerCase();
     for (const n2 of nodes) {
       if (n2.tags.includes(activeTag) || n2.sessionIds.some((id) => allowedSessions.has(id))) keep.add(n2.id);
     }
-    for (const id of [...keep]) {
-      let cur = byId.get(id)?.parentId;
-      let guard = 0;
-      while (cur && guard++ < 64) {
-        keep.add(cur);
-        cur = byId.get(cur)?.parentId;
+    if (includeAncestors) {
+      for (const id of [...keep]) {
+        let cur = byId.get(id)?.parentId;
+        let guard = 0;
+        while (cur && guard++ < 64) {
+          keep.add(cur);
+          cur = byId.get(cur)?.parentId;
+        }
       }
     }
     return nodes.filter((n2) => keep.has(n2.id));
@@ -85300,7 +85548,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
   /** Nodes, questions, attempts, derived wrong states and mastery in one snapshot. */
   masterySnapshot(spaceId) {
     const nodes = this.listNodes(spaceId);
-    const questions = this.listQuestions(spaceId, { limit: 1e5 }).items;
+    const questions = this.listQuestions(spaceId, { limit: 1e5, includeArchived: true }).items;
     const qids = new Set(questions.map((q2) => q2.id));
     const attempts = this.allAttempts(spaceId).filter((a2) => qids.has(a2.questionId));
     const wrongStates = wrongStatesByQuestion(attempts);
@@ -85420,6 +85668,9 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
   }
   /** Record a standalone practice / tutor / review attempt. */
   recordAttempt(spaceId, input) {
+    if (input.quizId !== void 0 || input.quizItemId !== void 0) {
+      throw new LearnError("BAD_REQUEST", "\u72EC\u7ACB\u7EC3\u4E60\u4E0D\u80FD\u5199\u5165\u6D4B\u9A8C\u4F5C\u7B54\uFF0C\u8BF7\u901A\u8FC7 quizzes.submit \u4EA4\u5377\u3002");
+    }
     const q2 = this.getQuestion(spaceId, input.questionId);
     let graded;
     if (q2.autoGradable) {
@@ -85435,7 +85686,12 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
   }
   selectQuizQuestions(spaceId, config, excludeIds = []) {
     this.getSpace(spaceId);
-    let pool = this.listQuestions(spaceId, { limit: 1e5 }).items.filter((q2) => q2.status === "active" || q2.status === "needs_review");
+    let pool = this.listQuestions(spaceId, { limit: 1e5 }).items.filter((q2) => q2.status === "active" || q2.status === "needs_review").filter((q2) => q2.answerSource !== "ai_conflict" && q2.answerStatus !== "conflict" && q2.answerSource !== "missing");
+    if (config.questionOrigin === "original") {
+      pool = pool.filter((q2) => !q2.aiGenerated && q2.source?.kind !== "ai");
+    } else if (config.questionOrigin === "ai") {
+      pool = pool.filter((q2) => q2.aiGenerated || q2.source?.kind === "ai");
+    }
     if (config.mode === "basic") pool = pool.filter((q2) => q2.autoGradable);
     if (config.subject) {
       const subject = config.subject.trim();
@@ -85459,14 +85715,39 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       }
       return a2;
     };
-    if (config.typeCounts && typeof config.typeCounts === "object") {
+    if (config.typeCounts !== void 0 && config.typeCounts !== null) {
+      if (typeof config.typeCounts !== "object" || Array.isArray(config.typeCounts)) {
+        throw new LearnError("BAD_REQUEST", "\u9898\u578B\u6570\u91CF\u914D\u7F6E\u683C\u5F0F\u65E0\u6548\u3002");
+      }
+      let total = 0;
+      for (const [key, raw] of Object.entries(config.typeCounts)) {
+        if (!QUESTION_TYPE_ORDER.includes(key)) {
+          throw new LearnError("BAD_REQUEST", `\u672A\u77E5\u9898\u578B\uFF1A${key}`);
+        }
+        if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > 20) {
+          throw new LearnError("BAD_REQUEST", `\u9898\u578B ${key} \u7684\u6570\u91CF\u5FC5\u987B\u662F 0\u201320 \u7684\u6574\u6570\u3002`);
+        }
+        total += raw;
+      }
+      if (total < 1) throw new LearnError("BAD_REQUEST", "\u8BF7\u81F3\u5C11\u4E3A\u4E00\u4E2A\u9898\u578B\u9009\u62E9\u6570\u91CF\u3002");
+      if (total > 60) throw new LearnError("BAD_REQUEST", "\u603B\u9898\u91CF\u4E0D\u80FD\u8D85\u8FC7 60 \u9053\u3002");
       const chosen = [];
+      const chosenWrongIds = /* @__PURE__ */ new Set();
       for (const type of QUESTION_TYPE_ORDER) {
         const quota = Math.max(0, Math.min(30, Math.trunc(Number(config.typeCounts[type]) || 0)));
         if (quota <= 0) continue;
         const typePool = pool.filter((q2) => q2.type === type && !excluded.has(q2.id));
         const ordered = config.wrongFirst ? [...shuffle2(typePool.filter((q2) => q2.stats?.wrong.unresolved)), ...shuffle2(typePool.filter((q2) => !q2.stats?.wrong.unresolved))] : shuffle2(typePool);
-        chosen.push(...ordered.slice(0, quota));
+        const typeChosen = ordered.slice(0, quota);
+        chosen.push(...typeChosen);
+        if (config.wrongFirst) {
+          for (const q2 of typeChosen) if (q2.stats?.wrong.unresolved) chosenWrongIds.add(q2.id);
+        }
+      }
+      if (config.wrongFirst) {
+        const wrong = chosen.filter((q2) => chosenWrongIds.has(q2.id));
+        const rest2 = chosen.filter((q2) => !chosenWrongIds.has(q2.id));
+        return [...shuffle2(wrong), ...shuffle2(rest2)].slice(0, count);
       }
       return chosen.slice(0, count);
     }
@@ -85564,7 +85845,11 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     if (row.submitted_at) quiz.submittedAt = row.submitted_at;
     if (row.graded_at) quiz.gradedAt = row.graded_at;
     if (questions) quiz.questions = questions;
-    if (row.status === "active") quiz.answers = json(row.draft_answers, {});
+    if (row.status === "active") {
+      quiz.answers = json(row.draft_answers, {});
+      const draftMeta = json(row.draft_meta, {});
+      if (isRecord(draftMeta) && Object.keys(draftMeta).length > 0) quiz.draftMeta = draftMeta;
+    }
     return quiz;
   }
   loadQuizItems(quizId) {
@@ -85588,15 +85873,20 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
   quizResults(spaceId, quizId, items) {
     const attempts = this.all("SELECT * FROM attempts WHERE quiz_id=? ORDER BY created_at ASC", quizId).map((r2) => this.attemptFromRow(r2));
     const byItem = /* @__PURE__ */ new Map();
-    const byQuestion = /* @__PURE__ */ new Map();
     for (const a2 of attempts) {
       if (a2.quizItemId) byItem.set(a2.quizItemId, a2);
-      byQuestion.set(a2.questionId, a2);
     }
+    const currentQuestions = new Map(this.all(
+      "SELECT id, answer_source, answer_status FROM questions WHERE space_id=?",
+      spaceId
+    ).map((row) => [String(row.id), row]));
     return items.map((it2) => {
-      const a2 = byItem.get(it2.id) ?? byQuestion.get(it2.question_id);
+      const current = currentQuestions.get(String(it2.question_id));
+      const blocked = !current || quizQuestionBlocked(current.answer_source, current.answer_status);
+      const a2 = blocked ? void 0 : byItem.get(it2.id);
       const answer = a2?.answer ?? {};
       return {
+        itemId: String(it2.id),
         questionId: it2.question_id,
         order: Number(it2.position),
         content: it2.content,
@@ -85608,8 +85898,8 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         explanation: it2.explanation,
         correct: a2?.correct ?? false,
         score: a2?.score ?? 0,
-        gradedBy: a2?.gradedBy ?? "pending",
-        feedback: a2?.feedback ?? "",
+        gradedBy: a2?.gradedBy ?? "unanswered",
+        feedback: a2?.feedback ?? (blocked ? "\u9898\u76EE\u72B6\u6001\u5DF2\u53D8\u5316\uFF0C\u672A\u5224\u5206" : "\u672A\u4F5C\u7B54"),
         errorTags: a2?.errorTags ?? [],
         knowledgeNodeIds: json(it2.knowledge_node_ids, []),
         aiGenerated: bool(it2.ai_generated),
@@ -85618,14 +85908,15 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     });
   }
   makeReport(spaceId, quizRow, items, before2, after2, results) {
-    const graded = results.filter((r2) => r2.gradedBy !== "pending");
+    const unansweredCount = results.filter((r2) => r2.gradedBy === "unanswered").length;
+    const graded = results.filter((r2) => r2.gradedBy !== "pending" && r2.gradedBy !== "unanswered");
     const correctCount = graded.filter((r2) => r2.score >= 0.5).length;
     const wrongCount = graded.filter((r2) => r2.score < 0.5).length;
-    const pendingCount = results.length - graded.length;
+    const pendingCount = results.filter((r2) => r2.gradedBy === "pending").length;
     const accuracy = graded.length > 0 ? correctCount / graded.length : 0;
     const byK = /* @__PURE__ */ new Map();
     for (const r2 of results) {
-      if (r2.gradedBy === "pending") continue;
+      if (r2.gradedBy === "pending" || r2.gradedBy === "unanswered") continue;
       for (const nodeId of r2.knowledgeNodeIds) {
         const node = after2.nodes.find((n2) => n2.id === nodeId);
         if (!node || node.kind !== "concept") continue;
@@ -85655,6 +85946,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     const errorTags = [...tagCounts.entries()].map(([tag, count]) => ({ tag, count })).sort((a2, b2) => b2.count - a2.count);
     let headline = "\u8FD9\u4E00\u8F6E\u505A\u5B8C\u4E86\uFF0C\u5148\u770B\u4E00\u773C\u9519\u5728\u54EA\u3002";
     if (pendingCount > 0) headline = `\u5DF2\u4EA4\u5377\uFF0C\u8FD8\u6709 ${pendingCount} \u9053\u9898\u7B49\u5F85 AI \u6279\u6539\u3002`;
+    else if (unansweredCount > 0) headline = `\u8FD8\u6709 ${unansweredCount} \u9053\u9898\u672A\u4F5C\u7B54\uFF0C\u6210\u7EE9\u6309\u5DF2\u4F5C\u7B54\u9898\u76EE\u7EDF\u8BA1\u3002`;
     else if (accuracy >= 0.8) headline = "\u72B6\u6001\u5F88\u7A33\uFF0C\u6311\u4E00\u7EC4\u53D8\u5F0F\u628A\u624B\u611F\u56FA\u5316\u4E0B\u6765\u3002";
     else if (wrongCount > 0 && wrongCount <= 2) headline = "\u53EA\u5DEE\u4E00\u4E24\u4E2A\u7EC6\u8282\uFF0C\u5148\u628A\u8FD9\u4E24\u9053\u9519\u9898\u5F04\u6E05\u695A\u3002";
     else if (wrongCount > 2) headline = "\u9519\u9898\u5DF2\u7ECF\u66FF\u4F60\u6536\u597D\uFF0C\u4ECA\u5929\u5148\u8865\u6700\u8584\u7684\u4E00\u5904\u3002";
@@ -85666,6 +85958,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       correctCount,
       wrongCount,
       pendingCount,
+      unansweredCount,
       durationMs: Math.max(0, (quizRow.submitted_at ? Date.parse(quizRow.submitted_at) : Date.now()) - Date.parse(quizRow.started_at)),
       byKnowledge: [...byK.values()].sort((a2, b2) => a2.rate - b2.rate),
       masteryDelta,
@@ -85674,12 +85967,13 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       nextAction
     };
   }
-  saveQuizDraft(spaceId, quizId, answers) {
+  saveQuizDraft(spaceId, quizId, answers, meta) {
     const row = this.one("SELECT * FROM quizzes WHERE id=? AND space_id=?", quizId, spaceId);
     if (!row) throw new LearnError("QUIZ_NOT_FOUND", "\u6D4B\u9A8C\u4E0D\u5B58\u5728\u3002");
     if (row.status !== "active") return this.getQuiz(spaceId, quizId, { expire: false });
     if (Date.now() > Date.parse(row.deadline_at) + QUIZ_GRACE_MS) return this.getQuiz(spaceId, quizId);
-    this.run("UPDATE quizzes SET draft_answers=?, updated_at=? WHERE id=?", JSON.stringify(answers ?? {}), nowIso(), quizId);
+    const draftMeta = meta === void 0 ? row.draft_meta : JSON.stringify(normalizeQuizDraftMeta(meta));
+    this.run("UPDATE quizzes SET draft_answers=?, draft_meta=?, updated_at=? WHERE id=?", JSON.stringify(answers ?? {}), draftMeta, nowIso(), quizId);
     return this.getQuiz(spaceId, quizId, { expire: false });
   }
   getQuiz(spaceId, quizId, opts = {}) {
@@ -85700,14 +85994,21 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     if (row.submitted_at) quiz.durationMs = Math.max(0, Date.parse(row.submitted_at) - Date.parse(row.started_at));
     return quiz;
   }
-  submitQuiz(spaceId, quizId, submission) {
+  submitQuiz(spaceId, quizId, submission, opts = {}) {
     let row = this.one("SELECT * FROM quizzes WHERE id=? AND space_id=?", quizId, spaceId);
     if (!row) throw new LearnError("QUIZ_NOT_FOUND", "\u6D4B\u9A8C\u4E0D\u5B58\u5728\u3002");
     if (row.status !== "active") return this.getQuiz(spaceId, quizId, { expire: false });
     const items = this.loadQuizItems(quizId);
-    const late = Date.now() > Date.parse(row.deadline_at) + QUIZ_GRACE_MS;
+    const evaluationNow = opts.nowMs ?? Date.now();
+    const late = evaluationNow > Date.parse(row.deadline_at) + QUIZ_GRACE_MS;
     const effectiveAnswers = late ? json(row.draft_answers, {}) : submission.answers ?? {};
-    const meta = late ? { answers: effectiveAnswers } : submission;
+    const draftMeta = json(row.draft_meta, {});
+    const meta = late ? { ...draftMeta, answers: effectiveAnswers } : {
+      ...submission,
+      confidence: { ...draftMeta.confidence ?? {}, ...submission.confidence ?? {} },
+      hintsUsed: { ...draftMeta.hintsUsed ?? {}, ...submission.hintsUsed ?? {} },
+      durationMs: { ...draftMeta.durationMs ?? {}, ...submission.durationMs ?? {} }
+    };
     const before2 = this.masterySnapshot(spaceId);
     const now = nowIso();
     let pendingCount = 0;
@@ -85715,7 +86016,10 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     this.tx(() => {
       for (const it2 of items) {
         const qid = it2.question_id;
+        const current = this.one("SELECT answer_source, answer_status FROM questions WHERE id=? AND space_id=?", qid, spaceId);
+        if (!current || quizQuestionBlocked(current.answer_source, current.answer_status)) continue;
         const answer = effectiveAnswers?.[qid] ?? {};
+        if (!hasAttemptAnswer(answer)) continue;
         const itemQ = {
           type: it2.type,
           options: json(it2.options, []),
@@ -85756,10 +86060,11 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         );
       }
       const status = pendingCount > 0 ? "submitted" : "graded";
+      const submittedAt = late ? row.deadline_at : now;
       this.run(
-        `UPDATE quizzes SET status=?, submitted_at=?, graded_at=?, score=?, total=?, draft_answers='{}', updated_at=? WHERE id=?`,
+        `UPDATE quizzes SET status=?, submitted_at=?, graded_at=?, score=?, total=?, draft_answers='{}', draft_meta='{}', updated_at=? WHERE id=?`,
         status,
-        now,
+        submittedAt,
         pendingCount > 0 ? null : now,
         Math.round(score * 100) / 100,
         items.length,
@@ -85770,13 +86075,15 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     this.rebuildQuizReport(spaceId, quizId, before2);
     return this.getQuiz(spaceId, quizId, { expire: false });
   }
-  rebuildQuizReport(spaceId, quizId, beforeOverride) {
+  rebuildQuizReport(spaceId, quizId, beforeOverride, opts = {}) {
     const row = this.one("SELECT * FROM quizzes WHERE id=? AND space_id=?", quizId, spaceId);
     if (!row) return;
     const items = this.loadQuizItems(quizId);
     const results = this.quizResults(spaceId, quizId, items);
     const attempts = this.allAttempts(spaceId);
     const quizAttempts = this.all("SELECT * FROM attempts WHERE quiz_id=?", quizId).map((r2) => this.attemptFromRow(r2));
+    const previousReportRow = this.one("SELECT report FROM quiz_reports WHERE quiz_id=?", quizId);
+    const previousAnalysis = !opts.invalidateAnalysis && previousReportRow ? json(previousReportRow.report, null)?.aiAnalysis : void 0;
     let before2 = beforeOverride;
     if (!before2) {
       const snap = this.masterySnapshot(spaceId);
@@ -85788,6 +86095,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     }
     const after2 = this.masterySnapshot(spaceId);
     const report = this.makeReport(spaceId, row, items, before2, after2, results);
+    if (previousAnalysis) report.aiAnalysis = previousAnalysis;
     const now = nowIso();
     this.run(
       `INSERT INTO quiz_reports(quiz_id, report, created_at, updated_at) VALUES(?, ?, ?, ?)
@@ -85798,7 +86106,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       now
     );
     const pendingCount = results.filter((r2) => r2.gradedBy === "pending").length;
-    const status = pendingCount > 0 ? "submitted" : "graded";
+    const status = pendingCount > 0 ? "submitted" : report.aiAnalysis ? "analyzed" : "graded";
     const score = Math.round(results.reduce((s2, r2) => s2 + (r2.gradedBy === "pending" ? 0 : r2.score), 0) * 100) / 100;
     this.run(
       "UPDATE quizzes SET score=?, total=?, status=?, graded_at=?, updated_at=? WHERE id=?",
@@ -85810,6 +86118,24 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       quizId
     );
     void attempts;
+  }
+  /** Drop legacy pending attempts whose source question has since become unanswerable. */
+  dropIneligiblePendingQuizAttempts(spaceId, quizId) {
+    const rows = this.all(
+      `SELECT a.id FROM attempts a
+       JOIN quiz_items qi ON qi.id=a.quiz_item_id AND qi.quiz_id=a.quiz_id
+       LEFT JOIN questions q ON q.id=qi.question_id AND q.space_id=a.space_id
+       WHERE a.space_id=? AND a.quiz_id=? AND a.graded_by='pending'
+         AND (q.id IS NULL OR q.answer_source IN ('missing','ai_conflict') OR q.answer_status='conflict')`,
+      spaceId,
+      quizId
+    );
+    if (rows.length === 0) return 0;
+    this.tx(() => {
+      for (const row of rows) this.run("DELETE FROM attempts WHERE id=? AND space_id=?", row.id, spaceId);
+    });
+    this.rebuildQuizReport(spaceId, quizId);
+    return rows.length;
   }
   applyAiGrades(spaceId, quizId, grades) {
     const rows = this.all("SELECT * FROM attempts WHERE quiz_id=? AND graded_by='pending'", quizId);
@@ -85832,9 +86158,28 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     this.rebuildQuizReport(spaceId, quizId);
     return this.getQuiz(spaceId, quizId, { expire: false });
   }
+  countQuizzes(spaceId) {
+    this.getSpace(spaceId);
+    const activeTag = this.getActiveTag();
+    const row = activeTag ? this.one(
+      `SELECT COUNT(*) AS n FROM quizzes
+           WHERE space_id=? AND CASE WHEN json_valid(config)=1 THEN json_extract(config, '$.tag') END = ?`,
+      spaceId,
+      activeTag
+    ) : this.one("SELECT COUNT(*) AS n FROM quizzes WHERE space_id=?", spaceId);
+    return Number(row?.n ?? 0);
+  }
   listQuizzes(spaceId, limit = 20) {
     this.getSpace(spaceId);
-    let rows = this.all("SELECT * FROM quizzes WHERE space_id=? ORDER BY created_at DESC LIMIT ?", spaceId, clamp(limit, 1, 100));
+    const activeTag = this.getActiveTag();
+    const tagClause = activeTag ? " AND CASE WHEN json_valid(config)=1 THEN json_extract(config, '$.tag') END = ?" : "";
+    const params = activeTag ? [spaceId, activeTag] : [spaceId];
+    const selectRows = () => this.all(
+      `SELECT * FROM quizzes WHERE space_id=?${tagClause} ORDER BY created_at DESC LIMIT ?`,
+      ...params,
+      clamp(limit, 1, 100)
+    );
+    let rows = selectRows();
     let finalized = false;
     for (const r2 of rows) {
       if (r2.status === "active" && Date.now() > Date.parse(r2.deadline_at) + QUIZ_GRACE_MS) {
@@ -85842,10 +86187,8 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         finalized = true;
       }
     }
-    if (finalized) rows = this.all("SELECT * FROM quizzes WHERE space_id=? ORDER BY created_at DESC LIMIT ?", spaceId, clamp(limit, 1, 100));
-    let quizzes = rows.map((r2) => this.quizFromRow(r2));
-    const activeTag = this.getActiveTag();
-    if (activeTag) quizzes = quizzes.filter((q2) => q2.config?.tag === activeTag);
+    if (finalized) rows = selectRows();
+    const quizzes = rows.map((r2) => this.quizFromRow(r2));
     return quizzes.slice(0, limit);
   }
   listAttemptsByQuiz(spaceId, quizId) {
@@ -85857,7 +86200,11 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     const report = json(row.report, null);
     if (!report) throw new LearnError("QUIZ_REPORT_INVALID", "\u6D4B\u9A8C\u62A5\u544A\u635F\u574F\u3002");
     report.aiAnalysis = analysis;
-    this.run("UPDATE quiz_reports SET report=?, updated_at=? WHERE quiz_id=?", JSON.stringify(report), nowIso(), quizId);
+    const now = nowIso();
+    this.tx(() => {
+      this.run("UPDATE quiz_reports SET report=?, updated_at=? WHERE quiz_id=?", JSON.stringify(report), now, quizId);
+      this.run("UPDATE quizzes SET status='analyzed', updated_at=? WHERE id=? AND space_id=?", now, quizId, spaceId);
+    });
     return this.getQuiz(spaceId, quizId, { expire: false });
   }
   saveFileRecord(input) {
@@ -85882,6 +86229,20 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     return { id: r2.id, spaceId: r2.space_id ?? void 0, name: r2.name, mime: r2.mime, size: Number(r2.size), path: r2.path, kind: r2.kind, createdAt: r2.created_at };
   }
   // ── today / report ────────────────────────────────────────────────────────
+  /** Finalize every active quiz past its deadline + grace window. Returns how many were submitted. */
+  sweepExpiredQuizzes(nowMs = Date.now()) {
+    const rows = this.all("SELECT id, space_id, deadline_at, draft_answers FROM quizzes WHERE status='active'");
+    let swept = 0;
+    for (const row of rows) {
+      if (nowMs <= Date.parse(row.deadline_at) + QUIZ_GRACE_MS) continue;
+      try {
+        this.submitQuiz(row.space_id, row.id, { answers: json(row.draft_answers, {}), autoSubmit: true }, { nowMs });
+        swept += 1;
+      } catch {
+      }
+    }
+    return swept;
+  }
   /** Finalize expired active quizzes before taking any snapshot used by Today/Report. */
   expireDueQuizzes(spaceId) {
     const rows = this.all("SELECT id, deadline_at FROM quizzes WHERE space_id=? AND status='active'", spaceId);
@@ -85894,6 +86255,13 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       }
     }
   }
+  quizAvailabilityCounts(spaceId) {
+    const usable = this.listQuestions(spaceId, { limit: 1e5 }).items.filter((q2) => (q2.status === "active" || q2.status === "needs_review") && q2.answerSource !== "missing" && q2.answerSource !== "ai_conflict" && q2.answerStatus !== "conflict");
+    return {
+      quizBasicAvailable: usable.filter((q2) => q2.autoGradable).length,
+      quizSmartAvailable: usable.length
+    };
+  }
   getToday(spaceId) {
     const space = this.getSpace(spaceId);
     const settings = this.getSettings();
@@ -85902,10 +86270,25 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     const activeQuestions = snap.questions.filter((q2) => q2.status !== "archived");
     const concepts = snap.nodes.filter((n2) => n2.kind === "concept" && n2.status === "confirmed");
     const withMastery = concepts.map((n2) => ({ node: n2, m: snap.views[n2.id] })).filter((x3) => x3.m);
-    const due = withMastery.filter((x3) => x3.m.evidenceCount > 0 && (x3.m.redFlag || x3.m.value < 80)).sort((a2, b2) => {
+    const nowMs = Date.now();
+    const dueCandidates = withMastery.filter((x3) => x3.m.evidenceCount > 0).map((x3) => {
+      const intervalDays = reviewIntervalDays(x3.m.value, settings.halfLifeDays);
+      const lastMs = x3.m.lastEvidenceAt ? Date.parse(x3.m.lastEvidenceAt) : Number.NaN;
+      const overdueMs = Number.isFinite(lastMs) ? nowMs - lastMs : Number.POSITIVE_INFINITY;
+      const due2 = x3.m.redFlag || overdueMs >= intervalDays * DAY_MS;
+      return {
+        ...x3,
+        intervalDays,
+        urgency: x3.m.redFlag ? Number.POSITIVE_INFINITY : overdueMs / (intervalDays * DAY_MS),
+        due: due2
+      };
+    }).filter((x3) => x3.due).sort((a2, b2) => {
       if (a2.m.redFlag !== b2.m.redFlag) return a2.m.redFlag ? -1 : 1;
+      if (a2.urgency !== b2.urgency) return b2.urgency - a2.urgency;
       return a2.m.value - b2.m.value || (a2.m.lastEvidenceAt ?? "").localeCompare(b2.m.lastEvidenceAt ?? "");
-    }).slice(0, clamp(settings.dailyReviewLimit, 3, 30)).map((x3) => ({
+    });
+    const dueTotal = dueCandidates.length;
+    const due = dueCandidates.slice(0, clamp(settings.dailyReviewLimit, 3, 60)).map((x3) => ({
       nodeId: x3.node.id,
       title: x3.node.title,
       value: x3.m.value,
@@ -85913,7 +86296,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       reason: x3.m.redFlag ? `\u8FD8\u6709 ${x3.m.wrongCount} \u9053\u9519\u9898\u672A\u6E05` : x3.m.value < 62 ? "\u638C\u63E1\u5EA6\u504F\u4F4E\uFF0C\u9700\u8981\u518D\u6B21\u56DE\u5FC6" : "\u95F4\u9694\u590D\u4E60\u5230\u671F"
     }));
     const weakNodes = withMastery.filter((x3) => x3.m.evidenceCount > 0 && (x3.m.redFlag || x3.m.value < 62)).sort((a2, b2) => a2.m.value - b2.m.value).slice(0, 5).map((x3) => ({ nodeId: x3.node.id, title: x3.node.title, value: x3.m.value, band: x3.m.band }));
-    const wrongList = this.listQuestions(spaceId, { view: "wrong", sort: "wrong", limit: 8 });
+    const wrongList = this.listQuestions(spaceId, { view: "wrong", sort: "wrong", limit: 8, includeArchived: true });
     const wrongQuestions = wrongList.items.map((q2) => ({ question: q2, wrong: q2.stats.wrong }));
     const recentQuizzes = this.listQuizzes(spaceId, 5).map((q2) => ({
       id: q2.id,
@@ -85926,16 +86309,17 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     }));
     const graded = snap.attempts.filter((a2) => a2.gradedBy !== "pending");
     const mastered = withMastery.filter((x3) => x3.m.band === "green").length;
-    const avgMastery = withMastery.length ? withMastery.reduce((s2, x3) => s2 + x3.m.value, 0) / withMastery.length : 0;
+    const evaluatedMastery = withMastery.filter((x3) => x3.m.evidenceCount > 0);
+    const avgMastery = evaluatedMastery.length ? evaluatedMastery.reduce((s2, x3) => s2 + x3.m.value, 0) / evaluatedMastery.length : null;
     const sessionIds = /* @__PURE__ */ new Set();
     for (const n2 of snap.nodes) for (const sid of n2.sessionIds) sessionIds.add(sid);
     for (const q2 of snap.questions) if (q2.source.sessionId) sessionIds.add(q2.source.sessionId);
     const stats = {
       questions: activeQuestions.length,
-      wrong: this.listQuestions(spaceId, { view: "wrong", limit: 1 }).total,
+      wrong: Object.values(snap.wrongStates).filter((state) => state.unresolved).length,
       nodes: concepts.length,
       mastered,
-      avgMastery: Math.round(avgMastery * 10) / 10,
+      avgMastery: avgMastery === null ? null : Math.round(avgMastery * 10) / 10,
       attempts: graded.length,
       correct: graded.filter((a2) => a2.score >= 0.5).length,
       sessions: sessionIds.size
@@ -85952,18 +86336,33 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     } else {
       plan = { label: "\u548C AI \u5BFC\u5E08\u804A\u5341\u5206\u949F", detail: "\u628A\u6700\u8FD1\u5361\u4F4F\u7684\u5185\u5BB9\u8BB2\u51FA\u6765\uFF0C\u6216\u8005\u8BF7\u5BFC\u5E08\u8003\u4F60\u4E00\u9053\u3002", action: "chat" };
     }
-    const headline = stats.attempts === 0 ? `${space.name}\uFF0C\u4ECE\u7B2C\u4E00\u5C0F\u6B65\u5F00\u59CB\u3002` : due.length > 0 ? "\u4ECA\u5929\u5148\u628A\u5230\u671F\u7684\u56DE\u5FC6\u505A\u5B8C\u3002" : stats.wrong > 0 ? "\u9519\u9898\u8FD8\u5728\u8FD9\u91CC\uFF0C\u4ECA\u5929\u6311\u4E00\u9053\u5F04\u61C2\u3002" : "\u72B6\u6001\u5728\u957F\uFF0C\u4ECA\u5929\u5F80\u524D\u5B66\u4E00\u5C0F\u6B65\u3002";
-    return { spaceId, headline, due, weakNodes, wrongQuestions, recentQuizzes, stats, plan };
+    const headline = stats.attempts === 0 ? `${space.name}\uFF0C\u4ECE\u7B2C\u4E00\u5C0F\u6B65\u5F00\u59CB\u3002` : stats.wrong > 0 ? "\u9519\u9898\u8FD8\u5728\u8FD9\u91CC\uFF0C\u4ECA\u5929\u6311\u4E00\u9053\u5F04\u61C2\u3002" : due.length > 0 ? "\u4ECA\u5929\u5148\u628A\u5230\u671F\u7684\u56DE\u5FC6\u505A\u5B8C\u3002" : "\u72B6\u6001\u5728\u957F\uFF0C\u4ECA\u5929\u5F80\u524D\u5B66\u4E00\u5C0F\u6B65\u3002";
+    const quizAvailability = this.quizAvailabilityCounts(spaceId);
+    return {
+      spaceId,
+      headline,
+      dueTotal,
+      due,
+      weakNodes,
+      wrongQuestions,
+      recentQuizzes,
+      stats,
+      plan,
+      quizBasicAvailable: quizAvailability.quizBasicAvailable,
+      quizSmartAvailable: quizAvailability.quizSmartAvailable
+    };
   }
   getReport(spaceId) {
     this.getSpace(spaceId);
     this.expireDueQuizzes(spaceId);
     const snap = this.masterySnapshot(spaceId);
+    const activeQuestions = snap.questions.filter((q2) => q2.status !== "archived");
     const attempts = snap.attempts.filter((a2) => a2.gradedBy !== "pending").sort((a2, b2) => a2.createdAt.localeCompare(b2.createdAt));
     const totalAttempts = attempts.length;
     const accuracy = totalAttempts ? attempts.filter((a2) => a2.score >= 0.5).length / totalAttempts : 0;
-    const independent = attempts.filter((a2) => a2.hintsUsed === 0 && a2.context !== "import");
-    const independentAccuracy = independent.length ? independent.filter((a2) => a2.score >= 0.5).length / independent.length : 0;
+    const independent = attempts.filter((a2) => a2.hintsUsed === 0);
+    const independentCount = independent.length;
+    const independentAccuracy = independentCount ? independent.filter((a2) => a2.score >= 0.5).length / independentCount : null;
     const byQ = /* @__PURE__ */ new Map();
     for (const a2 of attempts) {
       const arr = byQ.get(a2.questionId);
@@ -85996,11 +86395,13 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         accuracy: list.length ? Math.round(list.filter((a2) => a2.score >= 0.5).length / list.length * 1e3) / 1e3 : 0
       });
     }
-    const concepts = snap.nodes.filter((n2) => n2.kind === "concept");
+    const concepts = snap.nodes.filter((n2) => n2.kind === "concept" && n2.status === "confirmed");
     const dist = { none: 0, red: 0, orange: 0, lime: 0, green: 0 };
     for (const n2 of concepts) dist[snap.views[n2.id]?.band ?? "none"] += 1;
     const withM = concepts.map((n2) => ({ node: n2, m: snap.views[n2.id] })).filter((x3) => x3.m && x3.m.evidenceCount > 0).sort((a2, b2) => a2.m.value - b2.m.value);
     const radar = withM.slice(0, 10).map((x3) => ({ nodeId: x3.node.id, title: x3.node.title, value: x3.m.value, band: x3.m.band }));
+    const strongestNode = withM[withM.length - 1];
+    const strongest = strongestNode ? { nodeId: strongestNode.node.id, title: strongestNode.node.title, value: strongestNode.m.value, band: strongestNode.m.band } : null;
     const tagCounts = /* @__PURE__ */ new Map();
     for (const a2 of attempts) for (const t5 of a2.errorTags) tagCounts.set(t5, (tagCounts.get(t5) ?? 0) + 1);
     const errorTags = [...tagCounts.entries()].map(([tag, count]) => ({ tag, count })).sort((a2, b2) => b2.count - a2.count);
@@ -86009,13 +86410,17 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       spaceId,
       masteryDistribution: ["none", "red", "orange", "lime", "green"].map((band) => ({ band, count: dist[band] ?? 0 })),
       radar,
+      strongest,
+      activeQuestionCount: activeQuestions.length,
       trend,
       errorTags,
       totalAttempts,
+      ...this.quizAvailabilityCounts(spaceId),
       accuracy: Math.round(accuracy * 1e3) / 1e3,
-      independentAccuracy: Math.round(independentAccuracy * 1e3) / 1e3,
+      independentAccuracy: independentAccuracy === null ? null : Math.round(independentAccuracy * 1e3) / 1e3,
+      independentCount,
       retention: retention === null ? null : Math.round(retention * 1e3) / 1e3,
-      quizCount: this.listQuizzes(spaceId, 1e3).length,
+      quizCount: this.countQuizzes(spaceId),
       studyDays,
       generatedAt: nowIso()
     };
@@ -86861,6 +87266,20 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       undone: bool(r2.undone)
     }));
   }
+  findOrganizeAudit(spaceId, dedupeKey) {
+    const key = String(dedupeKey ?? "").trim();
+    if (!key) return void 0;
+    const r2 = this.one(
+      `SELECT id, at, summary, diff FROM audit
+       WHERE space_id=? AND kind='ai.organize' AND undone=0
+         AND json_valid(diff)=1 AND json_extract(diff, '$.dedupeKey')=?
+       ORDER BY at DESC LIMIT 1`,
+      spaceId,
+      key
+    );
+    if (!r2) return void 0;
+    return { id: r2.id, at: r2.at, summary: r2.summary, diff: json(r2.diff, {}) };
+  }
   createAiJob(input) {
     const id = `job_${randomUUID()}`;
     const now = nowIso();
@@ -87521,6 +87940,19 @@ var TURN_INPUT_MAX_CHARS = 12500;
 var TURN_MAX_TOKENS = 8e3;
 var TURN_SUMMARY_MAX_CHARS = 240;
 var TURN_CONTENT_MAX_CHARS = 1e3;
+function isRecognizedQuestionTypeValue(value) {
+  if (normalizeQuestionType(value) !== "short") return true;
+  const raw = String(value ?? "").toLowerCase();
+  return raw === "short" || raw === "\u7B80\u7B54" || raw === "\u7B80\u7B54\u9898";
+}
+function subjectKey(value) {
+  return value.trim().toLowerCase();
+}
+function matchesDifficultyBand(difficulty, band) {
+  if (band === "easy") return difficulty <= 2.5;
+  if (band === "medium") return difficulty > 2.5 && difficulty < 4;
+  return difficulty >= 4;
+}
 function isTruncationFinishKind(kind) {
   return typeof kind === "string" && TRUNCATION_FINISH_KINDS.has(kind.trim().toLowerCase());
 }
@@ -87919,6 +88351,7 @@ ${opts.schemaHint}`;
   normalizeVariant(raw, fallback, opts = {}) {
     if (!raw || typeof raw !== "object") return null;
     const allowIncomplete = opts.allowIncomplete === true;
+    if (opts.strictType === true && !isRecognizedQuestionTypeValue(raw.type)) return null;
     const content = String(raw.content ?? "").trim();
     if (!content) return null;
     const type = normalizeQuestionType(raw.type);
@@ -87993,13 +88426,15 @@ ${opts.schemaHint}`;
       answer: { ...answer, type },
       answerText: String(raw.answerText ?? "").trim(),
       explanation: String(raw.explanation ?? "").trim(),
-      subject: String(raw.subject ?? fallback.subject ?? "").trim(),
+      subject: String(raw.subject ?? "").trim() || String(fallback.subject ?? "").trim(),
       tags: normalizeTags(raw.tags ?? []).slice(0, 4),
       difficulty: Math.max(1, Math.min(5, Math.round(asNumber(raw.difficulty, 3)))),
       knowledgeTitles: normalizeTags(raw.knowledgeTitles ?? fallback.knowledgeTitles ?? []).slice(0, 3),
       aiGenerated: true,
-      parentQuestionId: fallback.parentQuestionId ?? (raw.parentQuestionId ? String(raw.parentQuestionId) : void 0),
+      parentQuestionId: fallback.parentQuestionId ? String(fallback.parentQuestionId).trim() || void 0 : void 0,
       source: { kind: "ai", note: "AI \u751F\u6210\u53D8\u5F0F" },
+      answerSource: "ai_generated",
+      answerStatus: "ready",
       status: incomplete ? "needs_review" : "active"
     };
   }
@@ -88017,20 +88452,28 @@ ${opts.schemaHint}`;
       }
     }
     const requested = planList.length > 0 ? planList.reduce((s2, p) => s2 + p.count, 0) : Math.max(1, Math.min(QUIZ_VARIANTS_MAX, Math.trunc(Number(input.need)) || 1));
-    const subject = input.config.subject || input.seeds[0]?.subject || "\u7EFC\u5408";
+    const targetSubject = String(input.subject ?? "").trim() || String(input.config.subject ?? "").trim();
+    const subject = targetSubject || String(input.seeds[0]?.subject ?? "").trim() || "\u7EFC\u5408";
+    const requestedDifficulty = input.difficulty ?? input.config.difficulty;
+    const targetDifficulty = requestedDifficulty === "easy" || requestedDifficulty === "medium" || requestedDifficulty === "hard" ? requestedDifficulty : void 0;
+    const difficultyConstraint = targetDifficulty === "easy" ? "easy\uFF08\u96BE\u5EA6 \u2264 2.5\uFF09" : targetDifficulty === "medium" ? "medium\uFF082.5 < \u96BE\u5EA6 < 4\uFF09" : targetDifficulty === "hard" ? "hard\uFF08\u96BE\u5EA6 \u2265 4\uFF09" : "";
+    const targetText = [
+      targetSubject ? `\u76EE\u6807\u79D1\u76EE\uFF1A${targetSubject}\uFF1B\u6240\u6709\u9898\u7684 subject \u5FC5\u987B\u4E0E\u76EE\u6807\u79D1\u76EE\u4E00\u81F4\uFF08\u5FFD\u7565\u9996\u5C3E\u7A7A\u683C\u4E0E\u5927\u5C0F\u5199\uFF09\u3002` : "",
+      targetDifficulty ? `\u76EE\u6807\u96BE\u5EA6\uFF1A${difficultyConstraint}\uFF1B\u6240\u6709\u9898\u7684 difficulty \u5FC5\u987B\u843D\u5165\u6B64\u533A\u95F4\u3002` : ""
+    ].filter(Boolean).join("\n");
     const seedText = input.seeds.slice(0, 6).map((s2, i3) => `\u9519\u9898${i3 + 1}\uFF1A${s2.content.slice(0, 600)}
 \u79D1\u76EE\uFF1A${s2.subject ?? subject}\uFF1B\u77E5\u8BC6\u70B9\uFF1A${(s2.knowledgeTitles ?? []).join("\u3001") || "\u672A\u6807\u6CE8"}`).join("\n---\n");
-    const system = "\u4F60\u662F DS Learn \u7684\u547D\u9898\u8001\u5E08\u3002\u8BF7\u56F4\u7ED5\u5B66\u751F\u6700\u8FD1\u7684\u9519\u9898\u4E0E\u8584\u5F31\u77E5\u8BC6\u70B9\uFF0C\u51FA\u65B0\u7684\u540C\u77E5\u8BC6\u70B9\u53D8\u5F0F\u9898\u3002\u9898\u76EE\u8981\u6E05\u6670\u3001\u7B54\u6848\u552F\u4E00\u3001\u96BE\u5EA6\u7565\u4F4E\u4E8E\u539F\u9898\u5230\u539F\u9898\u4E4B\u95F4\uFF0C\u7981\u6B62\u7167\u6284\u539F\u9898\uFF0C\u7981\u6B62\u6CC4\u6F0F\u7B54\u6848\u5230\u9898\u5E72\u3002\u6570\u5B66/\u516C\u5F0F\u7528 Markdown \u4E0E $LaTeX$ \u8868\u8FBE\u3002\u9898\u578B\u652F\u6301 single/multiple/true_false/fill/numeric/short/calculation/essay \u516B\u79CD\u3002\u672A\u6307\u5B9A\u9898\u578B\u65F6\u53EF\u4F18\u5148\u51FA\u53EF\u81EA\u52A8\u5224\u5206\u7684\u9898\uFF08single/numeric/fill\uFF09\uFF1B\u5355\u9009\u7ED9 4 \u4E2A\u9009\u9879\uFF0C\u591A\u9009\u81F3\u5C11 2 \u4E2A\u6B63\u786E\u9009\u9879\uFF1B\u7B80\u7B54/\u8BA1\u7B97/\u8BBA\u8FF0\u5FC5\u987B\u7ED9\u53C2\u8003\u7B54\u6848\u4E0E\u8BC4\u5206\u8981\u70B9\u3002";
+    const system = `\u4F60\u662F DS Learn \u7684\u547D\u9898\u8001\u5E08\u3002\u8BF7\u56F4\u7ED5\u5B66\u751F\u6700\u8FD1\u7684\u9519\u9898\u4E0E\u8584\u5F31\u77E5\u8BC6\u70B9\uFF0C\u51FA\u65B0\u7684\u540C\u77E5\u8BC6\u70B9\u53D8\u5F0F\u9898\u3002\u9898\u76EE\u8981\u6E05\u6670\u3001\u7B54\u6848\u552F\u4E00\uFF0C${targetDifficulty ? "\u96BE\u5EA6\u5FC5\u987B\u4E25\u683C\u7B26\u5408\u76EE\u6807\u96BE\u5EA6\uFF0C\u4E0D\u5F97\u5FFD\u7565\u96BE\u5EA6\u7EA6\u675F" : "\u96BE\u5EA6\u7565\u4F4E\u4E8E\u539F\u9898\u5230\u539F\u9898\u4E4B\u95F4"}\uFF0C\u7981\u6B62\u7167\u6284\u539F\u9898\uFF0C\u7981\u6B62\u6CC4\u6F0F\u7B54\u6848\u5230\u9898\u5E72\u3002${targetSubject ? `\u6240\u6709\u9898\u7684 subject \u5FC5\u987B\u4E3A\u300C${targetSubject}\u300D\uFF0C\u4E0D\u5F97\u6539\u6210\u5176\u4ED6\u79D1\u76EE\u3002` : ""}\u6570\u5B66/\u516C\u5F0F\u7528 Markdown \u4E0E $LaTeX$ \u8868\u8FBE\u3002\u9898\u578B\u652F\u6301 single/multiple/true_false/fill/numeric/short/calculation/essay \u516B\u79CD\u3002\u672A\u6307\u5B9A\u9898\u578B\u65F6\u53EF\u4F18\u5148\u51FA\u53EF\u81EA\u52A8\u5224\u5206\u7684\u9898\uFF08single/numeric/fill\uFF09\uFF1B\u5355\u9009\u7ED9 4 \u4E2A\u9009\u9879\uFF0C\u591A\u9009\u81F3\u5C11 2 \u4E2A\u6B63\u786E\u9009\u9879\uFF1B\u7B80\u7B54/\u8BA1\u7B97/\u8BBA\u8FF0\u5FC5\u987B\u7ED9\u53C2\u8003\u7B54\u6848\u4E0E\u8BC4\u5206\u8981\u70B9\u3002`;
     const schema = '{"questions":[{"content":"...","type":"single","options":[{"key":"A","text":"..."}],"answer":{"choice":"A"},"answerText":"A","explanation":"...","difficulty":3,"subject":"\u6570\u5B66","tags":["..."],"knowledgeTitles":["..."]}]}';
     const originalPlan = [...planList];
     const remainingByType = new Map(planList.map((p) => [p.type, p.count]));
     let remaining = requested;
     const variants = [];
-    const seenContents = /* @__PURE__ */ new Set();
     const warnings = [];
     const jobIds = [];
     let firstError;
-    const contentKey = (content) => content.replace(/\s+/g, " ").trim().toLowerCase();
+    const contentKey = (content) => fingerprint([content]);
+    const seenContents = new Set(input.seeds.map((seed) => contentKey(seed.content)));
     const maxBatches = Math.ceil(requested / QUIZ_VARIANTS_BATCH_MAX) + 3;
     for (let batchIndex = 0; batchIndex < maxBatches && remaining > 0; batchIndex++) {
       const batchPlan = [];
@@ -88053,7 +88496,8 @@ ${opts.schemaHint}`;
 
 \u4EE5\u4E0B\u9898\u76EE\u5DF2\u751F\u6210\uFF0C\u8BF7\u52FF\u91CD\u590D\uFF08\u53EA\u5217\u9898\u5E72\uFF09\uFF1A
 ${variants.slice(-24).map((q2, i3) => `${i3 + 1}. ${q2.content.replace(/\s+/g, " ").slice(0, 100)}`).join("\n")}` : "";
-      const inputText = `\u8BF7\u751F\u6210 ${batchNeed} \u9053\u65B0\u9898\uFF0C\u79D1\u76EE\uFF1A${subject}\u3002${planText}
+      const inputText = `\u8BF7\u751F\u6210 ${batchNeed} \u9053\u65B0\u9898\uFF0C\u79D1\u76EE\uFF1A${subject}\u3002${targetText ? `
+${targetText}` : ""}${planText}
 \u53C2\u8003\u9519\u9898\uFF1A
 ${seedText || "\uFF08\u6682\u65E0\u9519\u9898\uFF0C\u56F4\u7ED5\u8BE5\u79D1\u76EE\u6700\u8FD1\u5B66\u4E60\u5185\u5BB9\u51FA\u9898\uFF09"}
 
@@ -88074,8 +88518,14 @@ ${seedText || "\uFF08\u6682\u65E0\u9519\u9898\uFF0C\u56F4\u7ED5\u8BE5\u79D1\u76E
             const seenLocal = new Set(seenContents);
             const quota = new Map(batchPlan.map((p) => [p.type, p.count]));
             for (const raw of arr) {
-              const q2 = this.normalizeVariant(raw, { subject, knowledgeTitles: input.seeds[0]?.knowledgeTitles });
+              const q2 = this.normalizeVariant(raw, {
+                subject,
+                knowledgeTitles: input.seeds[0]?.knowledgeTitles,
+                parentQuestionId: input.seedParent
+              }, { strictType: true });
               if (!q2) continue;
+              if (targetSubject && subjectKey(q2.subject ?? "") !== subjectKey(targetSubject)) continue;
+              if (targetDifficulty && !matchesDifficultyBand(q2.difficulty ?? NaN, targetDifficulty)) continue;
               const qType = q2.type;
               if (!qType) continue;
               const key = contentKey(q2.content);
@@ -89323,7 +89773,7 @@ function chunkSourceText(text, targetChars = 2500, overlapChars = 250) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.12.0";
+var APP_VERSION = "0.13.0";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 var SUBJECTIVE_QUESTION_TYPES = ["short", "calculation", "essay"];
@@ -89473,8 +89923,10 @@ var LearnService = class {
   ctx;
   gradingTasks = /* @__PURE__ */ new Map();
   analyzingTasks = /* @__PURE__ */ new Map();
+  handoutTasks = /* @__PURE__ */ new Map();
   importJobHandles = /* @__PURE__ */ new Map();
   importEnrichmentHandles = /* @__PURE__ */ new Map();
+  sessionOrganizeTasks = /* @__PURE__ */ new Map();
   constructor(ctx, store, dataDir, bridge) {
     this.ctx = ctx;
     this.store = store;
@@ -89536,6 +89988,161 @@ var LearnService = class {
       tags: this.store.listAllTags(space.id)
     };
   }
+  sweepExpiredQuizzes(nowMs = Date.now()) {
+    return this.store.sweepExpiredQuizzes(nowMs);
+  }
+  async organizeSession(input) {
+    const spaceId = String(input?.spaceId ?? "").trim();
+    this.store.getSpace(spaceId);
+    const text = String(input?.text ?? "").trim();
+    if (!text) {
+      throw new LearnError("MISSING_SESSION_TEXT", "\u5F53\u524D\u6CA1\u6709\u53EF\u8BFB\u53D6\u7684\u5386\u53F2\u4F1A\u8BDD\u6587\u672C\uFF1B\u8BF7\u901A\u8FC7 text \u53C2\u6570\u63D0\u4F9B\u8981\u6574\u7406\u7684\u4F1A\u8BDD\u5185\u5BB9\u3002");
+    }
+    let turn;
+    if (input.turn !== void 0 && input.turn !== null) {
+      const parsedTurn = Number(input.turn);
+      if (!Number.isInteger(parsedTurn) || parsedTurn < 0) {
+        throw new LearnError("BAD_REQUEST", "turn \u5FC5\u987B\u662F\u975E\u8D1F\u6574\u6570\u3002");
+      }
+      turn = parsedTurn;
+    }
+    const rawSessionId = String(input.sessionId ?? "").trim().slice(0, 200);
+    const textHash = createHash("sha256").update(text).digest("hex").slice(0, 16);
+    const sessionId = rawSessionId || `manual_${textHash}`;
+    const sessionTitle = this.sessionTitleFor(spaceId, sessionId, input.sessionTitle);
+    const dedupeKey = rawSessionId && turn !== void 0 ? `space:${spaceId}:session:${rawSessionId}:turn:${turn}` : `space:${spaceId}:text:${sessionId}:${textHash}${turn !== void 0 ? `:turn:${turn}` : ""}`;
+    const running = this.sessionOrganizeTasks.get(dedupeKey);
+    if (running) return running;
+    let task;
+    task = (async () => {
+      const previous = this.store.findOrganizeAudit(spaceId, dedupeKey);
+      if (previous) {
+        return {
+          spaceId,
+          sessionId,
+          sessionTitle,
+          ...turn !== void 0 ? { turn } : {},
+          created: 0,
+          createdNodes: [],
+          skipped: true,
+          skippedReason: "already-organized",
+          auditId: previous.id
+        };
+      }
+      const result2 = await this.ai.analyzeTurn({
+        spaceId,
+        sessionId,
+        sessionTitle,
+        text,
+        ...turn !== void 0 ? { turn } : {}
+      });
+      const source = { kind: "session", sessionId, sessionTitle, ...turn !== void 0 ? { turn } : {} };
+      const allowedKinds = /* @__PURE__ */ new Set(["concept", "mistake", "technique", "formula", "pitfall", "example", "link", "other"]);
+      const outcome = this.store.withTransaction(() => {
+        const createdNodes = [];
+        for (const n2 of result2.data.nodes.slice(0, 4)) {
+          const kind = allowedKinds.has(n2.kind) ? n2.kind : "concept";
+          const existing = this.store.findNodeByTitle(spaceId, n2.title, kind);
+          if (existing) {
+            const sessions = [.../* @__PURE__ */ new Set([...existing.sessionIds, sessionId])];
+            if (sessions.length !== existing.sessionIds.length) this.store.updateNode(spaceId, existing.id, { sessionIds: sessions });
+            continue;
+          }
+          if (n2.parentTitle) {
+            const parentTitle = String(n2.parentTitle).trim();
+            const sameAsChild = parentTitle.toLowerCase() === String(n2.title).trim().toLowerCase();
+            if (parentTitle && !sameAsChild && !this.store.findNodeByTitle(spaceId, parentTitle, "concept")) {
+              try {
+                const parent = this.store.createNode({
+                  spaceId,
+                  kind: "concept",
+                  title: parentTitle,
+                  summary: "",
+                  contentMarkdown: "",
+                  source,
+                  sessionIds: [sessionId],
+                  aiGenerated: true,
+                  status: "pending",
+                  tags: []
+                });
+                createdNodes.push({ id: parent.id, title: parent.title, implicit: true });
+              } catch {
+              }
+            }
+          }
+          try {
+            const node = this.store.createNode({
+              spaceId,
+              kind,
+              title: n2.title,
+              summary: n2.summary,
+              contentMarkdown: n2.contentMarkdown,
+              source,
+              sessionIds: [sessionId],
+              aiGenerated: true,
+              status: "pending",
+              tags: []
+            });
+            createdNodes.push({ id: node.id, title: node.title, ...n2.parentTitle ? { parentTitle: n2.parentTitle } : {} });
+          } catch {
+          }
+        }
+        for (const c2 of createdNodes) {
+          if (!c2.parentTitle) continue;
+          const parent = this.store.findNodeByTitle(spaceId, c2.parentTitle, "concept");
+          if (parent && parent.id !== c2.id) {
+            try {
+              this.store.updateNode(spaceId, c2.id, { parentId: parent.id });
+            } catch {
+            }
+          }
+        }
+        for (const e3 of result2.data.edges.slice(0, 6)) {
+          const from = this.store.findNodeByTitle(spaceId, e3.fromTitle);
+          const to2 = this.store.findNodeByTitle(spaceId, e3.toTitle);
+          if (!from || !to2 || from.id === to2.id) continue;
+          try {
+            this.store.createEdge({ spaceId, from: from.id, to: to2.id, relation: e3.relation, aiGenerated: true, status: "pending" });
+          } catch {
+          }
+        }
+        const created = createdNodes.length;
+        const summary = created > 0 ? `AI \u4ECE\u4F1A\u8BDD\u6574\u7406\u4E86 ${created} \u4E2A\u5F85\u786E\u8BA4\u77E5\u8BC6\u70B9` : "AI \u6574\u7406\u4F1A\u8BDD\uFF1A\u6CA1\u6709\u65B0\u589E\u5F85\u786E\u8BA4\u77E5\u8BC6\u70B9";
+        const auditId = this.store.recordAudit(spaceId, "ai.organize", summary, {
+          sessionId,
+          sessionTitle,
+          turn,
+          source: input.source ?? "manual",
+          dedupeKey,
+          created,
+          nodes: createdNodes.map((n2) => n2.title),
+          implicitParents: createdNodes.filter((n2) => n2.implicit).map((n2) => n2.title)
+        }, "session", sessionId);
+        return { createdNodes, auditId };
+      });
+      return {
+        spaceId,
+        sessionId,
+        sessionTitle,
+        ...turn !== void 0 ? { turn } : {},
+        created: outcome.createdNodes.length,
+        createdNodes: outcome.createdNodes,
+        skipped: false,
+        auditId: outcome.auditId,
+        jobId: result2.jobId,
+        ...result2.warnings?.length ? { warnings: result2.warnings } : {}
+      };
+    })().finally(() => {
+      if (this.sessionOrganizeTasks.get(dedupeKey) === task) this.sessionOrganizeTasks.delete(dedupeKey);
+    });
+    this.sessionOrganizeTasks.set(dedupeKey, task);
+    return task;
+  }
+  sessionTitleFor(spaceId, sessionId, explicit) {
+    const given = String(explicit ?? "").trim();
+    if (given) return given.slice(0, 200);
+    return this.store.getSessionMeta(spaceId, sessionId)?.title?.trim().slice(0, 200) || "\u5B66\u4E60\u4F1A\u8BDD";
+  }
   getSpaceId(params) {
     const id = String(params?.spaceId ?? "");
     if (!id) throw new LearnError("MISSING_SPACE", "\u7F3A\u5C11\u5B66\u4E60\u533A\u3002");
@@ -89549,23 +90156,44 @@ var LearnService = class {
     }
   }
   async createQuiz(spaceId, config) {
-    let count = clamp(Math.trunc(Number(config.count) || 5), 1, 60);
+    const rawCount = config.count;
+    let count = 5;
+    if (rawCount !== void 0) {
+      if (typeof rawCount !== "number" || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 60) {
+        throw new LearnError("BAD_REQUEST", "\u9898\u76EE\u6570\u91CF count \u5FC5\u987B\u662F 1\u201360 \u7684\u6574\u6570\u3002");
+      }
+      count = rawCount;
+    }
     const timeLimitSec = clamp(Math.trunc(Number(config.timeLimitSec) || 0), 0, 7200);
     const activeTag = this.store.getActiveTag();
+    const rawOrigin = config.questionOrigin;
+    if (rawOrigin !== void 0 && rawOrigin !== null && rawOrigin !== "original" && rawOrigin !== "ai" && rawOrigin !== "mixed") {
+      throw new LearnError("BAD_REQUEST", "\u9898\u76EE\u6765\u6E90\u8303\u56F4\u65E0\u6548\uFF0C\u53EA\u80FD\u662F original\u3001ai \u6216 mixed\u3002");
+    }
+    const questionOrigin = rawOrigin === "original" ? "original" : rawOrigin === "ai" ? "ai" : "mixed";
     let typeCounts;
-    if (config.typeCounts && typeof config.typeCounts === "object") {
-      const cleaned = {};
-      for (const type of QUIZ_TYPES) {
-        const n2 = clamp(Math.trunc(Number(config.typeCounts[type]) || 0), 0, 20);
-        if (n2 > 0) cleaned[type] = n2;
+    if (config.typeCounts !== void 0 && config.typeCounts !== null) {
+      if (typeof config.typeCounts !== "object" || Array.isArray(config.typeCounts)) {
+        throw new LearnError("BAD_REQUEST", "\u9898\u578B\u6570\u91CF\u914D\u7F6E\u683C\u5F0F\u65E0\u6548\u3002");
       }
-      const total = Object.values(cleaned).reduce((s2, n2) => s2 + (n2 ?? 0), 0);
-      if (total < 1) throw new LearnError("EMPTY_QUIZ", "\u8BF7\u81F3\u5C11\u4E3A\u4E00\u4E2A\u9898\u578B\u9009\u62E9\u6570\u91CF\u3002");
-      if (total > 60) throw new LearnError("QUIZ_TOO_LARGE", "\u603B\u9898\u91CF\u4E0D\u80FD\u8D85\u8FC7 60 \u9053\u3002");
+      const cleaned = {};
+      let total = 0;
+      for (const [key, raw] of Object.entries(config.typeCounts)) {
+        if (!QUIZ_TYPES.includes(key)) {
+          throw new LearnError("BAD_REQUEST", `\u672A\u77E5\u9898\u578B\uFF1A${key}`);
+        }
+        if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > 20) {
+          throw new LearnError("BAD_REQUEST", `\u9898\u578B ${key} \u7684\u6570\u91CF\u5FC5\u987B\u662F 0\u201320 \u7684\u6574\u6570\u3002`);
+        }
+        if (raw > 0) cleaned[key] = raw;
+        total += raw;
+      }
+      if (total < 1) throw new LearnError("BAD_REQUEST", "\u8BF7\u81F3\u5C11\u4E3A\u4E00\u4E2A\u9898\u578B\u9009\u62E9\u6570\u91CF\u3002");
+      if (total > 60) throw new LearnError("BAD_REQUEST", "\u603B\u9898\u91CF\u4E0D\u80FD\u8D85\u8FC7 60 \u9053\u3002");
       typeCounts = cleaned;
       count = total;
     }
-    const full = { ...config, count, timeLimitSec, typeCounts, tag: activeTag || config.tag };
+    const full = { ...config, count, timeLimitSec, typeCounts, tag: activeTag || config.tag, questionOrigin };
     const mode = full.mode === "smart" ? "smart" : "basic";
     full.mode = mode;
     if (mode === "basic" && typeCounts) {
@@ -89590,10 +90218,13 @@ var LearnService = class {
       const out = shortage();
       return QUIZ_TYPES.filter((t5) => (out[t5] ?? 0) > 0).map((t5) => `${typeLabel(t5)} ${out[t5]} \u9053`).join("\u3001");
     };
+    const originalOnly = questionOrigin === "original";
+    const matchesOrigin = (q2) => questionOrigin === "original" ? !q2.aiGenerated && q2.source?.kind !== "ai" : questionOrigin === "ai" ? q2.aiGenerated || q2.source?.kind === "ai" : true;
     if (mode === "basic") {
       if (picked.length < count) {
         const missing = typeCounts ? `\u7F3A\u5C11\uFF1A${shortageLabel()}\u3002` : "";
-        throw new LearnError("NOT_ENOUGH_QUESTIONS", `\u8FD9\u4E2A\u8303\u56F4\u91CC\u53EA\u6709 ${picked.length} \u9053\u53EF\u81EA\u52A8\u5224\u5206\u7684\u9898\uFF0C\u4E0D\u591F ${count} \u9053\u3002${missing}\u53EF\u4EE5\u51CF\u5C11\u9898\u91CF\u3001\u8865\u5145\u9898\u5E93\uFF0C\u6216\u6539\u7528\u667A\u80FD\u505A\u9898\u3002`, { requested: count, available: picked.length, shortage: shortage() });
+        const message = originalOnly ? `\u539F\u9898\u8303\u56F4\u91CC\u53EA\u6709 ${picked.length} \u9053\u53EF\u81EA\u52A8\u5224\u5206\u7684\u9898\uFF0C\u4E0D\u591F ${count} \u9053\u3002${missing}\u53EF\u5207\u6362\u6DF7\u5408\u6216 AI \u751F\u6210\uFF0C\u6216\u8865\u5145\u539F\u9898\uFF1B\u57FA\u7840\u505A\u9898\u4E5F\u53EF\u4EE5\u51CF\u5C11\u9898\u91CF\u3002` : `\u8FD9\u4E2A\u8303\u56F4\u91CC\u53EA\u6709 ${picked.length} \u9053\u53EF\u81EA\u52A8\u5224\u5206\u7684\u9898\uFF0C\u4E0D\u591F ${count} \u9053\u3002${missing}\u53EF\u4EE5\u51CF\u5C11\u9898\u91CF\u3001\u8865\u5145\u9898\u5E93\uFF0C\u6216\u6539\u7528\u667A\u80FD\u505A\u9898\u3002`;
+        throw new LearnError("NOT_ENOUGH_QUESTIONS", message, { requested: count, available: picked.length, shortage: shortage(), questionOrigin });
       }
       return this.store.createQuiz(spaceId, full, { questionIds: picked.map((q2) => q2.id) });
     }
@@ -89604,7 +90235,10 @@ var LearnService = class {
     let seedParent;
     let seeds = [];
     let requestedVariants = count - ids.length;
-    if (ids.length < count && full.includeAiVariants !== false && this.store.getSettings().autoVariants) {
+    if (ids.length < count && !originalOnly && full.includeAiVariants === true && !this.store.getSettings().autoVariants) {
+      throw new LearnError("AI_DISABLED", "\u81EA\u52A8\u751F\u6210\u53D8\u5F0F\u5DF2\u5728\u8BBE\u7F6E\u4E2D\u5173\u95ED\uFF0C\u8BF7\u5230\u8BBE\u7F6E\u4E2D\u5F00\u542F\uFF0C\u6216\u5173\u95ED AI \u8865\u9898\u540E\u91CD\u8BD5\u3002");
+    }
+    if (ids.length < count && !originalOnly && full.includeAiVariants !== false && this.store.getSettings().autoVariants) {
       try {
         const settings = this.store.getSettings();
         if (settings.dailyAiLimit <= 0) throw new LearnError("AI_DISABLED", "\u540E\u53F0 AI \u5DF2\u5173\u95ED");
@@ -89623,7 +90257,10 @@ var LearnService = class {
           config: full,
           need,
           seeds: seedsPayload,
-          typePlan: typeCounts ? planList : void 0
+          typePlan: typeCounts ? planList : void 0,
+          subject: full.subject,
+          difficulty: full.difficulty,
+          seedParent
         });
         variants = gen.data.slice(0, need);
         aiJobId = gen.jobId;
@@ -89663,7 +90300,7 @@ var LearnService = class {
               parentQuestionId: qi2.parentQuestionId ?? seedParent,
               status: "active"
             });
-            if (!created.duplicate && !ids.includes(created.id)) {
+            if (matchesOrigin(created) && !created.duplicate && !ids.includes(created.id)) {
               ids.push(created.id);
               haveByType[created.type] = (haveByType[created.type] ?? 0) + 1;
             }
@@ -89673,7 +90310,7 @@ var LearnService = class {
         if (ids.length < count) {
           const missing = typeCounts ? `\u7F3A\u5C11\uFF1A${shortageLabel()}\u3002` : "";
           const warningSuffix = aiWarning ? `\uFF1BAI \u8865\u9898\u8B66\u544A\uFF1A${aiWarning}` : "";
-          throw new LearnError("NOT_ENOUGH_QUESTIONS", `AI \u53D8\u5F0F\u6CA1\u6709\u8865\u9F50\u6240\u9700\u9898\u578B\uFF08\u53EF\u7528 ${ids.length}/${count} \u9053${typeCounts ? `\uFF0C${missing}` : ""}\uFF09${warningSuffix}\u3002\u8BF7\u91CD\u8BD5\u6216\u8C03\u6574\u9898\u578B\u6570\u91CF\u3002`, { requested: count, available: ids.length, shortage: shortage(), ai: aiWarning });
+          throw new LearnError("NOT_ENOUGH_QUESTIONS", `AI \u53D8\u5F0F\u6CA1\u6709\u8865\u9F50\u6240\u9700\u9898\u578B\uFF08\u53EF\u7528 ${ids.length}/${count} \u9053${typeCounts ? `\uFF0C${missing}` : ""}\uFF09${warningSuffix}\u3002\u8BF7\u91CD\u8BD5\u6216\u8C03\u6574\u9898\u578B\u6570\u91CF\u3002`, { requested: count, available: ids.length, shortage: shortage(), ai: aiWarning, questionOrigin });
         }
         return this.store.createQuiz(spaceId, full, { questionIds: ids });
       });
@@ -89681,7 +90318,8 @@ var LearnService = class {
     if (ids.length < count) {
       const suffix = aiWarning ? `\uFF1BAI \u8865\u9898\u672A\u6210\u529F\uFF1A${aiWarning}` : "";
       const missing = typeCounts ? `\u7F3A\u5C11\uFF1A${shortageLabel()}\u3002` : "";
-      throw new LearnError("NOT_ENOUGH_QUESTIONS", `\u9898\u5E93\u91CC\u7B26\u5408\u8303\u56F4\u7684\u9898\u53EA\u6709 ${picked.length} \u9053\uFF0C\u4E0D\u591F ${count} \u9053\u3002${missing}${suffix}\u3002\u53EF\u4EE5\u8865\u5145\u9898\u5E93\uFF0C\u6216\u8FDB\u884C\u57FA\u7840\u505A\u9898/\u51CF\u5C11\u9898\u91CF\u3002`, { requested: count, available: ids.length, ai: aiWarning, shortage: shortage() });
+      const message = originalOnly ? `\u539F\u9898\u8303\u56F4\u91CC\u53EA\u6709 ${picked.length} \u9053\u53EF\u7528\u9898\uFF0C\u4E0D\u591F ${count} \u9053\u3002${missing}${suffix}\u3002\u53EF\u5207\u6362\u6DF7\u5408\u6216 AI \u751F\u6210\uFF0C\u6216\u8865\u5145\u539F\u9898\u3002` : `\u9898\u5E93\u91CC\u7B26\u5408\u8303\u56F4\u7684\u9898\u53EA\u6709 ${picked.length} \u9053\uFF0C\u4E0D\u591F ${count} \u9053\u3002${missing}${suffix}\u3002\u53EF\u4EE5\u8865\u5145\u9898\u5E93\uFF0C\u6216\u8FDB\u884C\u57FA\u7840\u505A\u9898/\u51CF\u5C11\u9898\u91CF\u3002`;
+      throw new LearnError("NOT_ENOUGH_QUESTIONS", message, { requested: count, available: ids.length, ai: aiWarning, shortage: shortage(), questionOrigin });
     }
     return this.store.createQuiz(spaceId, full, { questionIds: ids });
   }
@@ -89698,6 +90336,8 @@ var LearnService = class {
   async gradePendingQuizInner(spaceId, quizId) {
     let quiz = this.store.getQuiz(spaceId, quizId, { expire: false });
     if (quiz.status === "active") return quiz;
+    const dropped = this.store.dropIneligiblePendingQuizAttempts(spaceId, quizId);
+    if (dropped > 0) quiz = this.store.getQuiz(spaceId, quizId, { expire: false });
     const pending = (quiz.results ?? []).filter((r2) => r2.gradedBy === "pending");
     if (pending.length === 0) return quiz;
     const warnings = [];
@@ -89753,21 +90393,33 @@ var LearnService = class {
     }
     return quiz;
   }
-  async analyzeQuiz(spaceId, quizId) {
+  async analyzeQuiz(spaceId, quizId, force = false) {
     const key = `${spaceId}:${quizId}:analysis`;
     const running = this.analyzingTasks.get(key);
     if (running) return running;
-    const task = this.analyzeQuizInner(spaceId, quizId).finally(() => {
+    const task = this.analyzeQuizInner(spaceId, quizId, force).finally(() => {
       if (this.analyzingTasks.get(key) === task) this.analyzingTasks.delete(key);
     });
     this.analyzingTasks.set(key, task);
     return task;
   }
-  async analyzeQuizInner(spaceId, quizId) {
+  async analyzeQuizInner(spaceId, quizId, force = false) {
     let quiz = await this.gradePendingQuiz(spaceId, quizId);
     if (quiz.status === "active") throw new LearnError("QUIZ_ACTIVE", "\u5148\u4EA4\u5377\uFF0C\u518D\u8BA9 AI \u5206\u6790\u3002");
-    const analysis = await this.ai.analyzeQuiz(spaceId, quizId, quiz);
-    return this.store.setQuizAnalysis(spaceId, quizId, analysis);
+    const pendingCount = (quiz.results ?? []).filter((result2) => result2.gradedBy === "pending").length;
+    if (pendingCount > 0) {
+      return { ...quiz, analysisError: `\u4ECD\u6709 ${pendingCount} \u9053\u9898\u5F85\u6279\u6539\uFF0C\u8BF7\u5148\u5B8C\u6210\u6279\u6539\u540E\u518D\u5206\u6790\u3002` };
+    }
+    if (!force && quiz.report?.aiAnalysis) return quiz;
+    try {
+      const analysis = await this.ai.analyzeQuiz(spaceId, quizId, quiz);
+      return this.store.setQuizAnalysis(spaceId, quizId, analysis);
+    } catch (error) {
+      const message = String(error?.message ?? error).slice(0, 300) || "AI \u5206\u6790\u5931\u8D25";
+      this.noteAiWarning(spaceId, "quiz.analyze", `\u6D4B\u9A8C\u5206\u6790\u5931\u8D25\uFF1A${message}`, { quizId }, "quiz", quizId);
+      quiz = this.store.getQuiz(spaceId, quizId, { expire: false });
+      return { ...quiz, analysisError: message };
+    }
   }
   answerTextKey(value) {
     return String(value ?? "").replace(/\s+/g, "").toLowerCase();
@@ -91317,10 +91969,48 @@ ${q2.subject ?? ""}`);
   }
   backup(spaceId) {
     const space = this.store.getSpace(spaceId);
-    const tables = ["session_meta", "knowledge_docs", "knowledge_chunks", "nodes", "edges", "questions", "question_nodes", "attempts", "quizzes", "quiz_items", "quiz_reports", "import_batches", "files"];
+    const tables = [
+      "spaces",
+      "settings",
+      "session_meta",
+      "knowledge_docs",
+      "knowledge_chunks",
+      "nodes",
+      "edges",
+      "questions",
+      "question_nodes",
+      "attempts",
+      "quizzes",
+      "quiz_items",
+      "quiz_reports",
+      "import_batches",
+      "import_chunks",
+      "import_batch_items",
+      "ai_jobs",
+      "audit",
+      "files"
+    ];
     const data = {};
     for (const t5 of tables) {
-      if (t5 === "question_nodes") {
+      if (t5 === "spaces") {
+        data[t5] = this.store.db.prepare("SELECT * FROM spaces WHERE id=?").all(spaceId);
+      } else if (t5 === "settings") {
+        data[t5] = this.store.db.prepare("SELECT key, value FROM settings ORDER BY key").all();
+      } else if (t5 === "import_chunks") {
+        data[t5] = this.store.db.prepare(
+          "SELECT ic.* FROM import_chunks ic JOIN import_batches b ON b.id=ic.batch_id WHERE b.space_id=? ORDER BY ic.batch_id, ic.chunk_index"
+        ).all(spaceId);
+      } else if (t5 === "import_batch_items") {
+        data[t5] = this.store.db.prepare(
+          "SELECT ibi.* FROM import_batch_items ibi JOIN import_batches b ON b.id=ibi.batch_id WHERE b.space_id=? ORDER BY ibi.batch_id, ibi.entity_kind, ibi.entity_id"
+        ).all(spaceId);
+      } else if (t5 === "ai_jobs") {
+        data[t5] = this.store.db.prepare(
+          "SELECT * FROM ai_jobs WHERE space_id=? OR batch_id IN (SELECT id FROM import_batches WHERE space_id=?) ORDER BY created_at, id"
+        ).all(spaceId, spaceId);
+      } else if (t5 === "audit") {
+        data[t5] = this.store.db.prepare("SELECT * FROM audit WHERE space_id=? ORDER BY at, id").all(spaceId);
+      } else if (t5 === "question_nodes") {
         data[t5] = this.store.db.prepare("SELECT qn.* FROM question_nodes qn JOIN questions q ON q.id=qn.question_id WHERE q.space_id=?").all(spaceId);
       } else if (t5 === "knowledge_chunks") {
         data[t5] = this.store.db.prepare("SELECT kc.* FROM knowledge_chunks kc JOIN knowledge_docs d ON d.id=kc.doc_id WHERE d.space_id=?").all(spaceId);
@@ -91423,11 +92113,53 @@ ${q2.subject ?? ""}`);
       warnings: [...src.warnings, ...gen.warnings]
     };
   }
+  resolveHandoutTag(spaceId, p) {
+    const explicit = p?.tag !== void 0 && p?.tag !== null;
+    if (explicit && typeof p.tag !== "string") throw new LearnError("BAD_REQUEST", "\u6807\u7B7E\u683C\u5F0F\u4E0D\u5408\u6CD5\u3002");
+    const tag = (explicit ? p.tag : this.store.getActiveTag()).trim();
+    if (!tag) return "";
+    const known = this.store.listAllTags(spaceId).includes(tag) || this.store.listNodes(spaceId, "", false).some((n2) => n2.tags.includes(tag)) || this.store.listQuestions(spaceId, { tag, limit: 1, includeArchived: true }, "").total > 0;
+    if (!known) throw new LearnError("TAG_NOT_FOUND", `\u6807\u7B7E\u300C${tag}\u300D\u4E0D\u5B58\u5728\u3002`);
+    return tag;
+  }
+  /** Same space, tag and material snapshot share one in-flight generation. */
+  handoutScopeFingerprint(spaceId, tag) {
+    const docs = this.store.listKnowledgeDocs(spaceId, tag).filter((d2) => d2.kind !== "handout").map((d2) => [d2.id, d2.updatedAt, d2.chunkCount]);
+    const nodes = this.store.listNodes(spaceId, tag, false).map((n2) => [n2.id, n2.updatedAt, n2.tags]);
+    const listed = this.store.listQuestions(spaceId, { limit: 8 }, tag);
+    const questions = listed.items.map((q2) => [q2.id, q2.updatedAt, q2.version]);
+    return createHash("sha1").update(JSON.stringify({ docs, nodes, questions, total: listed.total })).digest("hex");
+  }
+  handoutHasSourceCitation(markdown) {
+    return /\[来源\s*[：:]\s*[^\]]+\]/.test(markdown) || /(?:^|\r?\n)[ \t]{0,3}#{1,6}[ \t]*参考来源[ \t]*(?:\r?\n|$)/.test(markdown) || /(?:^|\r?\n)[ \t]*参考来源[ \t]*[：:]/.test(markdown);
+  }
+  handoutReferenceSection(titles) {
+    const unique = [...new Set(titles.map((title) => String(title ?? "").replace(/\s+/g, " ").trim()).filter(Boolean))];
+    const lines = unique.length > 0 ? unique.map((title) => `- ${title}`) : ["- \u672C\u6B21\u751F\u6210\u4EC5\u4F7F\u7528\u4E86\u9898\u5E93\u4F8B\u9898\uFF0C\u672A\u5F15\u7528\u77E5\u8BC6\u5E93\u8D44\u6599\u6216\u77E5\u8BC6\u70B9\u3002"];
+    return `
+
+## \u53C2\u8003\u6765\u6E90
+
+${lines.join("\n")}
+`;
+  }
   async generateHandout(spaceId, p) {
-    const activeTag = this.store.getActiveTag();
+    const tag = this.resolveHandoutTag(spaceId, p);
+    const key = `${spaceId}\0${tag}\0${this.handoutScopeFingerprint(spaceId, tag)}`;
+    const inFlight = this.handoutTasks.get(key);
+    if (inFlight) return inFlight;
+    const task = this.generateHandoutNow(spaceId, p, tag);
+    this.handoutTasks.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (this.handoutTasks.get(key) === task) this.handoutTasks.delete(key);
+    }
+  }
+  async generateHandoutNow(spaceId, p, activeTag) {
     const docs = this.store.listKnowledgeDocs(spaceId, activeTag).filter((d2) => d2.kind !== "handout");
-    const nodes = this.store.listNodes(spaceId);
-    const questionList = this.store.listQuestions(spaceId, { limit: 8 });
+    const nodes = this.store.listNodes(spaceId, activeTag, false);
+    const questionList = this.store.listQuestions(spaceId, { limit: 8 }, activeTag);
     const questions = questionList.items;
     const totalQuestions = Number(questionList.total ?? questions.length);
     const PER_DOC_CHARS = 9e3;
@@ -91484,28 +92216,54 @@ ${q2.subject ?? ""}`);
       warnings.push(`${omittedSources.length} \u4EFD\u8D44\u6599\u672A\u7EB3\u5165\u8BB2\u4E49\uFF08\u603B\u957F\u5EA6\u8D85\u8FC7 ${MATERIAL_CORPUS_CHARS} \u5B57\uFF09\uFF1A${omittedSources.slice(0, 3).map((d2) => `\u300A${d2.title}\u300B`).join("\u3001")}${omittedSources.length > 3 ? " \u7B49" : ""}`);
     }
     let truncated = truncatedDocs.length > 0 || omittedSources.length > 0;
+    const NODE_SUMMARY_CHARS = 220;
+    const QUESTION_STEM_CHARS = 500;
+    const QUESTION_ANSWER_CHARS = 300;
     let includedNodeCount = 0;
+    const includedNodeTitles = [];
+    let nodeSummaryTruncatedCount = 0;
     if (nodes.length > 0) {
-      const lines = nodes.slice(0, 60).map((n2) => `- ${n2.title}\uFF08${n2.kind}\uFF09\uFF1A${String(n2.summary ?? "").slice(0, 220)}`);
+      const lines = nodes.slice(0, 60).map((n2) => {
+        const summary = String(n2.summary ?? "");
+        return {
+          title: n2.title,
+          line: `- ${n2.title}\uFF08${n2.kind}\uFF09\uFF1A${summary.slice(0, NODE_SUMMARY_CHARS)}`,
+          summaryTruncated: summary.length > NODE_SUMMARY_CHARS
+        };
+      });
       let section2 = "\n\n### \u77E5\u8BC6\u6811\u77E5\u8BC6\u70B9\n";
-      for (const line of lines) {
-        const piece = (includedNodeCount === 0 ? "" : "\n") + line;
+      for (const item of lines) {
+        const piece = (includedNodeCount === 0 ? "" : "\n") + item.line;
         if (corpus.length + section2.length + piece.length > MATERIAL_CORPUS_CHARS) break;
         section2 += piece;
         includedNodeCount += 1;
+        includedNodeTitles.push(item.title);
+        if (item.summaryTruncated) nodeSummaryTruncatedCount += 1;
       }
       if (includedNodeCount > 0) corpus += section2;
     }
     let includedQuestionCount = 0;
+    let questionStemTruncatedCount = 0;
+    let questionAnswerTruncatedCount = 0;
     if (questions.length > 0) {
-      const lines = questions.slice(0, 8).map((q2, i3) => `${i3 + 1}. [${typeLabel(q2.type)}] ${q2.content.slice(0, 500)}
-\u7B54\u6848\uFF1A${(q2.answerText || "").slice(0, 300) || JSON.stringify(q2.answer).slice(0, 300)}`);
+      const lines = questions.slice(0, 8).map((q2, i3) => {
+        const stem = String(q2.content ?? "");
+        const answer = String(q2.answerText || "") || JSON.stringify(q2.answer ?? "");
+        return {
+          line: `${i3 + 1}. [${typeLabel(q2.type)}] ${stem.slice(0, QUESTION_STEM_CHARS)}
+\u7B54\u6848\uFF1A${answer.slice(0, QUESTION_ANSWER_CHARS)}`,
+          stemTruncated: stem.length > QUESTION_STEM_CHARS,
+          answerTruncated: answer.length > QUESTION_ANSWER_CHARS
+        };
+      });
       let section2 = "\n\n### \u4F8B\u9898\u4E0E\u53C2\u8003\u7B54\u6848\n";
-      for (const line of lines) {
-        const piece = (includedQuestionCount === 0 ? "" : "\n") + line;
+      for (const item of lines) {
+        const piece = (includedQuestionCount === 0 ? "" : "\n") + item.line;
         if (corpus.length + section2.length + piece.length > MATERIAL_CORPUS_CHARS) break;
         section2 += piece;
         includedQuestionCount += 1;
+        if (item.stemTruncated) questionStemTruncatedCount += 1;
+        if (item.answerTruncated) questionAnswerTruncatedCount += 1;
       }
       if (includedQuestionCount > 0) corpus += section2;
     }
@@ -91516,6 +92274,19 @@ ${q2.subject ?? ""}`);
     if (totalQuestions > includedQuestionCount) {
       truncated = true;
       warnings.push(`\u5171 ${totalQuestions} \u9053\u4F8B\u9898\uFF0C\u4EC5\u7EB3\u5165\u524D ${includedQuestionCount} \u9053`);
+    }
+    const fieldTruncations = {
+      nodeSummary: { count: nodeSummaryTruncatedCount, limit: NODE_SUMMARY_CHARS },
+      questionStem: { count: questionStemTruncatedCount, limit: QUESTION_STEM_CHARS },
+      questionAnswer: { count: questionAnswerTruncatedCount, limit: QUESTION_ANSWER_CHARS }
+    };
+    if (nodeSummaryTruncatedCount + questionStemTruncatedCount + questionAnswerTruncatedCount > 0) {
+      truncated = true;
+      const parts = [];
+      if (nodeSummaryTruncatedCount > 0) parts.push(`${nodeSummaryTruncatedCount} \u4E2A\u77E5\u8BC6\u70B9\u6458\u8981\u4EC5\u4FDD\u7559\u524D ${NODE_SUMMARY_CHARS} \u5B57`);
+      if (questionStemTruncatedCount > 0) parts.push(`${questionStemTruncatedCount} \u9053\u4F8B\u9898\u9898\u5E72\u4EC5\u4FDD\u7559\u524D ${QUESTION_STEM_CHARS} \u5B57`);
+      if (questionAnswerTruncatedCount > 0) parts.push(`${questionAnswerTruncatedCount} \u9053\u4F8B\u9898\u7B54\u6848\u4EC5\u4FDD\u7559\u524D ${QUESTION_ANSWER_CHARS} \u5B57`);
+      warnings.push(`\u90E8\u5206\u5B57\u6BB5\u88AB\u622A\u65AD\uFF1A${parts.join("\uFF1B")}`);
     }
     if (!corpus.trim()) throw new LearnError("NO_MATERIAL", activeTag ? `\u6807\u7B7E\u300C${activeTag}\u300D\u4E0B\u8FD8\u6CA1\u6709\u53EF\u7528\u4E8E\u751F\u6210\u8BB2\u4E49\u7684\u8D44\u6599\u6216\u77E5\u8BC6\u70B9\u3002` : "\u8FD8\u6CA1\u6709\u53EF\u7528\u4E8E\u751F\u6210\u8BB2\u4E49\u7684\u8D44\u6599\u6216\u77E5\u8BC6\u70B9\u3002");
     const title = String(p.title ?? "").trim() || `${activeTag || "\u7EFC\u5408"}\u6574\u5408\u8BB2\u4E49`;
@@ -91530,7 +92301,9 @@ ${q2.subject ?? ""}`);
     const coverageNotice = truncated && warnings.length > 0 ? `> **\u8986\u76D6\u63D0\u793A**\uFF1A${warnings.join("\uFF1B")}\u3002\u4EE5\u4E0A\u9650\u5236\u4F1A\u5F71\u54CD\u8BB2\u4E49\u5B8C\u6574\u6027\uFF0C\u8BF7\u4EE5\u539F\u59CB\u8D44\u6599\u4E3A\u51C6\u3002
 
 ` : "";
-    const markdown = coverageNotice + res.data.markdown;
+    const citationAppended = !this.handoutHasSourceCitation(res.data.markdown);
+    const referenceSection = citationAppended ? this.handoutReferenceSection([...includedDocs.map((d2) => d2.title), ...includedNodeTitles]) : "";
+    const markdown = coverageNotice + res.data.markdown + referenceSection;
     const sourceParts = [];
     if (docs.length > 0) {
       sourceParts.push(truncatedDocs.length > 0 || omittedSources.length > 0 ? `\u53C2\u8003 ${includedDocs.length}/${docs.length} \u4EFD\u8D44\u6599` : `\u6C47\u603B ${docs.length} \u4EFD\u8D44\u6599`);
@@ -91550,7 +92323,9 @@ ${q2.subject ?? ""}`);
         truncated,
         includedDocIds: includedDocs.map((d2) => d2.id),
         omittedSources,
-        warnings
+        warnings,
+        fieldTruncations,
+        citationAppended
       },
       text: markdown,
       meta: {
@@ -91567,11 +92342,14 @@ ${q2.subject ?? ""}`);
         omittedSources,
         partialSources: truncatedDocs,
         warnings,
+        fieldTruncations,
+        citationAppended,
         coverage: {
           limits: { perDocChars: PER_DOC_CHARS, materialCorpusChars: MATERIAL_CORPUS_CHARS },
           docs: { total: docs.length, included: includedDocs.length, partial: truncatedDocs.length, omitted: omittedSources.length },
           nodes: { total: nodes.length, included: includedNodeCount },
-          questions: { total: totalQuestions, included: includedQuestionCount }
+          questions: { total: totalQuestions, included: includedQuestionCount },
+          fieldTruncations
         }
       }
     });
@@ -91672,6 +92450,82 @@ ${q2.subject ?? ""}`);
     this.store.setImportEnrichment(spaceId, batchId, state);
     let task;
     task = Promise.resolve().then(() => this.runImportEnrichment(spaceId, batchId)).catch(async (error) => {
+      if (String(error?.code ?? "") === "IMPORT_NOT_FOUND") return;
+      await this.failImportEnrichmentQuietly(spaceId, batchId, error);
+    }).finally(() => {
+      if (this.importEnrichmentHandles.get(batchId) === task) this.importEnrichmentHandles.delete(batchId);
+    });
+    this.importEnrichmentHandles.set(batchId, task);
+    return this.store.getImportBatch(spaceId, batchId);
+  }
+  startImportConflictRetry(spaceId, batchId, questionIds) {
+    const batch = this.store.getImportBatch(spaceId, batchId);
+    if (batch.status !== "committed") {
+      throw new LearnError("IMPORT_NOT_COMMITTED", "\u53EA\u6709\u5DF2\u63D0\u4EA4\u7684\u5BFC\u5165\u6279\u6B21\u624D\u80FD\u91CD\u8BD5\u51B2\u7A81\u9898\u3002");
+    }
+    if (this.importJobHandles.has(batchId)) {
+      throw new LearnError("IMPORT_BUSY", "\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C\uFF0C\u8BF7\u5148\u53D6\u6D88\u5E76\u7B49\u5F85\u6536\u5C3E\u2026\u2026", { batchId });
+    }
+    if (this.importEnrichmentHandles.has(batchId)) {
+      throw new LearnError("IMPORT_BUSY", "AI \u8865\u5168\u6B63\u5728\u540E\u53F0\u8FDB\u884C\u2026", { batchId });
+    }
+    let selectedIds;
+    if (questionIds !== void 0) {
+      if (!Array.isArray(questionIds) || questionIds.some((id) => typeof id !== "string" || !id.trim())) {
+        throw new LearnError("BAD_REQUEST", "questionIds \u5FC5\u987B\u662F\u9898\u76EE ID \u6570\u7EC4\u3002");
+      }
+      selectedIds = [...new Set(questionIds.map((id) => String(id).trim()))];
+      if (selectedIds.length === 0) throw new LearnError("BAD_REQUEST", "\u8BF7\u81F3\u5C11\u9009\u62E9\u4E00\u9053\u51B2\u7A81\u9898\u3002");
+    }
+    const active = this.store.listImportOwnedQuestions(spaceId, batchId).filter((q2) => q2.status !== "archived");
+    const selected = active.filter((q2) => q2.answerSource === "ai_conflict" && (!selectedIds || selectedIds.includes(q2.id)));
+    if (selected.length === 0) {
+      throw new LearnError("BAD_REQUEST", "\u5F53\u524D\u6279\u6B21\u6CA1\u6709\u53EF\u91CD\u8BD5\u7684 AI \u51B2\u7A81\u9898\u3002");
+    }
+    const now = nowIso();
+    const previous = batch.enrichment;
+    const per = previous?.similar?.perQuestion ?? 1;
+    const base = {
+      state: "queued",
+      stage: "answers",
+      startedAt: previous?.startedAt ?? now,
+      updatedAt: now,
+      callsUsed: previous?.callsUsed ?? 0,
+      budgetBlocked: false,
+      retryable: true,
+      message: "\u6B63\u5728\u91CD\u8BD5\u51B2\u7A81\u9898\u7B54\u6848\u2026",
+      classification: previous?.classification ?? { total: 0, updated: 0, failed: 0, skipped: 0 },
+      answers: previous?.answers ? { ...previous.answers, error: void 0 } : { total: 0, filled: 0, conflicts: 0, unresolved: 0 },
+      similar: {
+        ...previous?.similar ?? { perQuestion: per, requested: 0, created: 0, duplicates: 0, failed: 0 },
+        perQuestion: per,
+        duplicates: previous?.similar?.duplicates ?? 0,
+        error: void 0
+      }
+    };
+    const state = this.recomputeImportEnrichmentStats(spaceId, batchId, base).enrichment;
+    state.state = "queued";
+    state.stage = "answers";
+    state.updatedAt = now;
+    state.finishedAt = void 0;
+    state.budgetBlocked = false;
+    state.retryable = true;
+    state.message = "\u6B63\u5728\u91CD\u8BD5\u51B2\u7A81\u9898\u7B54\u6848\u2026";
+    this.store.setImportEnrichment(spaceId, batchId, state);
+    const targetIds = selected.map((q2) => q2.id);
+    try {
+      this.store.recordAudit(
+        spaceId,
+        "import.enrich.retry.start",
+        `\u5F00\u59CB\u91CD\u8BD5 ${targetIds.length} \u9053\u51B2\u7A81\u9898`,
+        { batchId, questionIds: targetIds },
+        "import",
+        batchId
+      );
+    } catch {
+    }
+    let task;
+    task = Promise.resolve().then(() => this.runImportConflictRetry(spaceId, batchId, targetIds)).catch(async (error) => {
       if (String(error?.code ?? "") === "IMPORT_NOT_FOUND") return;
       await this.failImportEnrichmentQuietly(spaceId, batchId, error);
     }).finally(() => {
@@ -91893,132 +92747,21 @@ ${q2.subject ?? ""}`);
         originals = this.store.listImportOwnedQuestions(spaceId, batchId).filter((q2) => q2.status !== "archived");
         const answerCandidates = originals.filter((q2) => q2.answerSource === "missing");
         state.answers.total = answerCandidates.length;
-        const answerGroups = /* @__PURE__ */ new Map();
-        for (const q2 of answerCandidates) {
-          const rawIndex = q2.source?.chunkIndex;
-          const chunkIndex = typeof rawIndex === "number" && Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : -1;
-          const group2 = answerGroups.get(chunkIndex) ?? [];
-          group2.push(q2);
-          answerGroups.set(chunkIndex, group2);
-        }
-        const answerBatches = [];
-        for (const [chunkIndex, group2] of [...answerGroups.entries()].sort((a2, b2) => a2[0] - b2[0])) {
-          for (let offset = 0; offset < group2.length; offset += 30) {
-            answerBatches.push({ chunkIndex, batchQuestions: group2.slice(offset, offset + 30) });
-          }
-        }
-        for (const { chunkIndex, batchQuestions } of answerBatches) {
-          if (state.budgetBlocked || stopped) break;
-          const items = batchQuestions.map((q2) => ({
-            id: q2.id,
-            content: q2.content,
-            type: q2.type,
-            options: (q2.options ?? []).map((o2) => ({ key: o2.key, text: o2.text })),
-            subject: q2.subject || void 0
-          }));
-          const pages = pageMode ? readChunkPages(chunkIndex) : void 0;
-          const request = { spaceId, sourceName, context: pageMode ? "" : answerContext, items, batchId };
-          if (pageMode) request.pages = pages;
-          let passA;
-          let passB;
-          try {
-            addCalls();
-            passA = await this.ai.answerQuestions({ ...request, passLabel: "\u72EC\u7ACB\u89E3 A" });
-            addCalls();
-            passB = await this.ai.answerQuestions({ ...request, passLabel: "\u72EC\u7ACB\u89E3 B" });
-          } catch (error) {
-            recordError(state.answers, error);
-            state.answers.unresolved = Math.max(0, state.answers.total - state.answers.filled - state.answers.conflicts);
-            persist();
-            continue;
-          }
-          const mapA = new Map((passA?.data ?? []).map((item) => [String(item.id), item]));
-          const mapB = new Map((passB?.data ?? []).map((item) => [String(item.id), item]));
-          let stopAnswers = false;
-          for (const q2 of batchQuestions) {
-            if (state.budgetBlocked || stopped) {
-              stopAnswers = true;
-              break;
-            }
-            const first2 = mapA.get(q2.id);
-            const second = mapB.get(q2.id);
-            if (!first2?.solvable || !second?.solvable || !first2.answer || !second.answer) continue;
-            const subjective = SUBJECTIVE_QUESTION_TYPES.includes(q2.type);
-            let agree = false;
-            let judgeReason = "";
-            if (subjective) {
-              const textA = first2.answer.answerText || String(first2.answer.answer?.reference ?? "") || first2.reasoning || JSON.stringify(first2.answer.answer ?? {});
-              const textB = second.answer.answerText || String(second.answer.answer?.reference ?? "") || second.reasoning || JSON.stringify(second.answer.answer ?? {});
-              addCalls();
-              try {
-                const judged = await this.ai.judgeAnswerAgreement({
-                  spaceId,
-                  content: q2.content,
-                  type: q2.type,
-                  first: textA,
-                  second: textB,
-                  batchId
-                });
-                agree = Boolean(judged?.data?.agree);
-                judgeReason = String(judged?.data?.reason ?? "");
-              } catch (error) {
-                recordError(state.answers, error);
-                if (isAiStopError(error)) {
-                  stopAnswers = true;
-                  break;
-                }
-                continue;
-              }
-            } else {
-              agree = this.objectiveAnswersAgree(q2.type, first2.answer, second.answer);
-            }
-            const confidence = Math.round(Math.max(0, Math.min(Number(first2.confidence) || 0, Number(second.confidence) || 0)) * 100) / 100;
-            let fresh;
-            try {
-              fresh = this.store.getQuestion(spaceId, q2.id);
-            } catch {
-              continue;
-            }
-            if (fresh.status === "archived" || fresh.updatedAt !== q2.updatedAt || fresh.answerSource !== "missing") continue;
-            try {
-              if (agree) {
-                this.store.updateQuestion(spaceId, q2.id, {
-                  answer: first2.answer.answer,
-                  answerText: first2.answer.answerText || first2.reasoning?.slice(0, 200) || "",
-                  explanation: q2.explanation?.trim() ? q2.explanation : first2.answer.explanation || first2.reasoning || "",
-                  answerSource: "ai_verified",
-                  answerStatus: "ready",
-                  answerConfidence: confidence,
-                  answerVerifiedAt: nowIso(),
-                  answerReasoning: first2.reasoning || first2.answer.explanation || "",
-                  status: subjective ? "needs_review" : "active"
-                });
-                state.answers.filled = (state.answers.filled ?? 0) + 1;
-              } else {
-                this.store.updateQuestion(spaceId, q2.id, {
-                  answerSource: "ai_conflict",
-                  answerStatus: "conflict",
-                  answerConfidence: confidence,
-                  answerVerifiedAt: nowIso(),
-                  answerDraft: JSON.stringify({
-                    first: { answer: first2.answer.answer, answerText: first2.answer.answerText, confidence: first2.confidence, evidence: first2.evidence, reasoning: first2.reasoning },
-                    second: { answer: second.answer.answer, answerText: second.answer.answerText, confidence: second.confidence, evidence: second.evidence, reasoning: second.reasoning },
-                    judgeReason: judgeReason || void 0
-                  }).slice(0, 6e3),
-                  status: "needs_review"
-                });
-                state.answers.conflicts = (state.answers.conflicts ?? 0) + 1;
-              }
-            } catch (error) {
-              recordError(state.answers, error);
-            }
-          }
-          state.answers.unresolved = Math.max(0, state.answers.total - state.answers.filled - state.answers.conflicts);
-          persist();
-          if (stopAnswers || state.budgetBlocked || stopped) break;
-        }
-        state.answers.unresolved = Math.max(0, state.answers.total - state.answers.filled - state.answers.conflicts);
-        persist();
+        await this.runImportEnrichmentAnswerBatches({
+          spaceId,
+          batchId,
+          sourceName,
+          answerContext,
+          pageMode,
+          readChunkPages,
+          state,
+          candidates: answerCandidates,
+          candidateSource: "missing",
+          addCalls,
+          recordError,
+          persist,
+          isStopped: () => state.budgetBlocked || stopped
+        });
       }
       if (!state.budgetBlocked && !stopped) {
         state.stage = "similar";
@@ -92115,6 +92858,283 @@ ${q2.subject ?? ""}`);
     } finally {
       if (!finalized && state) await this.failImportEnrichmentQuietly(spaceId, batchId, new Error("AI \u8865\u5168\u5F02\u5E38\u7EC8\u6B62"));
     }
+  }
+  async runImportConflictRetry(spaceId, batchId, targetIds) {
+    let state = null;
+    let finalized = false;
+    try {
+      const initialBatch = this.store.getImportBatch(spaceId, batchId);
+      state = initialBatch.enrichment ?? null;
+      if (!state) {
+        finalized = true;
+        return;
+      }
+      const sourceName = initialBatch.sourceName;
+      const sourceRow = this.store.db.prepare("SELECT source_text FROM import_batches WHERE id=? AND space_id=?").get(batchId, spaceId);
+      const answerContext = String(sourceRow?.source_text ?? "").slice(0, 8e3);
+      const pageMode = initialBatch.inputMode === "pages";
+      const pageChunks = pageMode ? this.store.listImportChunks(batchId) : [];
+      const pageCache = /* @__PURE__ */ new Map();
+      const readChunkPages = (chunkIndex) => {
+        if (!pageMode || chunkIndex < 0) return [];
+        const cached = pageCache.get(chunkIndex);
+        if (cached) return cached;
+        const chunk2 = pageChunks.find((item) => item.index === chunkIndex);
+        const pages = [];
+        for (const imagePath of chunk2?.attachments ?? []) {
+          try {
+            const data = fs7.readFileSync(imagePath);
+            const ext = path4.extname(imagePath).toLowerCase();
+            const mediaType = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : ext === ".gif" ? "image/gif" : "image/png";
+            pages.push({ data, mediaType, name: path4.basename(imagePath) });
+          } catch {
+          }
+        }
+        pageCache.set(chunkIndex, pages);
+        return pages;
+      };
+      let stopped = false;
+      const runAt = nowIso();
+      state = {
+        ...state,
+        state: "running",
+        stage: "answers",
+        startedAt: state.startedAt ?? runAt,
+        updatedAt: runAt,
+        budgetBlocked: false
+      };
+      const persist = () => {
+        state.updatedAt = nowIso();
+        this.store.setImportEnrichment(spaceId, batchId, state);
+      };
+      const addCalls = () => {
+        state.callsUsed = (state.callsUsed ?? 0) + 1;
+      };
+      const recordError = (bucket, error) => {
+        const message = importErrorMessage(error).slice(0, 240);
+        if (!bucket.error) bucket.error = message;
+        if (!state.error) state.error = message;
+        if (isAiBudgetStop(error)) state.budgetBlocked = true;
+        if (isAiStopError(error)) stopped = true;
+      };
+      persist();
+      const targetSet = new Set(targetIds);
+      const candidates = this.store.listImportOwnedQuestions(spaceId, batchId).filter((q2) => q2.status !== "archived" && q2.answerSource === "ai_conflict" && targetSet.has(q2.id));
+      await this.runImportEnrichmentAnswerBatches({
+        spaceId,
+        batchId,
+        sourceName,
+        answerContext,
+        pageMode,
+        readChunkPages,
+        state,
+        candidates,
+        candidateSource: "ai_conflict",
+        addCalls,
+        recordError,
+        persist,
+        isStopped: () => state.budgetBlocked || stopped
+      });
+      const recomputed = this.recomputeImportEnrichmentStats(spaceId, batchId, state);
+      state = recomputed.enrichment;
+      const fresh = this.store.listImportOwnedQuestions(spaceId, batchId).filter((q2) => q2.status !== "archived");
+      const remainingTargets = fresh.filter((q2) => targetSet.has(q2.id) && q2.answerSource === "ai_conflict").length;
+      const hasBlockingIssue = Boolean(state.budgetBlocked) || stopped;
+      const hasError = Boolean(state.error);
+      const needsRetry = recomputed.remainingClassification + recomputed.remainingAnswers + recomputed.remainingSimilar > 0 || remainingTargets > 0 || hasBlockingIssue || hasError;
+      const finishedAt = nowIso();
+      state.state = needsRetry ? "partial" : "done";
+      state.stage = "done";
+      state.updatedAt = finishedAt;
+      state.finishedAt = finishedAt;
+      state.retryable = needsRetry;
+      if (!needsRetry) state.error = void 0;
+      state.message = needsRetry ? state.error ? `\u90E8\u5206\u51B2\u7A81\u9898\u91CD\u8BD5\u672A\u5B8C\u6210\uFF0C\u53EF\u7A0D\u540E\u91CD\u8BD5\uFF1A${state.error}` : remainingTargets > 0 ? `\u51B2\u7A81\u9898\u91CD\u8BD5\u5B8C\u6210\uFF0C\u4ECD\u6709 ${remainingTargets} \u9053\u51B2\u7A81\u5F85\u4EBA\u5DE5\u91C7\u7528\u6216\u518D\u6B21\u91CD\u8BD5\u3002` : "\u90E8\u5206\u8865\u5168\u9879\u672A\u5B8C\u6210\uFF0C\u53EF\u91CD\u8BD5\u8865\u9F50" : "\u51B2\u7A81\u9898\u91CD\u8BD5\u5B8C\u6210\u3002";
+      try {
+        this.store.recordAudit(
+          spaceId,
+          "import.enrich.retry.done",
+          `\u51B2\u7A81\u9898\u91CD\u8BD5\u7ED3\u675F\uFF1A${state.state}`,
+          {
+            batchId,
+            questionIds: targetIds,
+            state: state.state,
+            resolved: Math.max(0, targetIds.length - remainingTargets),
+            remainingTargets,
+            budgetBlocked: Boolean(state.budgetBlocked),
+            callsUsed: state.callsUsed ?? 0
+          },
+          "import",
+          batchId
+        );
+      } catch {
+      }
+      persist();
+      finalized = true;
+    } catch (error) {
+      if (String(error?.code ?? "") === "IMPORT_NOT_FOUND") {
+        finalized = true;
+        return;
+      }
+      finalized = true;
+      await this.failImportEnrichmentQuietly(spaceId, batchId, error);
+      try {
+        this.store.recordAudit(
+          spaceId,
+          "import.enrich.retry.failed",
+          `\u51B2\u7A81\u9898\u91CD\u8BD5\u5931\u8D25\uFF1A${importErrorMessage(error).slice(0, 160)}`,
+          { batchId, questionIds: targetIds, error: importErrorMessage(error).slice(0, 240) },
+          "import",
+          batchId
+        );
+      } catch {
+      }
+    } finally {
+      if (!finalized && state) {
+        await this.failImportEnrichmentQuietly(spaceId, batchId, new Error("\u51B2\u7A81\u9898\u91CD\u8BD5\u5F02\u5E38\u7EC8\u6B62"));
+        try {
+          this.store.recordAudit(
+            spaceId,
+            "import.enrich.retry.failed",
+            "\u51B2\u7A81\u9898\u91CD\u8BD5\u5F02\u5E38\u7EC8\u6B62",
+            { batchId, questionIds: targetIds },
+            "import",
+            batchId
+          );
+        } catch {
+        }
+      }
+    }
+  }
+  async runImportEnrichmentAnswerBatches(input) {
+    const { spaceId, batchId, sourceName, answerContext, pageMode, readChunkPages, state, candidates } = input;
+    const groups = /* @__PURE__ */ new Map();
+    for (const q2 of candidates) {
+      const rawIndex = q2.source?.chunkIndex;
+      const chunkIndex = typeof rawIndex === "number" && Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : -1;
+      const group2 = groups.get(chunkIndex) ?? [];
+      group2.push(q2);
+      groups.set(chunkIndex, group2);
+    }
+    const batches = [];
+    for (const [chunkIndex, group2] of [...groups.entries()].sort((a2, b2) => a2[0] - b2[0])) {
+      for (let offset = 0; offset < group2.length; offset += 30) {
+        batches.push({ chunkIndex, batchQuestions: group2.slice(offset, offset + 30) });
+      }
+    }
+    for (const { chunkIndex, batchQuestions } of batches) {
+      if (state.budgetBlocked || input.isStopped()) break;
+      const items = batchQuestions.map((q2) => ({
+        id: q2.id,
+        content: q2.content,
+        type: q2.type,
+        options: (q2.options ?? []).map((o2) => ({ key: o2.key, text: o2.text })),
+        subject: q2.subject || void 0
+      }));
+      const pages = pageMode ? readChunkPages(chunkIndex) : void 0;
+      const request = { spaceId, sourceName, context: pageMode ? "" : answerContext, items, batchId };
+      if (pageMode) request.pages = pages;
+      let passA;
+      let passB;
+      try {
+        input.addCalls();
+        passA = await this.ai.answerQuestions({ ...request, passLabel: "\u72EC\u7ACB\u89E3 A" });
+        input.addCalls();
+        passB = await this.ai.answerQuestions({ ...request, passLabel: "\u72EC\u7ACB\u89E3 B" });
+      } catch (error) {
+        input.recordError(state.answers, error);
+        state.answers.unresolved = Math.max(0, state.answers.total - state.answers.filled - state.answers.conflicts);
+        input.persist();
+        continue;
+      }
+      const mapA = new Map((passA?.data ?? []).map((item) => [String(item.id), item]));
+      const mapB = new Map((passB?.data ?? []).map((item) => [String(item.id), item]));
+      let stopAnswers = false;
+      for (const q2 of batchQuestions) {
+        if (state.budgetBlocked || input.isStopped()) {
+          stopAnswers = true;
+          break;
+        }
+        const first2 = mapA.get(q2.id);
+        const second = mapB.get(q2.id);
+        if (!first2?.solvable || !second?.solvable || !first2.answer || !second.answer) continue;
+        const subjective = SUBJECTIVE_QUESTION_TYPES.includes(q2.type);
+        let agree = false;
+        let judgeReason = "";
+        if (subjective) {
+          const textA = first2.answer.answerText || String(first2.answer.answer?.reference ?? "") || first2.reasoning || JSON.stringify(first2.answer.answer ?? {});
+          const textB = second.answer.answerText || String(second.answer.answer?.reference ?? "") || second.reasoning || JSON.stringify(second.answer.answer ?? {});
+          input.addCalls();
+          try {
+            const judged = await this.ai.judgeAnswerAgreement({
+              spaceId,
+              content: q2.content,
+              type: q2.type,
+              first: textA,
+              second: textB,
+              batchId
+            });
+            agree = Boolean(judged?.data?.agree);
+            judgeReason = String(judged?.data?.reason ?? "");
+          } catch (error) {
+            input.recordError(state.answers, error);
+            if (isAiStopError(error)) {
+              stopAnswers = true;
+              break;
+            }
+            continue;
+          }
+        } else {
+          agree = this.objectiveAnswersAgree(q2.type, first2.answer, second.answer);
+        }
+        const confidence = Math.round(Math.max(0, Math.min(Number(first2.confidence) || 0, Number(second.confidence) || 0)) * 100) / 100;
+        let fresh;
+        try {
+          fresh = this.store.getQuestion(spaceId, q2.id);
+        } catch {
+          continue;
+        }
+        if (fresh.status === "archived" || fresh.updatedAt !== q2.updatedAt) continue;
+        if (fresh.answerSource !== input.candidateSource) continue;
+        try {
+          if (agree) {
+            this.store.updateQuestion(spaceId, q2.id, {
+              answer: first2.answer.answer,
+              answerText: first2.answer.answerText || first2.reasoning?.slice(0, 200) || "",
+              explanation: q2.explanation?.trim() ? q2.explanation : first2.answer.explanation || first2.reasoning || "",
+              answerSource: "ai_verified",
+              answerStatus: "ready",
+              answerConfidence: confidence,
+              answerVerifiedAt: nowIso(),
+              answerReasoning: first2.reasoning || first2.answer.explanation || "",
+              status: subjective ? "needs_review" : "active"
+            });
+            state.answers.filled = (state.answers.filled ?? 0) + 1;
+          } else {
+            this.store.updateQuestion(spaceId, q2.id, {
+              answerSource: "ai_conflict",
+              answerStatus: "conflict",
+              answerConfidence: confidence,
+              answerVerifiedAt: nowIso(),
+              answerDraft: JSON.stringify({
+                first: { answer: first2.answer.answer, answerText: first2.answer.answerText, confidence: first2.confidence, evidence: first2.evidence, reasoning: first2.reasoning },
+                second: { answer: second.answer.answer, answerText: second.answer.answerText, confidence: second.confidence, evidence: second.evidence, reasoning: second.reasoning },
+                judgeReason: judgeReason || void 0
+              }).slice(0, 6e3),
+              status: "needs_review"
+            });
+            state.answers.conflicts = (state.answers.conflicts ?? 0) + 1;
+          }
+        } catch (error) {
+          input.recordError(state.answers, error);
+        }
+      }
+      state.answers.unresolved = Math.max(0, state.answers.total - state.answers.filled - state.answers.conflicts);
+      input.persist();
+      if (stopAnswers || state.budgetBlocked || input.isStopped()) break;
+    }
+    state.answers.unresolved = Math.max(0, state.answers.total - state.answers.filled - state.answers.conflicts);
+    input.persist();
   }
   importDirectoryState(batchId) {
     const root2 = path4.resolve(this.dataDir, "imports");
@@ -92238,6 +93258,15 @@ ${q2.subject ?? ""}`);
         return this.store.listSessionMeta(this.getSpaceId(p));
       case "sessions.tag":
         return this.store.tagSession(this.getSpaceId(p), String(p.sessionId ?? ""), p.tags ?? [], p.title);
+      case "sessions.organize":
+        return this.organizeSession({
+          spaceId: this.getSpaceId(p),
+          text: p.text,
+          sessionId: p.sessionId,
+          sessionTitle: p.title ?? p.sessionTitle,
+          turn: p.turn,
+          source: "manual"
+        });
       case "knowledge.list": {
         const spaceId = this.getSpaceId(p);
         return this.store.listKnowledgeDocs(spaceId);
@@ -92317,6 +93346,14 @@ ${q2.subject ?? ""}`);
         const result2 = this.store.deleteQuestion(this.getSpaceId(p), String(p.id ?? ""));
         return result2 && typeof result2 === "object" ? { ...result2, ok: true } : { ok: true };
       }
+      case "questions.adoptConflict": {
+        const spaceId = this.getSpaceId(p);
+        const candidate = String(p.candidate ?? "");
+        if (candidate !== "first" && candidate !== "second") {
+          throw new LearnError("BAD_REQUEST", "\u5019\u9009\u7B54\u6848\u53EA\u80FD\u662F first \u6216 second\u3002");
+        }
+        return this.store.adoptConflictAnswer(spaceId, String(p.id ?? ""), candidate);
+      }
       case "questions.attempt": {
         const spaceId = this.getSpaceId(p);
         return this.store.recordAttempt(spaceId, p.input);
@@ -92330,7 +93367,12 @@ ${q2.subject ?? ""}`);
       case "quizzes.list":
         return this.store.listQuizzes(this.getSpaceId(p));
       case "quizzes.saveDraft":
-        return this.store.saveQuizDraft(this.getSpaceId(p), String(p.id ?? ""), p.answers ?? {});
+        return this.store.saveQuizDraft(
+          this.getSpaceId(p),
+          String(p.id ?? ""),
+          p.answers ?? {},
+          p.meta
+        );
       case "quizzes.submit": {
         const spaceId = this.getSpaceId(p);
         const quizId = String(p.id ?? "");
@@ -92348,7 +93390,18 @@ ${q2.subject ?? ""}`);
         return quiz;
       }
       case "quizzes.analyze":
-        return this.analyzeQuiz(this.getSpaceId(p), String(p.id ?? ""));
+        return this.analyzeQuiz(this.getSpaceId(p), String(p.id ?? ""), p.force === true);
+      case "quizzes.regrade": {
+        const spaceId = this.getSpaceId(p);
+        return this.store.regradeQuizItem(
+          spaceId,
+          String(p.quizId ?? ""),
+          String(p.itemId ?? ""),
+          Number(p.score),
+          String(p.feedback ?? ""),
+          Array.isArray(p.errorTags) ? p.errorTags.map(String) : void 0
+        );
+      }
       case "graph.get":
         return this.store.getGraphPayload(this.getSpaceId(p), { sessionId: p.sessionId ? String(p.sessionId) : void 0, includePending: Boolean(p.includePending) });
       case "graph.node":
@@ -92428,6 +93481,12 @@ ${q2.subject ?? ""}`);
           per = Math.max(0, Math.min(3, p.similarPerQuestion));
         }
         return this.maybeStartImportEnrichment(spaceId, batchId, per, true);
+      }
+      case "imports.retryConflicts": {
+        const spaceId = this.getSpaceId(p);
+        const batchId = String(p.batchId ?? "").trim();
+        if (!batchId) throw new LearnError("BAD_REQUEST", "\u7F3A\u5C11\u5BFC\u5165\u6279\u6B21\u3002");
+        return this.startImportConflictRetry(spaceId, batchId, p.questionIds);
       }
       case "imports.deleteImpact":
         return this.getImportDeletionImpact(this.getSpaceId(p), String(p.batchId ?? ""));
@@ -92615,29 +93674,34 @@ function contentText(content) {
   }
   return "";
 }
-function installAutoOrganizer(ctx, service) {
+function delay(ms2) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms2)));
+}
+function installAutoOrganizer(ctx, service, timing = {}) {
   if (typeof ctx.on !== "function") return () => {
   };
   let disposed = false;
   const timers = /* @__PURE__ */ new Map();
-  const done = /* @__PURE__ */ new Set();
+  const seen = /* @__PURE__ */ new Set();
   const tails = /* @__PURE__ */ new Map();
-  const allowedKinds = /* @__PURE__ */ new Set(["concept", "mistake", "technique", "formula", "pitfall", "example", "link", "other"]);
+  const debounceMs = Number.isFinite(Number(timing.debounceMs)) ? Math.max(0, Number(timing.debounceMs)) : 1100;
+  const retryDelays = Array.isArray(timing.retryDelaysMs) ? timing.retryDelaysMs.slice(0, 2).map((value) => Math.max(0, Number(value) || 0)) : [1e3, 2e3];
+  const isTutorSession = (session) => {
+    const presets = ctx.get?.("agentPresets");
+    if (typeof presets?.presetForSession !== "function") return false;
+    try {
+      return presets.presetForSession(session) === "ds-learn-tutor";
+    } catch {
+      return false;
+    }
+  };
   const organizer = async (session, event) => {
+    if (disposed) return;
     const store = service.store;
     if (!store.getSettings().autoAnalyze) return;
     const sessionId = String(session?.id ?? "");
     if (!sessionId) return;
-    const sidKey = `${sessionId}:${event.data?.turn ?? ""}:${event.seq ?? ""}`;
-    if (done.has(sidKey)) return;
-    const presets = ctx.get?.("agentPresets");
-    if (typeof presets?.presetForSession !== "function") return;
-    try {
-      const preset = presets?.presetForSession?.(session);
-      if (preset !== "ds-learn-tutor") return;
-    } catch {
-      return;
-    }
+    if (!isTutorSession(session)) return;
     const events = (() => {
       try {
         return session.snapshotEvents?.() ?? [];
@@ -92645,7 +93709,8 @@ function installAutoOrganizer(ctx, service) {
         return [];
       }
     })();
-    const turn = event.data?.turn;
+    const rawTurn = Number(event?.data?.turn);
+    const turn = Number.isInteger(rawTurn) && rawTurn >= 0 ? rawTurn : void 0;
     let start = -1;
     for (let i3 = events.length - 1; i3 >= 0; i3--) {
       if (events[i3]?.type === "turn/start" && events[i3]?.data?.turn === turn) {
@@ -92669,10 +93734,7 @@ function installAutoOrganizer(ctx, service) {
     }
     const user = userParts.join("\n").trim();
     const assistant = assistantParts.join("\n").trim();
-    if (!assistant || (user + assistant).length < 70) {
-      done.add(sidKey);
-      return;
-    }
+    if (!assistant || (user + assistant).length < 70) return;
     let cwd = "";
     try {
       cwd = String(session.header?.cwd ?? session.meta?.cwd ?? "");
@@ -92688,101 +93750,99 @@ function installAutoOrganizer(ctx, service) {
     }
     if (!spaceId) spaceId = store.getSettings().activeSpaceId || store.listSpaces()[0]?.id;
     if (!spaceId) return;
+    const storedTitle = store.getSessionMeta(spaceId, sessionId)?.title?.trim() || "";
+    let liveTitle = "";
     try {
-      const result2 = await service.ai.analyzeTurn({
-        spaceId,
-        sessionId,
-        text: `\u5B66\u751F\uFF1A${user.slice(0, 4e3)}
+      liveTitle = String(session?.title ?? session?.header?.title ?? "").trim();
+    } catch {
+      liveTitle = "";
+    }
+    const sessionTitle = storedTitle || liveTitle || "\u5B66\u4E60\u4F1A\u8BDD";
+    const text = `\u5B66\u751F\uFF1A${user.slice(0, 4e3)}
 
-\u5BFC\u5E08\uFF1A${assistant.slice(0, 8e3)}`,
-        sessionTitle: String(session.title ?? session.header?.title ?? "\u5B66\u4E60\u4F1A\u8BDD"),
-        turn: Number(turn) || void 0
-      });
-      const source = { kind: "session", sessionId, sessionTitle: String(session.title ?? session.header?.title ?? "\u5BFC\u5E08\u4F1A\u8BDD"), turn: Number(turn) || void 0 };
-      const createdNodes = [];
-      for (const n2 of result2.data.nodes.slice(0, 4)) {
-        const kind = allowedKinds.has(n2.kind) ? n2.kind : "concept";
-        let existing = store.findNodeByTitle(spaceId, n2.title, kind);
-        if (existing) {
-          const sessions = [.../* @__PURE__ */ new Set([...existing.sessionIds, sessionId])];
-          if (sessions.length !== existing.sessionIds.length) store.updateNode(spaceId, existing.id, { sessionIds: sessions });
-          continue;
-        }
-        if (n2.parentTitle) {
-          const p = store.findNodeByTitle(spaceId, n2.parentTitle, "concept");
-          if (!p) {
-            try {
-              store.createNode({ spaceId, kind: "concept", title: n2.parentTitle, summary: "", contentMarkdown: "", source, sessionIds: [sessionId], aiGenerated: true, status: "pending" });
-            } catch {
-            }
-          }
-        }
-        const node = store.createNode({
+\u5BFC\u5E08\uFF1A${assistant.slice(0, 8e3)}`;
+    const attempts = 1 + retryDelays.length;
+    let lastError;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (disposed) return;
+      try {
+        const result2 = await service.organizeSession({
           spaceId,
-          kind,
-          title: n2.title,
-          summary: n2.summary,
-          contentMarkdown: n2.contentMarkdown,
-          source,
-          sessionIds: [sessionId],
-          aiGenerated: true,
-          status: "pending",
-          tags: []
+          sessionId,
+          sessionTitle,
+          text,
+          source: "auto",
+          ...turn !== void 0 ? { turn } : {}
         });
-        createdNodes.push({ id: node.id, title: node.title, parentTitle: n2.parentTitle });
-      }
-      for (const c2 of createdNodes) {
-        if (!c2.parentTitle) continue;
-        const parent = store.findNodeByTitle(spaceId, c2.parentTitle, "concept");
-        if (parent && parent.id !== c2.id) {
-          try {
-            store.updateNode(spaceId, c2.id, { parentId: parent.id });
-          } catch {
-          }
-        }
-      }
-      for (const e3 of result2.data.edges.slice(0, 6)) {
-        const from = store.findNodeByTitle(spaceId, e3.fromTitle);
-        const to2 = store.findNodeByTitle(spaceId, e3.toTitle);
-        if (!from || !to2 || from.id === to2.id) continue;
         try {
-          store.createEdge({ spaceId, from: from.id, to: to2.id, relation: e3.relation, aiGenerated: true, status: "pending" });
+          ctx.logger?.info?.(
+            `[ds-learn] auto organizer ${result2.skipped ? "skipped duplicate" : "completed"}: session=${sessionId}${turn !== void 0 ? ` turn=${turn}` : ""} created=${result2.created}`
+          );
         } catch {
         }
+        return;
+      } catch (error) {
+        lastError = error;
+        try {
+          ctx.logger?.warn?.(
+            `[ds-learn] auto organizer attempt ${attempt + 1}/${attempts} failed: ${String(error?.message ?? error).slice(0, 240)}`
+          );
+        } catch {
+        }
+        if (attempt < retryDelays.length) await delay(retryDelays[attempt]);
       }
-      if (createdNodes.length > 0) {
-        store.recordAudit(spaceId, "ai.organize", `AI \u4ECE\u4F1A\u8BDD\u6574\u7406\u4E86 ${createdNodes.length} \u4E2A\u5F85\u786E\u8BA4\u77E5\u8BC6\u70B9`, { sessionId, turn, nodes: createdNodes.map((n2) => n2.title) }, "session", sessionId);
-      }
-      done.add(sidKey);
-      if (done.size > 2e3) for (const key of [...done].slice(0, 500)) done.delete(key);
-    } catch (error) {
-      try {
-        ctx.logger?.warn?.("[ds-learn] auto organizer skipped:", error?.message ?? error);
-      } catch {
-      }
-    } finally {
+    }
+    if (disposed) return;
+    const errorMessage = String(lastError?.message ?? lastError ?? "\u672A\u77E5\u9519\u8BEF").slice(0, 600);
+    const errorCode = typeof lastError?.code === "string" ? lastError.code : "";
+    try {
+      store.recordAudit(
+        spaceId,
+        "ai.organize.failed",
+        `AI \u81EA\u52A8\u6574\u7406\u5931\u8D25\uFF08${attempts} \u6B21\u5C1D\u8BD5\uFF09\uFF1A${errorMessage.slice(0, 180)}`,
+        { sessionId, sessionTitle, turn, source: "auto", attempts, errorCode, error: errorMessage },
+        "session",
+        sessionId
+      );
+    } catch {
+    }
+    try {
+      const log = typeof ctx.logger?.error === "function" ? ctx.logger.error : ctx.logger?.warn;
+      log?.call(ctx.logger, `[ds-learn] auto organizer failed after ${attempts} attempts: ${errorMessage.slice(0, 240)}`);
+    } catch {
     }
   };
   let off;
   try {
     off = ctx.on("session/event", (session, event) => {
       if (disposed || event?.type !== "turn/end" || event?.data?.reason?.kind !== "completed") return;
-      const key = `${session?.id}:${event?.data?.turn}:${event?.seq}`;
-      if (timers.has(key) || done.has(key)) return;
+      if (!service.store.getSettings().autoAnalyze) return;
+      const sessionId = String(session?.id ?? "");
+      if (!sessionId) return;
+      const rawTurn = Number(event?.data?.turn);
+      const turn = Number.isInteger(rawTurn) && rawTurn >= 0 ? rawTurn : void 0;
+      const key = `${sessionId}:${turn !== void 0 ? `turn:${turn}` : `seq:${event?.seq ?? ""}`}`;
+      if (timers.has(key) || seen.has(key)) return;
+      seen.add(key);
+      if (seen.size > 2e3) for (const oldKey of [...seen].slice(0, 500)) {
+        if (!timers.has(oldKey)) seen.delete(oldKey);
+      }
       const timer = setTimeout(() => {
         timers.delete(key);
         if (disposed) return;
-        const sid = String(session?.id ?? "");
-        const previous = tails.get(sid) ?? Promise.resolve();
+        const previous = tails.get(sessionId) ?? Promise.resolve();
         const next = previous.catch(() => {
         }).then(() => organizer(session, event));
-        tails.set(sid, next);
-        void next.then(() => {
-          if (tails.get(sid) === next) tails.delete(sid);
-        }, () => {
-          if (tails.get(sid) === next) tails.delete(sid);
-        });
-      }, 1100);
+        tails.set(sessionId, next);
+        void next.then(
+          () => {
+            if (tails.get(sessionId) === next) tails.delete(sessionId);
+          },
+          () => {
+            if (tails.get(sessionId) === next) tails.delete(sessionId);
+          }
+        );
+      }, debounceMs);
       timers.set(key, timer);
     });
   } catch {
@@ -92809,6 +93869,17 @@ async function apply(ctx, config) {
   globalThis.__dsLearnService = service;
   void runPendingLegacySessionCleanup(ctx, store, dataDir).catch(() => {
   });
+  const sweepTimer = setInterval(() => {
+    try {
+      service.sweepExpiredQuizzes();
+    } catch (error) {
+      try {
+        ctx.logger?.warn?.(`[ds-learn] quiz sweep failed: ${String(error?.message ?? error).slice(0, 160)}`);
+      } catch {
+      }
+    }
+  }, 1e4);
+  sweepTimer.unref?.();
   const route = ctx.connection.fetch.register({
     path: "/api/ds-learn/rpc",
     methods: ["POST"],
@@ -92856,6 +93927,10 @@ async function apply(ctx, config) {
     } catch {
     }
     try {
+      clearInterval(sweepTimer);
+    } catch {
+    }
+    try {
       route?.();
     } catch {
     }
@@ -92880,6 +93955,7 @@ async function apply(ctx, config) {
 export {
   apply,
   inject,
+  installAutoOrganizer,
   name,
   resolveDataDir
 };

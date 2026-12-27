@@ -1,11 +1,12 @@
 import React from 'react'
-import type { MasteryBand, QuestionType, QuizConfig, Settings, Space, TodayPayload } from '../../shared/types.ts'
+import type { MasteryBand, QuestionType, TodayPayload } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
 import { Icon, type IconName } from '../icons.tsx'
 import { plainPreview } from '../math.tsx'
 import { Button, Card, InlineNotice, MasteryBadge, ProgressRing, SectionHeader, StatTile } from '../ui.tsx'
 import css from './today.css'
+import { basicQuizUnavailableCopy, buildTodayReviewPrefill } from './today-report-state.ts'
 
 const DUE_PREVIEW = 6
 const WRONG_PREVIEW = 5
@@ -84,17 +85,6 @@ function trimNumber(value: number): string {
 function accuracyOf(stats: TodayPayload['stats']): number | null {
   if (!stats.attempts || stats.attempts <= 0) return null
   return Math.max(0, Math.min(100, Math.round((stats.correct / stats.attempts) * 100)))
-}
-
-/** 任务书指定的复习/小测组卷参数；计划主按钮与“生成复习小测”共用同一份。 */
-function buildReviewPrefill(today: TodayPayload, settings: Settings): QuizConfig {
-  const count = Math.max(3, Math.min(settings.defaultQuestionCount, Math.max(3, today.due.length + today.wrongQuestions.length)))
-  return {
-    mode: 'basic',
-    wrongFirst: true,
-    count,
-    timeLimitSec: settings.defaultTimeLimitSec,
-  }
 }
 
 type QuizSummary = TodayPayload['recentQuizzes'][number]
@@ -213,17 +203,29 @@ function TodayContent({ today, failure, onRetry }: { today: TodayPayload; failur
   const recentQuizzes = today.recentQuizzes
   const onboarding = stats.questions === 0 && stats.nodes === 0
 
-  const prefill = buildReviewPrefill(today, settings)
+  const basicAvailable = Math.max(0, Math.trunc(Number(today.quizBasicAvailable) || 0))
+  const smartAvailable = Math.max(0, Math.trunc(Number(today.quizSmartAvailable) || 0))
+  const basicQuizBlocked = basicAvailable <= 0
+  const planIsQuiz = today.plan.action === 'review' || today.plan.action === 'quiz'
+  const prefill = buildTodayReviewPrefill(today, settings, 'basic')
+  const smartPrefill = buildTodayReviewPrefill(today, settings, 'smart')
+  const basicQuizUnavailable = basicQuizUnavailableCopy(smartAvailable)
   const questionCount = prefill.count
   const timeLimit = formatTimeLimit(settings.defaultTimeLimitSec)
-  const openReviewQuiz = () => navigate('quiz', { quizPrefill: prefill })
+  const openReviewQuiz = () => {
+    if (basicQuizBlocked) return
+    navigate('quiz', { quizPrefill: prefill })
+  }
+  const openSmartQuiz = () => navigate('quiz', { quizPrefill: smartPrefill })
 
   const runPlan = () => {
     switch (today.plan.action) {
       case 'bank': navigate('bank'); break
       case 'graph': navigate('graph'); break
       case 'chat': navigate('chat'); break
-      default: navigate('quiz', { quizPrefill: prefill })
+      default:
+        if (basicQuizBlocked) return
+        navigate('quiz', { quizPrefill: prefill })
     }
   }
 
@@ -247,7 +249,7 @@ function TodayContent({ today, failure, onRetry }: { today: TodayPayload; failur
   }
 
   const accuracy = accuracyOf(stats)
-  const ringValue = stats.attempts > 0 && Number.isFinite(stats.avgMastery) ? Math.max(0, Math.min(100, stats.avgMastery)) : null
+  const ringValue = stats.avgMastery !== null && Number.isFinite(stats.avgMastery) ? Math.max(0, Math.min(100, stats.avgMastery)) : null
   const dueRows = showAllDue ? due : due.slice(0, DUE_PREVIEW)
   const hiddenDue = Math.max(0, due.length - DUE_PREVIEW)
   const wrongTop = wrongQuestions.slice(0, WRONG_PREVIEW)
@@ -281,6 +283,10 @@ function TodayContent({ today, failure, onRetry }: { today: TodayPayload; failur
     default:
       break
   }
+  if (planIsQuiz && basicQuizBlocked) {
+    ctaLabel = '暂无可用的基础测验题'
+    planMeta = basicQuizUnavailable
+  }
 
   return (
     <React.Fragment>
@@ -295,9 +301,14 @@ function TodayContent({ today, failure, onRetry }: { today: TodayPayload; failur
           <h2 id="dsl-today-plan-title" className="dsl-today-hero-title">{today.plan.label}</h2>
           <p className="dsl-today-hero-detail">{today.plan.detail}</p>
           <div className="dsl-today-hero-foot">
-            <Button variant="primary" size="lg" iconRight="arrowRight" onClick={runPlan}>
+            <Button variant="primary" size="lg" iconRight="arrowRight" onClick={runPlan} disabled={planIsQuiz && basicQuizBlocked}>
               {ctaLabel}
             </Button>
+            {planIsQuiz && basicQuizBlocked && smartAvailable > 0 ? (
+              <Button variant="secondary" size="lg" icon="quiz" onClick={openSmartQuiz}>
+                改用智能模式 · {smartPrefill.count} 题
+              </Button>
+            ) : null}
             {planMeta ? <span className="dsl-today-hero-meta">{planMeta}</span> : null}
           </div>
         </div>
@@ -311,7 +322,7 @@ function TodayContent({ today, failure, onRetry }: { today: TodayPayload; failur
             <span className="dsl-today-ring-num">{ringValue === null ? '—' : Math.round(ringValue)}</span>
           </ProgressRing>
           <span className="dsl-today-ring-label">平均掌握度</span>
-          <span className="dsl-today-ring-hint">{ringValue === null ? '写下第一份作答后生成' : '来自已评估的知识点'}</span>
+          <span className="dsl-today-ring-hint">{ringValue === null ? '尚未形成评估' : '来自已评估的知识点'}</span>
         </div>
       </Card>
 
@@ -379,7 +390,7 @@ function TodayContent({ today, failure, onRetry }: { today: TodayPayload; failur
           <SectionHeader
             icon="clock"
             title="到期复习"
-            description={due.length > 0 ? '按遗忘风险排序' : undefined}
+            description={due.length > 0 ? '错题优先，按到期紧迫度排序' : undefined}
           />
           {due.length === 0 ? (
             <PanelBlank
@@ -420,7 +431,18 @@ function TodayContent({ today, failure, onRetry }: { today: TodayPayload; failur
             </div>
           )}
           <div className="dsl-today-panel-foot">
-            <Button variant="secondary" icon="quiz" iconRight="arrowRight" onClick={openReviewQuiz}>生成复习小测</Button>
+            {basicQuizBlocked ? (
+              <React.Fragment>
+                <span className="dsl-today-hero-meta">{basicQuizUnavailable}</span>
+                {smartAvailable > 0 ? (
+                  <Button variant="secondary" icon="quiz" onClick={openSmartQuiz}>
+                    改用智能模式 · {smartPrefill.count} 题
+                  </Button>
+                ) : null}
+              </React.Fragment>
+            ) : (
+              <Button variant="secondary" icon="quiz" iconRight="arrowRight" onClick={openReviewQuiz}>生成复习小测</Button>
+            )}
           </div>
         </Card>
 

@@ -1,10 +1,11 @@
 import React from 'react'
-import type { MasteryBand, QuizConfig, ReportPayload, Settings, Space } from '../../shared/types.ts'
+import type { MasteryBand, ReportPayload, Settings, Space } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl, type DslAppApi } from '../app.tsx'
 import { Icon, type IconName } from '../icons.tsx'
 import { Button, Card, IconButton, InlineNotice, MasteryBadge, PageHeader, SectionHeader, StatTile } from '../ui.tsx'
 import css from './reports.css'
+import { basicQuizUnavailableCopy, buildReportPrefill } from './today-report-state.ts'
 
 const BAND_ORDER: MasteryBand[] = ['none', 'red', 'orange', 'lime', 'green']
 const BAND_LABEL: Record<MasteryBand, string> = {
@@ -95,15 +96,6 @@ function normalizeDistribution(list: ReportPayload['masteryDistribution']): Arra
     const found = list.find(item => item.band === band)
     return { band, label: BAND_LABEL[band], count: Math.max(0, Math.round(found?.count ?? 0)) }
   })
-}
-
-function buildPrefill(settings: Settings, count: number, wrongFirst: boolean): QuizConfig {
-  return {
-    mode: 'basic',
-    wrongFirst,
-    count: Math.max(3, Math.min(settings.defaultQuestionCount, Math.max(3, count))),
-    timeLimitSec: settings.defaultTimeLimitSec,
-  }
 }
 
 export function ReportsPage() {
@@ -221,6 +213,10 @@ function ReportsBoard({ report, failure, onRetry }: { report: ReportPayload; fai
   const trendWrong = Math.max(0, trendAttempts - trendCorrect)
   const hasAttempts = report.totalAttempts > 0
   const retention = typeof report.retention === 'number' && Number.isFinite(report.retention) ? report.retention : null
+  const basicQuizBlocked = report.quizBasicAvailable <= 0
+  const smartQuizAvailable = Math.max(0, Math.trunc(Number(report.quizSmartAvailable) || 0))
+  const basicQuizUnavailable = basicQuizUnavailableCopy(smartQuizAvailable)
+  const smartErrorPrefill = buildReportPrefill(settings, settings.defaultQuestionCount, false, smartQuizAvailable, 'smart')
   const next = chooseNextStep({ report, settings, space: activeSpace, navigate })
   const updatedAt = formatDateTime(report.generatedAt)
 
@@ -246,8 +242,10 @@ function ReportsBoard({ report, failure, onRetry }: { report: ReportPayload; fai
         />
         <StatTile
           label="独立正确率"
-          value={percentValue(report.independentAccuracy, hasAttempts)}
-          hint="仅统计无提示的作答"
+          value={report.independentCount > 0 && report.independentAccuracy !== null
+            ? percentValue(report.independentAccuracy, true)
+            : <span className="dsl-reports-stat-quiet">数据不足</span>}
+          hint={report.independentCount > 0 ? `基于 ${report.independentCount} 次无提示作答` : '还没有无提示作答样本'}
           icon="lightbulb"
         />
         <StatTile
@@ -395,17 +393,30 @@ function ReportsBoard({ report, failure, onRetry }: { report: ReportPayload; fai
             <ReportsBlank
               icon="flag"
               title="还没有错因记录"
-              text="完成一次带错因分析的测验后，这里会出现你的高频错因。"
-              action={
+              text={basicQuizBlocked
+                ? basicQuizUnavailable
+                : '完成一次带错因分析的测验后，这里会出现你的高频错因。'}
+              action={basicQuizBlocked ? (
+                smartQuizAvailable > 0 ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    iconRight="arrowRight"
+                    onClick={() => navigate('quiz', { quizPrefill: smartErrorPrefill })}
+                  >
+                    改用智能模式 · {smartErrorPrefill.count} 题
+                  </Button>
+                ) : undefined
+              ) : (
                 <Button
                   variant="ghost"
                   size="sm"
                   iconRight="arrowRight"
-                  onClick={() => navigate('quiz', { quizPrefill: buildPrefill(settings, settings.defaultQuestionCount, false) })}
+                  onClick={() => navigate('quiz', { quizPrefill: buildReportPrefill(settings, settings.defaultQuestionCount, false, report.quizBasicAvailable) })}
                 >
                   开始一次测验
                 </Button>
-              }
+              )}
             />
           ) : (
             <React.Fragment>
@@ -438,7 +449,9 @@ function ReportsBoard({ report, failure, onRetry }: { report: ReportPayload; fai
           <SectionHeader
             icon="target"
             title="掌握度最需关注"
-            description={radar.length > 0 ? '按掌握度从低到高，最多显示 8 个' : undefined}
+            description={radar.length > 0
+              ? `按掌握度从低到高，最多显示 8 个${report.strongest ? ` · 最稳「${report.strongest.title}」${Math.round(clamp100(report.strongest.value))} 分` : ''}`
+              : undefined}
           />
           {radar.length === 0 ? (
             <ReportsBlank
@@ -495,10 +508,14 @@ function ReportsBoard({ report, failure, onRetry }: { report: ReportPayload; fai
           </div>
           <h2 className="dsl-reports-next-title">{next.title}</h2>
           <p className="dsl-reports-next-text">{next.text}</p>
+          {next.note ? <p className="dsl-reports-next-text">{next.note}</p> : null}
           </div>
           <div className="dsl-reports-next-foot">
-            <Button variant="primary" icon={next.icon} iconRight="arrowRight" onClick={next.run}>{next.cta}</Button>
-            {next.meta ? <span className="dsl-reports-next-meta">{next.meta}</span> : null}
+            <Button variant="primary" icon={next.icon} iconRight="arrowRight" onClick={next.run} disabled={next.disabled}>{next.cta}</Button>
+            {next.smart ? (
+              <Button variant="secondary" icon="sparkles" onClick={next.smart.run}>{next.smart.label}</Button>
+            ) : null}
+            {!next.disabled && next.meta ? <span className="dsl-reports-next-meta">{next.meta}</span> : null}
           </div>
         </Card>
 
@@ -528,6 +545,9 @@ type NextStep = {
   cta: string
   icon: IconName
   meta?: string
+  disabled?: boolean
+  note?: string
+  smart?: { label: string; run: () => void }
   run: () => void
 }
 
@@ -547,9 +567,22 @@ function chooseNextStep({ report, settings, space, navigate }: {
   const topTag = [...report.errorTags].sort((a, b) => b.count - a.count)[0]
   const limit = formatTimeLimit(settings.defaultTimeLimitSec)
   const timeMeta = (count: number) => `${count} 题 · ${limit ? `限时 ${limit}` : '不限时'}`
+  const basicAvailable = Math.max(0, Math.trunc(Number(report.quizBasicAvailable) || 0))
+  const smartAvailable = Math.max(0, Math.trunc(Number(report.quizSmartAvailable) || 0))
+  const basicBlocked = basicAvailable <= 0
+  const basicNote = basicBlocked ? basicQuizUnavailableCopy(smartAvailable) : undefined
+  const smartStep = (desiredCount: number, wrongFirst: boolean): NextStep['smart'] => {
+    if (!basicBlocked || smartAvailable <= 0) return undefined
+    const prefill = buildReportPrefill(settings, desiredCount, wrongFirst, smartAvailable, 'smart')
+    return {
+      label: `改用智能模式 · ${prefill.count} 题`,
+      run: () => navigate('quiz', { quizPrefill: prefill }),
+    }
+  }
 
   if (attempts < 3) {
-    const prefill = buildPrefill(settings, settings.defaultQuestionCount, false)
+    const desired = Math.max(1, settings.defaultQuestionCount)
+    const prefill = buildReportPrefill(settings, desired, false, basicAvailable)
     return {
       title: '先完成一次测验',
       text: attempts === 0
@@ -557,8 +590,11 @@ function chooseNextStep({ report, settings, space, navigate }: {
         : '再完成一两次测验，报告会更可靠。现在只有几段作答，还不足以判断哪里稳、哪里需要回看。',
       cta: '开始一次测验',
       icon: 'quiz',
-      meta: timeMeta(prefill.count),
-      run: () => navigate('quiz', { quizPrefill: prefill }),
+      meta: basicBlocked ? undefined : timeMeta(prefill.count),
+      disabled: basicBlocked,
+      note: basicNote,
+      smart: smartStep(desired, false),
+      run: () => { if (!basicBlocked) navigate('quiz', { quizPrefill: prefill }) },
     }
   }
 
@@ -576,7 +612,8 @@ function chooseNextStep({ report, settings, space, navigate }: {
   }
 
   if (errorTotal >= 3 || (attempts >= 3 && report.accuracy < 0.7)) {
-    const prefill = buildPrefill(settings, Math.max(3, errorTotal || 5), true)
+    const desired = Math.max(1, errorTotal || settings.defaultQuestionCount)
+    const prefill = buildReportPrefill(settings, desired, true, basicAvailable)
     return {
       title: '做一组错题小测',
       text: topTag
@@ -584,13 +621,18 @@ function chooseNextStep({ report, settings, space, navigate }: {
         : '最近的作答里还有几个没弄透的地方。用一组错题优先的小测，把它们找出来。',
       cta: '开始错题小测',
       icon: 'quiz',
-      meta: timeMeta(prefill.count),
-      run: () => navigate('quiz', { quizPrefill: prefill }),
+      meta: basicBlocked ? undefined : timeMeta(prefill.count),
+      disabled: basicBlocked,
+      note: basicNote,
+      smart: smartStep(desired, true),
+      run: () => { if (!basicBlocked) navigate('quiz', { quizPrefill: prefill }) },
     }
   }
 
-  const prefill = buildPrefill(settings, settings.defaultQuestionCount, report.errorTags.length > 0)
-  const strongest = radarSorted[radarSorted.length - 1]
+  const desired = Math.max(1, settings.defaultQuestionCount)
+  const wrongFirst = report.errorTags.length > 0
+  const prefill = buildReportPrefill(settings, desired, wrongFirst, basicAvailable)
+  const strongest = report.strongest
   return {
     title: '把稳的地方再走深一步',
     text: strongest
@@ -598,8 +640,11 @@ function chooseNextStep({ report, settings, space, navigate }: {
       : '目前的作答状态不错。换一组题或一个新的问法，把“会用”变成“讲得清”。',
     cta: '再做一组练习',
     icon: 'quiz',
-    meta: timeMeta(prefill.count),
-    run: () => navigate('quiz', { quizPrefill: prefill }),
+    meta: basicBlocked ? undefined : timeMeta(prefill.count),
+    disabled: basicBlocked,
+    note: basicNote,
+    smart: smartStep(desired, wrongFirst),
+    run: () => { if (!basicBlocked) navigate('quiz', { quizPrefill: prefill }) },
   }
 }
 

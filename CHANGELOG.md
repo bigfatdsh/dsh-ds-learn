@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.13.0 — 2026-12-27
+
+全模块稳定 + 测验来源选择：测验可按原题/AI/混合组卷并严格 quota；冲突/缺答案题隔离与人工采用；判分/分析/草稿恢复、AI 变式、工具、知识库/讲义、备份、Today/Reports、图谱/组织的一轮稳定修复。**离线 382/382；真实 v10→v11 迁移与 142 题快照副本验证通过；未真实调用模型做测验组卷/判分；真实库仍无 quizzes/attempts。**
+
+### 测验来源与判分安全
+
+- `QuizConfig.questionOrigin: original|ai|mixed`（默认 `mixed`）：原题 = `aiGenerated=false && source.kind!=='ai'`，AI = `aiGenerated || source.kind==='ai'`；原题模式禁止 AI 补题；严格 quota；count-only 预填不再五等分；`knowledgeNodeIds` 透传与清除；三选一 UI，摘要/历史/报告显示来源。
+- 所有来源排除 `ai_conflict` / `missing`（新卷不选；旧卷提交、旧 pending 同样隔离、不送 AI）；空答不建 Attempt、不计错题/Stats/掌握度，`GradedBy='unanswered'`、report `unansweredCount`；`questions.attempt` 禁止伪造 quizId/itemId。
+- 冲突人工复核：Bank 详情展示两轮答案/推理/证据/置信度/judgeReason；`questions.adoptConflict` 真正写答案/清 draft/写 audit/事务；旧假确认采用被拦截；`imports.retryConflicts` 只重试选中冲突；Enrichment `done+conflicts` 状态改 warning。
+- AI 变式：按 subject/difficulty 严格过滤并补额、strict type、统一指纹去重（含 seeds/原题）、忽略模型 parent、`answerSource=ai_generated`；`autoVariants=false` 时禁用并明确提示。
+- 判分/分析：`quizzes.analyze` 部分成功返回已批改 quiz + `analysisError`；缓存/`force`、`analyzed` 持久化；改判清 AI analysis / status graded 并写审计事务；`submittedAt` 服务端按 deadline / now；10s 后台 sweeper + 宽限、unread/unref；v11 `quizzes.draft_meta` 保存 confidence/hints/duration 并支持迟到恢复；自动/退出交卷等待图片上传且有限重试；归档后历史统计不消失。
+
+### 工具、知识库/讲义、备份与设置
+
+- 工具：`learn_record_answer` 对不可自动判分题拒绝假成功、选择题严格解析；`learn_search_bank` 返回 options/status/conflict/parent 等，标签范围优先会话标签，显式 space 权限守卫；`learn_add_question` 校验；`learn_add_knowledge` 正确 update；`learn_search_knowledge` 带 `indexOnly`/`inputMode` 提示。
+- 知识库/讲义：字段级截断提示；Markdown 正文编辑回写 re-chunk/audit/清 answerRef；并发单飞、来源引用后验、显式 tag；页面模式每块非全文前缀与 search `indexOnly` 标记；chunks/meta 一致；知识库删除在 answer provenance 保留时给显式 warning；顺序重复生成讲义仍可新建。
+- 备份：补齐缺失表（jobs/audit/import chunks/ownership/settings/space），**仍只导出、无恢复**；UI 明示不含恢复/附件。
+- 设置/任务：移除 autoCapture 开关；今日预算 + 刷新 `ai.status`、中文 job kind、版本从 bootstrap 读取。
+
+### Today / Reports / 图谱与组织
+
+- Today/Reports：`avgMastery` 仅已评估 confirmed（无则 null/空态）、分布排除 pending、`independentAccuracy` 为 null/带样本数、独立样本保留 import 无提示、到期间隔算法 + 60 上限、预填使用 `quizBasicAvailable`/`quizSmartAvailable`（basic=49 / smart=97 为当前数学范围快照，真实库以现场为准）、标签先过滤再 limit、真实 quizCount、strongest 全量、headline/plan 统一。
+- 图谱/组织：pending 边支持确认/编辑/拒绝/删除；自动整理重试 2 次、幂等去重审计、失败审计、隐式父节点计数、sessionTitle 优先 session_meta；手动 `sessions.organize`（需显式 text；无 UI 按钮）；Graph 节点范围清除。
+
+### 验证
+
+- 已执行（2026-12-27，macOS，Node v24.22.3）：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **382/382** 通过（0 fail/skip/cancel/todo，约 21.6s）；`node scripts/build.mjs` 成功；`node scripts/check.mjs` **45/45** 通过。
+- 新增/调整测试：`v013-backend`（11）、`v013-batch2`（11）、`v013-today-report`（14）、`v013-tutor-tools`（10）、`v013-knowledge-handout`（9）、`ai-quiz-variants`（5）、`client-conflict-answer`（8）、`client-graph-edge-actions`（7）、`client-knowledge-edit`（9）、`client-quiz-state`（22）、`client-settings-ui`（6）、`session-organizer`（6）及 import-state/deletion/enrichment/store 回归。
+- 真实 v10→v11 迁移副本无损：旧 19 张表旧列逐行一致、v11 加 `quizzes.draft_meta`；真实 142 题快照副本（fake AI）：count-only 5 basic 成功、三种来源、冲突/missing 选中 0、空答 attempts 0 / unanswered 4；真实库只读：`user_version=11`、integrity ok、142 题 / 71 相似 / 17 冲突 / 1 资料 / **quizzes 0 / attempts 0** / jobs 101。**未真实调用模型做测验组卷/判分**，真实模型批改/分析质量未验证。
+- 独立审查：backend PASS（P2 version/知识索引/审计事务已补）、quiz-gen PASS、ui-review 无 P0/P1（后续已补节点范围清除/可用题量/上传等待/改判 stale/reject 文案）、test PASS、migration PASS。
+- 安装：v0.13.0 已构建并通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.13.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+
+### 剩余边界
+
+- 真实模型批改/分析质量未真实验证；真实库仍无 quizzes/attempts。
+- 客观题无 errorTags（不伪造）；讲义顺序重复生成仍可新建（并发单飞已做）；backup 无恢复（UI 明示）；页面索引正文编辑后仍保守保留 indexOnly/前缀；`callsUsed` 可为逻辑计数。
+- 旧 settings autoCapture 字段遗留但 UI 已移除；`sessions.organize` 无历史正文读取须显式传 text、无 UI 按钮。
+- 真实库本次只读核对，未写入测验/作答；v0.12 的 17 个 `ai_conflict` 仍需人工复核（v0.13.0 新增采用候选流程，但不等于自动清零）。
+
 ## 0.12.0 — 2026-12-27
 
 提交后自动 AI 补全 + 原题来源修复：分类字段、缺答案双解验证、相似子题。v0.10.0 从预览关键路径移除的缺答案双解与相似题，在 v0.12.0 以**提交后后台补全阶段**重新提供（预览前仍不自动执行）。**离线 264/264 与真实库补全到 done 已验证；仍有 17 个 `ai_conflict` 待人工复核，不是“全部答案已生成”。**

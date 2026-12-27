@@ -14,6 +14,143 @@ function errorText(error: any, fallback: string): string {
   return String(error?.message ?? error?.rpcError?.message ?? fallback)
 }
 
+// KNOWLEDGE_EDIT_HELPERS_START
+interface KnowledgeEditState {
+  docId: string
+  title: string
+  tagsText: string
+  text: string
+}
+
+interface KnowledgeEditPatch {
+  title?: string
+  tags?: string[]
+  text?: string
+}
+
+interface KnowledgeHandoutNotice {
+  warnings: string[]
+  truncated: boolean
+  coverageLines: string[]
+  coverageText: string
+}
+
+function plainRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {}
+}
+
+function knowledgeEditFromDoc(doc: KnowledgeDoc): KnowledgeEditState {
+  return { docId: doc.id, title: doc.title, tagsText: doc.tags.join('，'), text: doc.text }
+}
+
+function parseKnowledgeTags(raw: string): string[] {
+  const tags: string[] = []
+  for (const piece of raw.split(/[,，、\r\n]+/)) {
+    const tag = piece.trim()
+    if (tag && !tags.includes(tag)) tags.push(tag)
+  }
+  return tags
+}
+
+function knowledgeEditError(edit: KnowledgeEditState): string {
+  if (!edit.title.trim()) return '请填写资料标题。'
+  if (!edit.text.trim()) return '资料正文不能为空，请输入 Markdown 内容。'
+  return ''
+}
+
+function knowledgeEditPatch(edit: KnowledgeEditState, original: KnowledgeDoc): KnowledgeEditPatch {
+  const patch: KnowledgeEditPatch = {}
+  const title = edit.title.trim()
+  const tags = parseKnowledgeTags(edit.tagsText)
+  if (title !== original.title) patch.title = title
+  if (JSON.stringify(tags) !== JSON.stringify(original.tags)) patch.tags = tags
+  if (edit.text !== original.text) patch.text = edit.text
+  return patch
+}
+
+function knowledgeSummaryFromDoc(doc: KnowledgeDoc): KnowledgeDocSummary {
+  return {
+    id: doc.id,
+    spaceId: doc.spaceId,
+    title: doc.title,
+    kind: doc.kind,
+    tags: doc.tags,
+    source: doc.source,
+    importBatchId: doc.importBatchId,
+    chunkCount: doc.chunkCount,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  }
+}
+
+function knowledgeDocIsPageIndex(doc: Pick<KnowledgeDocSummary, 'source'> & { meta?: Record<string, unknown>; text?: string }): boolean {
+  if (plainRecord(doc.source).inputMode === 'pages') return true
+  if (plainRecord(doc.meta).inputMode === 'pages') return true
+  const text = typeof doc.text === 'string' ? doc.text.trimStart() : ''
+  return text.startsWith('【题目优先索引：') || text.startsWith('【题目索引｜非全文】')
+}
+
+function countValue(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : null
+}
+
+function knowledgeHandoutNotice(doc: { source?: Record<string, unknown>; meta?: Record<string, unknown> }): KnowledgeHandoutNotice {
+  const source = plainRecord(doc.source)
+  const meta = plainRecord(doc.meta)
+  const warnings: string[] = []
+  for (const raw of [
+    ...(Array.isArray(meta.warnings) ? meta.warnings : []),
+    ...(Array.isArray(source.warnings) ? source.warnings : []),
+  ]) {
+    const warning = typeof raw === 'string' ? raw.trim() : ''
+    if (warning && !warnings.includes(warning)) warnings.push(warning)
+  }
+  const coverage = plainRecord(meta.coverage)
+  const docs = plainRecord(coverage.docs)
+  const nodes = plainRecord(coverage.nodes)
+  const questions = plainRecord(coverage.questions)
+  const limits = plainRecord(coverage.limits)
+  const coverageLines: string[] = []
+  let gap = false
+
+  const docsTotal = countValue(docs.total)
+  const docsIncluded = countValue(docs.included)
+  if (docsTotal !== null && docsIncluded !== null && (docsTotal > 0 || docsIncluded > 0)) {
+    let line = `资料：纳入 ${docsIncluded}/${docsTotal} 份`
+    const partial = countValue(docs.partial) ?? 0
+    const omitted = countValue(docs.omitted) ?? 0
+    if (partial > 0) line += `，节选 ${partial} 份`
+    if (omitted > 0) line += `，未纳入 ${omitted} 份`
+    coverageLines.push(line)
+    if (docsIncluded < docsTotal) gap = true
+  }
+  const nodesTotal = countValue(nodes.total)
+  const nodesIncluded = countValue(nodes.included)
+  if (nodesTotal !== null && nodesIncluded !== null && (nodesTotal > 0 || nodesIncluded > 0)) {
+    coverageLines.push(`知识点：纳入 ${nodesIncluded}/${nodesTotal} 个`)
+    if (nodesIncluded < nodesTotal) gap = true
+  }
+  const questionsTotal = countValue(questions.total)
+  const questionsIncluded = countValue(questions.included)
+  if (questionsTotal !== null && questionsIncluded !== null && (questionsTotal > 0 || questionsIncluded > 0)) {
+    coverageLines.push(`例题：纳入 ${questionsIncluded}/${questionsTotal} 道`)
+    if (questionsIncluded < questionsTotal) gap = true
+  }
+  const perDocChars = countValue(limits.perDocChars)
+  const materialCorpusChars = countValue(limits.materialCorpusChars)
+  if (perDocChars !== null || materialCorpusChars !== null) {
+    const parts: string[] = []
+    if (perDocChars !== null) parts.push(`每份 ${perDocChars} 字`)
+    if (materialCorpusChars !== null) parts.push(`资料合计 ${materialCorpusChars} 字`)
+    coverageLines.push(`长度上限：${parts.join('、')}`)
+  }
+  const truncated = source.truncated === true || meta.truncated === true || gap
+  return { warnings, truncated, coverageLines, coverageText: coverageLines.join('；') }
+}
+// KNOWLEDGE_EDIT_HELPERS_END
+
 interface KnowledgeDeleteState {
   doc: KnowledgeDoc
   impact: KnowledgeDeleteImpact | null
@@ -38,12 +175,19 @@ export function KnowledgePage(): React.ReactElement {
   const [detailLoading, setDetailLoading] = React.useState(false)
   const [handoutBusy, setHandoutBusy] = React.useState(false)
   const [deleteState, setDeleteState] = React.useState<KnowledgeDeleteState | null>(null)
+  const [editing, setEditing] = React.useState<KnowledgeEditState | null>(null)
+  const [saving, setSaving] = React.useState(false)
+  const [editError, setEditError] = React.useState('')
   const seqRef = React.useRef(0)
   const detailSeqRef = React.useRef(0)
   const deleteSeqRef = React.useRef(0)
   const deleteLockRef = React.useRef(false)
+  const saveSeqRef = React.useRef(0)
+  const saveLockRef = React.useRef(false)
+  const detailActiveRef = React.useRef(false)
   const spaceIdRef = React.useRef(spaceId)
   spaceIdRef.current = spaceId
+  detailActiveRef.current = detail !== null || detailLoading || editing !== null
 
   const load = React.useCallback(async () => {
     const seq = ++seqRef.current
@@ -65,10 +209,20 @@ export function KnowledgePage(): React.ReactElement {
   React.useEffect(() => {
     detailSeqRef.current += 1
     deleteSeqRef.current += 1
+    saveSeqRef.current += 1
     deleteLockRef.current = false
+    saveLockRef.current = false
     setDetail(null)
     setDetailLoading(false)
     setDeleteState(null)
+    setEditing(null)
+    setSaving(false)
+    setEditError('')
+    return () => {
+      detailSeqRef.current += 1
+      saveSeqRef.current += 1
+      saveLockRef.current = false
+    }
   }, [spaceId])
 
   const generateHandout = async () => {
@@ -79,13 +233,18 @@ export function KnowledgePage(): React.ReactElement {
       dsl.toast(`已生成讲义《${doc.title}》`, 'success')
       await load()
       await dsl.refreshSpaces()
-      setDetail(doc)
+      if (!detailActiveRef.current) setDetail(doc)
     } catch (err: any) {
       dsl.toast(errorText(err, '生成讲义失败。'), 'error')
     } finally { setHandoutBusy(false) }
   }
 
   const openDoc = async (id: string) => {
+    if (saveLockRef.current) return
+    saveSeqRef.current += 1
+    setEditing(null)
+    setSaving(false)
+    setEditError('')
     const seq = ++detailSeqRef.current
     const requestSpaceId = spaceId
     setDetailLoading(true)
@@ -97,6 +256,75 @@ export function KnowledgePage(): React.ReactElement {
       if (seq !== detailSeqRef.current || spaceIdRef.current !== requestSpaceId) return
       dsl.toast(errorText(err, '读取资料失败。'), 'error')
     } finally { if (seq === detailSeqRef.current) setDetailLoading(false) }
+  }
+
+  React.useEffect(() => {
+    if (!editing) return
+    document.getElementById('dsl-kn-edit-title')?.focus({ preventScroll: true })
+  }, [editing?.docId])
+
+  const beginEdit = () => {
+    if (!detail || saving || saveLockRef.current) return
+    setEditing(knowledgeEditFromDoc(detail))
+    setEditError('')
+  }
+
+  const cancelEdit = () => {
+    if (saving || saveLockRef.current) return
+    setEditing(null)
+    setEditError('')
+  }
+
+  const closeDetail = () => {
+    if (saving || saveLockRef.current) return
+    if (editing) {
+      cancelEdit()
+      return
+    }
+    setDetail(null)
+  }
+
+  const saveEdit = async () => {
+    const target = editing
+    const original = detail
+    if (!target || !original || original.id !== target.docId || saving || saveLockRef.current) return
+    const validation = knowledgeEditError(target)
+    if (validation) {
+      setEditError(validation)
+      return
+    }
+    const patch = knowledgeEditPatch(target, original)
+    if (Object.keys(patch).length === 0) {
+      setEditing(null)
+      setEditError('')
+      dsl.toast('没有需要保存的修改。', 'info')
+      return
+    }
+    const seq = ++saveSeqRef.current
+    const requestSpaceId = spaceId
+    saveLockRef.current = true
+    setSaving(true)
+    setEditError('')
+    try {
+      const updated = await api.updateKnowledge(requestSpaceId, target.docId, patch)
+      if (seq !== saveSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      if (!updated || updated.id !== target.docId) {
+        throw new Error('保存结果与当前资料不一致，请刷新后重试。')
+      }
+      saveLockRef.current = false
+      setSaving(false)
+      setDetail(prev => prev && prev.id === updated.id ? updated : prev)
+      setEditing(prev => prev && prev.docId === updated.id ? null : prev)
+      setEditError('')
+      setDocs(prev => prev.map(doc => doc.id === updated.id ? knowledgeSummaryFromDoc(updated) : doc))
+      dsl.toast(`已保存资料，共 ${updated.chunkCount} 个检索片段。`, 'success')
+      await load()
+    } catch (err: any) {
+      if (seq !== saveSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      saveLockRef.current = false
+      setSaving(false)
+      setEditError(errorText(err, '保存资料失败，请重试。'))
+    }
   }
 
   const loadDeleteImpact = React.useCallback((doc: KnowledgeDoc, restoreDetail: boolean) => {
@@ -188,6 +416,8 @@ export function KnowledgePage(): React.ReactElement {
   const goImport = () => dsl.navigate('import')
   const scopeLabel = dsl.activeTag || '全部标签'
   const deleteGuidance = deleteState?.impact ? knowledgeDeleteGuidance(deleteState.impact) : null
+  const pageIndex = detail ? knowledgeDocIsPageIndex(detail) : false
+  const handoutNotice = detail?.kind === 'handout' ? knowledgeHandoutNotice(detail) : null
   return (
     <div className="dsl-kn">
       <style>{css}</style>
@@ -239,6 +469,12 @@ export function KnowledgePage(): React.ReactElement {
                   <div className="dsl-kn-row-title"><Icon name={doc.kind === 'handout' ? 'sparkles' : 'file'} size={16} /> {doc.title}</div>
                   <div className="dsl-kn-row-meta">
                     <Badge tone={doc.kind === 'handout' ? 'accent' : 'neutral'}>{KIND_LABEL[doc.kind] ?? doc.kind}</Badge>
+                    {knowledgeDocIsPageIndex(doc) ? (
+                      <Badge tone="neutral" icon="book" title="页面模式导入的正文是题目索引/无题说明，不是资料全文">题目索引（非全文）</Badge>
+                    ) : null}
+                    {doc.kind === 'handout' && knowledgeHandoutNotice(doc).truncated ? (
+                      <Badge tone="warning" icon="alert" title="生成时部分来源被节选或未纳入，打开讲义查看详情">覆盖不完整</Badge>
+                    ) : null}
                     {doc.tags.map(t => <span key={t} className="dsl-kn-tag">{t}</span>)}
                     <span>{doc.chunkCount} 个片段</span>
                     {doc.importBatchId ? <span>· 导入批次 {doc.importBatchId.slice(-8)}</span> : null}
@@ -254,22 +490,94 @@ export function KnowledgePage(): React.ReactElement {
         ) : null}
       </section>
 
-      <Modal open={!!detail} onClose={() => setDetail(null)} title={detail?.title ?? '资料'} icon={detail?.kind === 'handout' ? 'sparkles' : 'book'} size="lg"
-        footer={detail ? <>
-          <Button onClick={() => setDetail(null)}>关闭</Button>
+      <Modal open={!!detail} onClose={closeDetail} title={detail?.title ?? '资料'} icon={detail?.kind === 'handout' ? 'sparkles' : 'book'} size="lg"
+        footer={detail ? (editing ? <>
+          <Button variant="secondary" onClick={cancelEdit} disabled={saving}>取消</Button>
+          <Button variant="primary" icon="check" loading={saving} disabled={saving} onClick={() => void saveEdit()}>保存修改</Button>
+        </> : <>
+          <Button onClick={closeDetail}>关闭</Button>
+          <Button icon="edit" variant="secondary" onClick={beginEdit}>编辑资料</Button>
           <Button icon="trash" variant="danger" onClick={() => openDelete(detail)}>删除资料</Button>
           <Button icon="download" variant="primary" onClick={() => download(detail)}>下载 Markdown</Button>
-        </> : null}>
+        </>) : null}>
         {detail ? (
           <div className="dsl-kn-detail">
             <div className="dsl-kn-detail-meta">
               <Badge tone={detail.kind === 'handout' ? 'accent' : 'neutral'}>{KIND_LABEL[detail.kind] ?? detail.kind}</Badge>
+              {pageIndex ? <Badge tone="warning" icon="book" title="页面模式导入：正文是题目索引/无题说明，不是资料全文">题目索引（非全文）</Badge> : null}
               <span>标签：{detail.tags.join('、') || '无'}</span>
               {detail.importBatchId ? <span>· 来源导入批次 {detail.importBatchId}</span> : null}
-              {detail.kind === 'handout' ? <span>· 由 AI 汇总当前范围生成</span> : <span>· {detail.chunkCount} 个检索片段</span>}
+              {detail.kind === 'handout' ? <span>· 由 AI 汇总当前范围生成</span> : null}
+              <span>· {detail.chunkCount} 个检索片段</span>
             </div>
             {detail.kind === 'handout' && detail.source?.note ? <div className="dsl-kn-detail-note">{String(detail.source.note)}</div> : null}
-            <div className="dsl-kn-detail-body"><MathText text={detail.text} /></div>
+            {handoutNotice && handoutNotice.warnings.length > 0 ? (
+              <div className="dsl-kn-warnings" role="status">
+                {handoutNotice.warnings.map((warning, index) => (
+                  <div key={`${index}-${warning}`}><Icon name="alert" size={14} /><span>{warning}</span></div>
+                ))}
+              </div>
+            ) : null}
+            {handoutNotice && handoutNotice.truncated ? (
+              <InlineNotice tone="warn" icon="alert">
+                本讲义覆盖不完整：部分资料、知识点或例题仅节选或未纳入，请查看上方提示并结合原文核对。
+              </InlineNotice>
+            ) : null}
+            {handoutNotice && handoutNotice.coverageText ? (
+              <div className="dsl-kn-detail-note"><strong>覆盖情况：</strong>{handoutNotice.coverageText}</div>
+            ) : null}
+            {editing ? (
+              <div className="dsl-kn-edit">
+                <div className="dsl-kn-edit-field">
+                  <label htmlFor="dsl-kn-edit-title">标题</label>
+                  <input
+                    id="dsl-kn-edit-title"
+                    className="dsl-kn-edit-input"
+                    value={editing.title}
+                    onChange={event => setEditing(prev => prev ? { ...prev, title: event.target.value } : prev)}
+                    disabled={saving}
+                    maxLength={240}
+                  />
+                </div>
+                <div className="dsl-kn-edit-field">
+                  <label htmlFor="dsl-kn-edit-tags">标签</label>
+                  <input
+                    id="dsl-kn-edit-tags"
+                    className="dsl-kn-edit-input"
+                    value={editing.tagsText}
+                    onChange={event => setEditing(prev => prev ? { ...prev, tagsText: event.target.value } : prev)}
+                    disabled={saving}
+                    placeholder="用逗号、顿号或换行分隔；留空表示无标签"
+                  />
+                  <div className="dsl-kn-edit-hint">保存后会用于知识库筛选和讲义生成范围。</div>
+                </div>
+                {pageIndex ? (
+                  <InlineNotice tone="info" icon="info">
+                    这是页面模式/题目索引资料：正文仅为题目索引或无题说明，不是资料全文。请保留开头的索引说明；保存后仍按题目索引口径处理，检索片段会带【题目索引｜非全文】标记，不会变成全文。
+                  </InlineNotice>
+                ) : null}
+                <div className="dsl-kn-edit-field">
+                  <div className="dsl-kn-edit-label-row">
+                    <label htmlFor="dsl-kn-edit-text">Markdown 正文</label>
+                    <span>{editing.text.length} 字符</span>
+                  </div>
+                  <textarea
+                    id="dsl-kn-edit-text"
+                    className="dsl-kn-edit-textarea"
+                    value={editing.text}
+                    onChange={event => setEditing(prev => prev ? { ...prev, text: event.target.value } : prev)}
+                    disabled={saving}
+                    rows={16}
+                    spellCheck={false}
+                    placeholder="支持 Markdown 与 $LaTeX$ 公式"
+                  />
+                  <div className="dsl-kn-edit-hint">保存正文会重建检索片段，并清理引用该资料的答案出处引用；题目和答案正文不会被删除。</div>
+                </div>
+                {editError ? <InlineNotice tone="error" icon="alert">{editError}</InlineNotice> : null}
+              </div>
+            ) : (
+              <div className="dsl-kn-detail-body"><MathText text={detail.text} /></div>
+            )}
           </div>
         ) : null}
       </Modal>

@@ -5,7 +5,7 @@ import type {
   QuestionType, Quiz, QuizConfig, QuizResultItem,
 } from '../shared/types.ts'
 import type { RpcResult } from '../shared/rpc.ts'
-import { asNumber, normalizeQuestionType, normalizeTags, nowIso } from '../shared/util.ts'
+import { asNumber, fingerprint, normalizeQuestionType, normalizeTags, nowIso } from '../shared/util.ts'
 import { LearnError, LearnStore } from './store.ts'
 import { normalizeMathMarkdown } from '../shared/math.ts'
 
@@ -16,6 +16,12 @@ export interface AiQuizInput {
   config: QuizConfig
   need: number
   seeds: Array<{ content: string; subject?: string; tags?: string[]; knowledgeTitles?: string[] }>
+  /** Explicit quiz target subject; overrides config.subject for prompting and validation. */
+  subject?: string
+  /** Explicit quiz target difficulty band; 'mixed' or omission disables difficulty filtering. */
+  difficulty?: 'mixed' | 'easy' | 'medium' | 'hard'
+  /** Verified seed parent id supplied by the service; never accepted from model output. */
+  seedParent?: string
   /** Exact per-type quotas the generated variants must fill. */
   typePlan?: Array<{ type: QuestionType; count: number }>
 }
@@ -125,6 +131,23 @@ const TURN_INPUT_MAX_CHARS = 12_500
 const TURN_MAX_TOKENS = 8000
 const TURN_SUMMARY_MAX_CHARS = 240
 const TURN_CONTENT_MAX_CHARS = 1000
+
+/** normalizeQuestionType maps unknown input to 'short'; this distinguishes that fallback from real short aliases. */
+function isRecognizedQuestionTypeValue(value: unknown): boolean {
+  if (normalizeQuestionType(value) !== 'short') return true
+  const raw = String(value ?? '').toLowerCase()
+  return raw === 'short' || raw === '简答' || raw === '简答题'
+}
+
+function subjectKey(value: string): string {
+  return value.trim().toLowerCase()
+}
+
+function matchesDifficultyBand(difficulty: number, band: 'easy' | 'medium' | 'hard'): boolean {
+  if (band === 'easy') return difficulty <= 2.5
+  if (band === 'medium') return difficulty > 2.5 && difficulty < 4
+  return difficulty >= 4
+}
 
 function isTruncationFinishKind(kind: unknown): boolean {
   return typeof kind === 'string' && TRUNCATION_FINISH_KINDS.has(kind.trim().toLowerCase())
@@ -527,9 +550,10 @@ export class LearnAI {
     throw new LearnError('AI_FAILED', String(error?.message ?? error), { jobId: lastJobId })
   }
 
-  private normalizeVariant(raw: any, fallback: { subject?: string; knowledgeTitles?: string[]; parentQuestionId?: string }, opts: { allowIncomplete?: boolean } = {}): QuestionInput | null {
+  private normalizeVariant(raw: any, fallback: { subject?: string; knowledgeTitles?: string[]; parentQuestionId?: string }, opts: { allowIncomplete?: boolean; strictType?: boolean } = {}): QuestionInput | null {
     if (!raw || typeof raw !== 'object') return null
     const allowIncomplete = opts.allowIncomplete === true
+    if (opts.strictType === true && !isRecognizedQuestionTypeValue(raw.type)) return null
     const content = String(raw.content ?? '').trim()
     if (!content) return null
     const type = normalizeQuestionType(raw.type)
@@ -603,12 +627,14 @@ export class LearnAI {
       answer: { ...answer, type },
       answerText: String(raw.answerText ?? '').trim(),
       explanation: String(raw.explanation ?? '').trim(),
-      subject: String(raw.subject ?? fallback.subject ?? '').trim(),
+      subject: String(raw.subject ?? '').trim() || String(fallback.subject ?? '').trim(),
       tags: normalizeTags(raw.tags ?? []).slice(0, 4),
       difficulty: Math.max(1, Math.min(5, Math.round(asNumber(raw.difficulty, 3)))),
       knowledgeTitles: normalizeTags(raw.knowledgeTitles ?? fallback.knowledgeTitles ?? []).slice(0, 3),
-      aiGenerated: true, parentQuestionId: fallback.parentQuestionId ?? (raw.parentQuestionId ? String(raw.parentQuestionId) : undefined),
+      aiGenerated: true,
+      parentQuestionId: fallback.parentQuestionId ? String(fallback.parentQuestionId).trim() || undefined : undefined,
       source: { kind: 'ai', note: 'AI 生成变式' },
+      answerSource: 'ai_generated', answerStatus: 'ready',
       status: incomplete ? 'needs_review' : 'active',
     }
   }
@@ -628,20 +654,38 @@ export class LearnAI {
     const requested = planList.length > 0
       ? planList.reduce((s, p) => s + p.count, 0)
       : Math.max(1, Math.min(QUIZ_VARIANTS_MAX, Math.trunc(Number(input.need)) || 1))
-    const subject = input.config.subject || input.seeds[0]?.subject || '综合'
+    const targetSubject = String(input.subject ?? '').trim() || String(input.config.subject ?? '').trim()
+    const subject = targetSubject || String(input.seeds[0]?.subject ?? '').trim() || '综合'
+    const requestedDifficulty = input.difficulty ?? input.config.difficulty
+    const targetDifficulty = requestedDifficulty === 'easy' || requestedDifficulty === 'medium' || requestedDifficulty === 'hard'
+      ? requestedDifficulty
+      : undefined
+    const difficultyConstraint = targetDifficulty === 'easy'
+      ? 'easy（难度 ≤ 2.5）'
+      : targetDifficulty === 'medium'
+        ? 'medium（2.5 < 难度 < 4）'
+        : targetDifficulty === 'hard'
+          ? 'hard（难度 ≥ 4）'
+          : ''
+    const targetText = [
+      targetSubject ? `目标科目：${targetSubject}；所有题的 subject 必须与目标科目一致（忽略首尾空格与大小写）。` : '',
+      targetDifficulty ? `目标难度：${difficultyConstraint}；所有题的 difficulty 必须落入此区间。` : '',
+    ].filter(Boolean).join('\n')
     const seedText = input.seeds.slice(0, 6).map((s, i) =>
       `错题${i + 1}：${s.content.slice(0, 600)}\n科目：${s.subject ?? subject}；知识点：${(s.knowledgeTitles ?? []).join('、') || '未标注'}`).join('\n---\n')
-    const system = '你是 DS Learn 的命题老师。请围绕学生最近的错题与薄弱知识点，出新的同知识点变式题。题目要清晰、答案唯一、难度略低于原题到原题之间，禁止照抄原题，禁止泄漏答案到题干。数学/公式用 Markdown 与 $LaTeX$ 表达。题型支持 single/multiple/true_false/fill/numeric/short/calculation/essay 八种。未指定题型时可优先出可自动判分的题（single/numeric/fill）；单选给 4 个选项，多选至少 2 个正确选项；简答/计算/论述必须给参考答案与评分要点。'
+    const system = `你是 DS Learn 的命题老师。请围绕学生最近的错题与薄弱知识点，出新的同知识点变式题。题目要清晰、答案唯一，${targetDifficulty ? '难度必须严格符合目标难度，不得忽略难度约束' : '难度略低于原题到原题之间'}，禁止照抄原题，禁止泄漏答案到题干。${targetSubject ? `所有题的 subject 必须为「${targetSubject}」，不得改成其他科目。` : ''}数学/公式用 Markdown 与 $LaTeX$ 表达。题型支持 single/multiple/true_false/fill/numeric/short/calculation/essay 八种。未指定题型时可优先出可自动判分的题（single/numeric/fill）；单选给 4 个选项，多选至少 2 个正确选项；简答/计算/论述必须给参考答案与评分要点。`
     const schema = '{"questions":[{"content":"...","type":"single","options":[{"key":"A","text":"..."}],"answer":{"choice":"A"},"answerText":"A","explanation":"...","difficulty":3,"subject":"数学","tags":["..."],"knowledgeTitles":["..."]}]}'
     const originalPlan = [...planList]
     const remainingByType = new Map<QuestionType, number>(planList.map(p => [p.type, p.count]))
     let remaining = requested
     const variants: QuestionInput[] = []
-    const seenContents = new Set<string>()
     const warnings: string[] = []
     const jobIds: string[] = []
     let firstError: any
-    const contentKey = (content: string) => content.replace(/\s+/g, ' ').trim().toLowerCase()
+    // Match the shared/storage fingerprint's content normalization (NFKC, case, all whitespace,
+    // trailing sentence punctuation). Seed originals are already selected and must not be resold.
+    const contentKey = (content: string) => fingerprint([content])
+    const seenContents = new Set(input.seeds.map(seed => contentKey(seed.content)))
     // Batch at most 12 requested questions per model call. If a call fails or returns fewer
     // than requested, keep what succeeded and use the remaining batch budget to top up the
     // outstanding quota instead of throwing away the whole generation.
@@ -667,7 +711,7 @@ export class LearnAI {
       const priorText = variants.length > 0
         ? `\n\n以下题目已生成，请勿重复（只列题干）：\n${variants.slice(-24).map((q, i) => `${i + 1}. ${q.content.replace(/\s+/g, ' ').slice(0, 100)}`).join('\n')}`
         : ''
-      const inputText = `请生成 ${batchNeed} 道新题，科目：${subject}。${planText}\n参考错题：\n${seedText || '（暂无错题，围绕该科目最近学习内容出题）'}\n\n每道题给出：content, type, options(选择题要有，key 为 A/B/C/D), answer(single: {choice:"A"}；multiple: {choice:["A","C"]}；true_false: {choice:"true"}；fill: {accepted:["..."]}；numeric: {value: 12, tolerance: 0.01}；主观题: {reference:"参考答案", rubric:"评分要点"}), answerText, explanation, difficulty(1-5), subject, tags(最多3个), knowledgeTitles(最多2个).${priorText}`
+      const inputText = `请生成 ${batchNeed} 道新题，科目：${subject}。${targetText ? `\n${targetText}` : ''}${planText}\n参考错题：\n${seedText || '（暂无错题，围绕该科目最近学习内容出题）'}\n\n每道题给出：content, type, options(选择题要有，key 为 A/B/C/D), answer(single: {choice:"A"}；multiple: {choice:["A","C"]}；true_false: {choice:"true"}；fill: {accepted:["..."]}；numeric: {value: 12, tolerance: 0.01}；主观题: {reference:"参考答案", rubric:"评分要点"}), answerText, explanation, difficulty(1-5), subject, tags(最多3个), knowledgeTitles(最多2个).${priorText}`
       try {
         const result = await this.callJson<QuestionInput[]>({
           kind: 'quiz.variants', spaceId: input.spaceId,
@@ -680,8 +724,14 @@ export class LearnAI {
             const seenLocal = new Set(seenContents)
             const quota = new Map<QuestionType, number>(batchPlan.map(p => [p.type, p.count]))
             for (const raw of arr) {
-              const q = this.normalizeVariant(raw, { subject, knowledgeTitles: input.seeds[0]?.knowledgeTitles })
+              const q = this.normalizeVariant(raw, {
+                subject,
+                knowledgeTitles: input.seeds[0]?.knowledgeTitles,
+                parentQuestionId: input.seedParent,
+              }, { strictType: true })
               if (!q) continue
+              if (targetSubject && subjectKey(q.subject ?? '') !== subjectKey(targetSubject)) continue
+              if (targetDifficulty && !matchesDifficultyBand(q.difficulty ?? NaN, targetDifficulty)) continue
               const qType = q.type
               if (!qType) continue
               const key = contentKey(q.content)

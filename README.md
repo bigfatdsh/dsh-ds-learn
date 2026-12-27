@@ -3,7 +3,7 @@
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
 - **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.12.0（提交后 AI 补全 + 原题来源修复；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档）
+- **当前版本**：0.13.0（全模块稳定 + 测验来源选择；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -11,20 +11,20 @@
 
 | 模块 | 能力 |
 |---|---|
-| 会话与标签 | **会话是学习单元**：所有导师会话进入同一个学习工作区，不再按科目新建工作区。每个会话可打多个标签（数学、高数…）；顶栏按标签聚合范围，多个带同一标签的会话共用题库与知识树（同名知识点合并，题目保留来源会话）。顶栏「会话标签」可管理所有历史/新会话的标签。 |
+| 会话与标签 | **会话是学习单元**：所有导师会话进入同一个学习工作区，不再按科目新建工作区。每个会话可打多个标签（数学、高数…）；顶栏按标签聚合范围，多个带同一标签的会话共用题库与知识树（同名知识点合并，题目保留来源会话）。顶栏「会话标签」可管理所有历史/新会话的标签；v0.13.0 起自动整理重试 2 次、幂等去重与失败审计，手动 `sessions.organize` 需显式 text（无 UI 按钮）。 |
 | 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）；支持归档/恢复与永久删除（作答/测验引用阻断，子变题保留）；v0.12.0 起 file/share/text 来源原题 `ai_generated=0`，AI 相似子题以 `parentQuestionId` 关联原题。 |
 | 错题库 | 不是题目副本，而是由作答证据派生的视图：答错自动进入，答对可恢复为「已攻克」；红色身份主题；支持待攻克/已攻克筛选与错题小测。 |
-| 测验 | 创建：选当前标签范围、**按题型填数量**（单选/多选/判断/填空/数值/简答/计算/论述，各 0–20、合计 1–60）、限时、基础/智能模式、错题优先。基础模式只出可自动判分的客观题；智能模式可用主观题，并按缺少的题型让 AI 生成相似变式补齐；题型不足时会明确提示，不偷偷改题型。支持自动保存草稿、断点继续、服务端截止时间、到点自动交卷。 |
-| 知识树 | Canvas 自动布局 + 缩放/平移/适应画面、搜索定位、会话筛选、节点/关系绘制、节点抽屉、附知识点分组、编辑/新增、关联关系、待确认节点确认或移除、掌握度证据链；导入统一跳转导入中心（不再在知识树内嵌分享链接导入）；v0.11.0 起支持节点/关系删除（影响模态、子节点上移、清测验快照引用、保留作答与审计）。 |
+| 测验 | 创建：选当前标签范围、**按题型填数量**（单选/多选/判断/填空/数值/简答/计算/论述，各 0–20、合计 1–60）、限时、基础/智能模式、错题优先。基础模式只出可自动判分的客观题；智能模式可用主观题，并按缺少的题型让 AI 生成相似变式补齐；题型不足时会明确提示，不偷偷改题型。支持自动保存草稿、断点继续、服务端截止时间、到点自动交卷；v0.13.0 起支持来源选择（原题 / AI / 混合，默认混合；原题模式禁 AI 补题、严格 quota），冲突/缺答案题不进入新卷、不送 AI，空答不计作答/错题/掌握度（报告带 `unansweredCount`）。 |
+| 知识树 | Canvas 自动布局 + 缩放/平移/适应画面、搜索定位、会话筛选、节点/关系绘制、节点抽屉、附知识点分组、编辑/新增、关联关系、待确认节点确认或移除、掌握度证据链；导入统一跳转导入中心（不再在知识树内嵌分享链接导入）；v0.11.0 起支持节点/关系删除（影响模态、子节点上移、清测验快照引用、保留作答与审计）；v0.13.0 起待确认边可确认/编辑/拒绝/删除，节点范围可清除。 |
 | 掌握度 | 贝叶斯式证据累加：答对/答错、题目难度、提示次数、作答信心、时间衰减；错题未清红色标记；颜色随证据由红→橙→黄绿→绿连续变化；讲解/作答可追溯。 |
-| 今日学习 | 今日主行动、到期知识、薄弱知识、错题、最近测验、关键统计；从「孩子该练什么」直接进入题单。 |
-| 学习报告 | 正确率/独立正确率/延迟保持率、掌握度分布、14 天趋势、薄弱知识、错因分布与下一步建议。 |
+| 今日学习 | 今日主行动、到期知识、薄弱知识、错题、最近测验、关键统计；从「孩子该练什么」直接进入题单；v0.13.0 起修正到期/预填/真实 quizCount/strongest 等口径。 |
+| 学习报告 | 正确率/独立正确率/延迟保持率、掌握度分布、14 天趋势、薄弱知识、错因分布与下一步建议；v0.13.0 起平均掌握度仅已评估 confirmed（无则空态）、分布排除 pending、独立正确率带样本数/可为 null；归档不丢历史统计。 |
 | 导入中心 | **唯一导入入口**：文件（DOCX / PDF / XLSX / CSV / Markdown / TXT，≤42MB；host RPC body 80MB 容纳 base64）、粘贴文本、DeepSeek 分享链接；旧 `knowledge.import` / `knowledge.generateQuestions` 已禁用。v0.10.0 起关键路径为**题目优先**：PDF / 图片 / Word / Excel 经页面渲染后由 AI 逐页/逐块只提取题目与材料已有答案；预览前不自动执行全文转写、文档分类、知识点/关系抽取、答案区/知识库匹配；缺答案双解验证与相似题在 v0.12.0 提交后由后台 AI 补全（见「AI 补全与来源（v0.12.0）」）。预览显示已分析 x/y 块、失败/阻断块与逐块错误；`partial` 必须显式二次确认（`allowPartial`）才能导入；历史支持真实总数、游标分页与加载更多。v0.10.1 起数学公式经规范化后用 KaTeX 渲染（历史批次无需迁移）。v0.11.0 起导入记录可永久删除（仅删记录保留内容 / 同时删内容，遵守引用阻断与文件清理警告）。详见下方「导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）」与「删除与归档（v0.11.0）」。 |
 | AI 补全（v0.12.0） | 提交后自动在后台做三阶段补全（不阻塞提交）：题目分类字段（subject / 题型复核 / difficulty / tags / explanation）→ 缺答案双解与验证（一致 `ai_verified`、冲突 `ai_conflict`+draft、`unresolved`）→ 按原题生成相似子题（相似题数量 0–3、默认 1）。可手动 `imports.enrich` 重跑；进度、汇总与失败重试见「AI 补全与来源（v0.12.0）」。 |
-| 知识库 | **已导入资料的浏览/检索/讲义/删除页**，不再提供独立导入入口；所有资料通过导入中心导入并一次保存资料正文+分块+标签+导入批次 id，作为模型参考资料（文本导入正文为完整原文；页面导入为明确标注的题目索引文本，非完整原文）。导师工具 `learn_search_knowledge` 按会话标签检索带出处的片段；支持永久删除资料（清理可确定答案出处引用，不影响题目/知识树/作答）。 |
-| 生成讲义 | 知识库中的「一键生成讲义」按当前标签汇总资料、知识树知识点和例题，生成带来源引用、可编辑下载 Markdown 的讲义，并保存回知识库；素材覆盖不完整或正文被截断时会明确提示；受每日 AI 上限与后台任务记录约束。 |
-| 设置 | 外观（主题/动效/晨雾/高对比）、学习节奏、AI 自动化与每日上限、后台模型、任务记录、JSON 备份导出。 |
-| AI 导师 | 独立 `ds-learn-tutor` 预设：复制标准预设完整工具组合（含 todo、web、文档、子代理、工作流等）并加入 `learn_*` 工具；Computer Use 沿用 DSH CUA 默认机制（macOS/Windows 的 `cua_run_code`）。Learn 内不提供预设切换入口。 |
+| 知识库 | **已导入资料的浏览/检索/讲义/删除页**，不再提供独立导入入口；所有资料通过导入中心导入并一次保存资料正文+分块+标签+导入批次 id，作为模型参考资料（文本导入正文为完整原文；页面导入为明确标注的题目索引文本，非完整原文）。导师工具 `learn_search_knowledge` 按会话标签检索带出处的片段；支持永久删除资料（清理可确定答案出处引用，不影响题目/知识树/作答）；v0.13.0 起支持 Markdown 正文编辑回写（re-chunk/audit/清 answerRef）、字段级截断提示与 indexOnly 检索标记。 |
+| 生成讲义 | 知识库中的「一键生成讲义」按当前标签汇总资料、知识树知识点和例题，生成带来源引用、可编辑下载 Markdown 的讲义，并保存回知识库；素材覆盖不完整或正文被截断时会明确提示；受每日 AI 上限与后台任务记录约束；v0.13.0 起同范围并发生成共享一次 AI 调用（单飞）、显式 tag、来源引用后验与节点范围约束；顺序重新生成仍可新建。 |
+| 设置 | 外观（主题/动效/晨雾/高对比）、学习节奏、AI 自动化与每日上限、后台模型、任务记录、JSON 备份导出；v0.13.0 起移除 autoCapture 开关、显示今日预算与刷新 ai.status、中文 job kind、版本从 bootstrap 读取；备份仅导出（无恢复，UI 明示不含恢复/附件）。 |
+| AI 导师 | 独立 `ds-learn-tutor` 预设：复制标准预设完整工具组合（含 todo、web、文档、子代理、工作流等）并加入 `learn_*` 工具；Computer Use 沿用 DSH CUA 默认机制（macOS/Windows 的 `cua_run_code`）。Learn 内不提供预设切换入口；v0.13.0 起 `learn_record_answer` 对不可自动判分题拒绝假成功、`learn_search_bank` 返回选项/状态/冲突/父题等并优先会话标签、`learn_add_knowledge` 正确 update、`learn_search_knowledge` 标注 indexOnly/inputMode。 |
 
 ## 安装
 
@@ -51,7 +51,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源（真实批 `imp_c33da686…` 已补全至 done，见「AI 补全与来源（v0.12.0）」）。v0.12.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.12.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源（真实批 `imp_c33da686…` 已补全至 done）；v0.13.0 全模块稳定与测验来源选择（真实库已迁至 v11，仍无 quizzes / attempts；见「v0.13.0：全模块稳定与测验来源选择」）。v0.13.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.13.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
 
 ### 关键路径（已启用）
 
@@ -139,6 +139,39 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - v0.11 删除/归档能力保持兼容：enrichment 运行中撤销/删除被 `IMPORT_BUSY` 阻止，完成后正常。
 - 已知边界：新补全方法不自动 repair 坏 JSON（分类批次失败后需重跑）；`callsUsed` 不统计内部 repair/仅逻辑调用（真实额度以 `ai_jobs` 为准）；17 个 `ai_conflict` 需人工复核或后续处理（当前没有自动兜底写入）。
 
+## v0.13.0：全模块稳定与测验来源选择
+
+> 当前真实库已迁移到 v11（`user_version=11`、`integrity_check=ok`）；**真实库仍没有 quizzes / attempts**。v0.13.0 的测验、判分、分析、工具等以 fake AI 与真实 142 题快照副本验证为主，**没有真实调用模型做测验组卷或批改**，不把副本结果写成真实模型质量。详见 [docs/verification.md](docs/verification.md)。
+
+### 测验来源选择与判分安全
+
+- `QuizConfig.questionOrigin: 'original' | 'ai' | 'mixed'`（默认 `mixed`）：原题 = `aiGenerated=false && source.kind!=='ai'`；AI = `aiGenerated || source.kind==='ai'`；原题模式禁止 AI 补题；各来源严格按 quota 组卷；count-only 预填不再五等分；`knowledgeNodeIds` 可透传与清除；三选一 UI，来源显示在摘要/历史/报告。
+- **所有来源（原题 / AI / 混合）都排除 `answerSource='ai_conflict'` 与 `missing` 题**：不进入新卷；旧卷提交/旧 pending 同样隔离、不送 AI；空答不建 Attempt、不计错题/Stats/掌握度，`GradedBy='unanswered'`，报告带 `unansweredCount`；`questions.attempt` 禁止伪造 quizId/itemId。
+- 冲突人工复核：Bank 详情展示两轮答案/推理/证据/置信度/judgeReason；`questions.adoptConflict` 采用候选（真正写答案、清 draft、写 audit、事务）；旧假确认采用被拦截；`imports.retryConflicts` 仅重试选中的冲突；Enrichment `done+conflicts` 状态改 warning。
+
+### 判分、分析与 AI 变式
+
+- `quizzes.analyze` 部分成功返回已批改 quiz + `analysisError`；支持缓存/`force`；`analyzed` 持久化；改判清空 AI analysis / status graded 并写审计事务；`submittedAt` 由 server 按 deadline / now 计算；10s 后台 sweeper + 宽限处理 unread/unref；v11 `quizzes.draft_meta` 保存 confidence/hints/duration 并支持迟到恢复；自动/退出交卷等待图片上传并有有限重试；归档后历史统计不消失。
+- AI 变式：按 subject/difficulty 严格过滤并补额、strict type、统一指纹去重（含 seeds/原题）、忽略模型 parent、`answerSource=ai_generated`；`autoVariants=false` 时禁用并明确提示（不静默补题）。
+
+### 工具、知识库、讲义与备份
+
+- 工具：`learn_record_answer` 对不可自动判分题拒绝假成功、选择题严格解析；`learn_search_bank` 返回 options/status/conflict/parent 等，标签范围优先会话标签，显式 space 权限守卫；`learn_add_question` 校验；`learn_add_knowledge` 正确 update；`learn_search_knowledge` 标注 `indexOnly`/`inputMode`。
+- 知识库/讲义：字段级截断提示；Markdown 正文编辑回写 re-chunk / audit / 清 answerRef；并发单飞（同范围共享一次 AI 调用）、来源引用后验、显式 tag；页面模式每块带非全文前缀与 search `indexOnly` 标记；chunks/meta 一致；知识库删除在 answerRef 无法清时给显式 warning；顺序重复生成讲义仍可新建。
+- 备份导出补齐缺失表（含 jobs/audit/import chunks/ownership/settings/space），**仍仅导出、无恢复**，UI 明确标注不含恢复/附件。
+- 设置/任务：移除 autoCapture 开关；设置页今日预算 + 刷新 `ai.status`、中文 job kind、版本从 bootstrap 读取。
+
+### Today / Reports / 图谱与组织
+
+- Today/Reports：`avgMastery` 仅已评估 confirmed（无则 null/空态）、报告分布排除 pending、`independentAccuracy` 为 null/带样本数、独立样本保留 import 无提示、到期间隔算法 + 60 上限、预填用 `quizBasicAvailable` / `quizSmartAvailable`（basic=49 / smart=97 为当前数学范围快照，真实库以现场为准）、标签先过滤再 limit、真实 quizCount、strongest 全量、headline/plan 统一。
+- 图谱/组织：pending 边支持确认/编辑/拒绝（文案）/删除；自动整理重试 2 次、幂等去重审计、失败审计、隐式父节点计数、sessionTitle 优先 session_meta；手动 RPC `sessions.organize`（需显式 text；无 UI 按钮）；Graph 节点范围清除。
+
+### 验证与边界
+
+- 离线门禁（本机复跑）：`tsc --noEmit` exit 0；`node --test` **382/382**；build 成功；`check` 45/45。
+- 真实 v10→v11 迁移副本无损（旧 19 张表旧列逐行一致、v11 加 `quizzes.draft_meta`）；真实 142 题快照副本：count-only 5 basic 成功、三种来源、冲突/missing 选中 0、空答 attempts 0 / unanswered 4；真实库只读 `user_version=11`、integrity ok、142 题 / 71 相似 / 17 冲突 / 1 资料 / **quizzes 0 / attempts 0** / jobs 101。**未真实调用模型做测验组卷/判分**，真实模型批改/分析质量未验证。
+- 剩余边界：客观题无 errorTags（不伪造）；讲义顺序重复生成仍可新建（并发单飞已做）；backup 无恢复（UI 明示）；页面索引正文编辑后仍保守保留 indexOnly/前缀；`callsUsed` 可为逻辑计数；旧设置 autoCapture 字段遗留但 UI 已移除；`sessions.organize` 无历史正文读取须显式传 text、无 UI 按钮。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -160,7 +193,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用且 `dailyAiLimit > 0`（默认 30 次/日）；额度用尽或模型不可用时页面会如实提示，不回退本地文本识别，也不会生成假题目。导入启动与重试在额度为 0 时会被拒绝并显示重置时间；单纯代码判分的客观题仍可正常作答。智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.12.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **264/264** 通过（新增 `test/ai-enrichment.test.mjs`、`test/enrichment-store.test.mjs`、`test/service-enrichment.test.mjs`、`test/client-question-origin.test.mjs` 等；含真实 B1 PDF 渲染 + fake `llm.stream` 回放的 synthetic 6/6 离线 E2E，不是真实 provider 调用）。**v0.12.0 真实运行（已发生）**：真实库已迁至 v10（`integrity_check=ok`、`foreign_key_check=0`）；批次 `imp_c33da686…` 提交后自动补全第 1 轮 `partial`（classification 61/71、answers 40 filled/17 conflicts/1 unresolved、similar 70/71），手动补跑后 `done`；最终 142 题 = 71 原题 + 71 AI 相似子题；71 原题全部 `ai_generated=0`、`subject`/`explanation` 各 71/71，答案来源 `material` 13 / `ai_verified` 41 / `ai_conflict` 17 / `missing` 0（17 冲突仅有 `answerDraft`、`needs_review`、无答案）；71 子题均有 `answerText`/`explanation`/`subject`/`parentQuestionId` 且 parent 存在；AI jobs 101（补全前 42；done 82 / failed 19 / running 0；`dailyAiLimit=500`，今日 jobs 101），新补全 jobs 均有 `batch_id`。**v0.10.0 真实 provider 6/6 证据**（`imp_9714…`）与 v0.10.1 公式只读验证（132 字段/224 片段）保留；v0.12.0 已安装（`application:"applied"`，version 0.12.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.13.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **382/382** 通过（新增 `test/v013-*.test.mjs`、`test/ai-quiz-variants.test.mjs`、`test/client-quiz-state.test.mjs`、`test/client-conflict-answer.test.mjs`、`test/client-knowledge-edit.test.mjs`、`test/client-settings-ui.test.mjs`、`test/session-organizer.test.mjs`、`test/client-graph-edge-actions.test.mjs` 等）。**真实 v10→v11 迁移副本**：旧 19 表旧列逐行一致，v11 加 `quizzes.draft_meta`；真实 142 题快照副本（fake AI）：count-only 5 basic 成功、三种来源、冲突/missing 选中 0、空答 attempts 0 / unanswered 4。**真实库只读**：`user_version=11`、`integrity_check=ok`；142 题 / 71 相似 / 17 冲突 / 1 资料 / **quizzes 0 / attempts 0** / jobs 101——**没有真实调用模型做测验组卷/判分**，真实模型批改/分析质量未验证。**v0.12.0 真实补全**（`imp_c33da686…`：最终 142 题、71 原题 + 71 子题、17 冲突无答案）与 **v0.10.0 真实 provider 6/6**（`imp_9714…`）保留为历史；v0.13.0 已安装（`application:"applied"`，version 0.13.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 
