@@ -10,7 +10,7 @@ export interface TextChunk {
  * never discards the middle: every character is covered; adjacent chunks overlap a little
  * so facts spanning a boundary are still visible to the model.
  */
-export function chunkSourceText(text: string, targetChars = 7000, overlapChars = 400): TextChunk[] {
+export function chunkSourceText(text: string, targetChars = 2500, overlapChars = 250): TextChunk[] {
   const source = String(text ?? '').replace(/\r\n?/g, '\n')
   if (!source.trim()) return []
   const target = Math.max(1200, Math.trunc(targetChars))

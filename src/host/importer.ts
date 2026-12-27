@@ -37,6 +37,37 @@ function tableToMarkdown(rows: unknown[][]): string {
   return [line(clean[0]!), `| ${Array.from({ length: width }, () => '---').join(' | ')} |`, ...clean.slice(1).map(line)].join('\n')
 }
 
+/**
+ * Format-only PDF layout reconstruction: PDF.js often emits glyph runs in drawing order.
+ * Sorting text items by baseline (top → bottom) then x restores readable lines before the
+ * text is sent to the model. No semantic interpretation is performed here.
+ */
+function reconstructPdfPageText(items: any[]): string {
+  const glyphs = (Array.isArray(items) ? items : [])
+    .filter(it => String(it?.str ?? '').trim() !== '' && it?.dir !== 'ttb')
+    .map(it => ({
+      s: String(it.str), x: Number(it.x) || 0, y: Number(it.y) || 0, w: Number(it.width) || 0,
+      h: Number(it.height) || Number(it.fontSize) || 10,
+    }))
+  if (glyphs.length === 0) return ''
+  glyphs.sort((a, b) => Math.abs(b.y - a.y) > 4 ? b.y - a.y : a.x - b.x)
+  const lines: Array<{ y: number; text: string; lastX: number; lastH: number }> = []
+  for (const g of glyphs) {
+    let line = lines[lines.length - 1]
+    if (!line || Math.abs(line.y - g.y) > 4) {
+      line = { y: g.y, text: '', lastX: 0, lastH: g.h }
+      lines.push(line)
+    }
+    const gap = g.x - line.lastX
+    const shouldSpace = line.text.length > 0 && gap > Math.max(1.2, Math.min(line.lastH, g.h) * 0.16)
+    if (shouldSpace) line.text += ' '
+    line.text += g.s
+    line.lastX = g.x + g.w
+    line.lastH = g.h
+  }
+  return lines.map(line => line.text.replace(/[ \t]+/g, ' ').trim()).filter(Boolean).join('\n')
+}
+
 export async function textFromBuffer(name: string, mime: string, buffer: Buffer): Promise<{ text: string; warnings: string[] }> {
   const ext = path.extname(name).toLowerCase()
   const warnings: string[] = []
@@ -68,12 +99,17 @@ export async function textFromBuffer(name: string, mime: string, buffer: Buffer)
   if (ext === '.pdf' || mime === 'application/pdf') {
     try {
       // @ts-ignore optional dependency resolved at build time
-      const { extractText, getDocumentProxy } = await import('unpdf')
+      const { extractTextItems, extractText, getDocumentProxy } = await import('unpdf')
       const pdf: any = await getDocumentProxy(new Uint8Array(buffer))
       const totalPages = Number(pdf.numPages ?? 0)
       if (totalPages > 1000) throw new LearnError('PDF_TOO_LONG', 'PDF 超过 1000 页，请拆分后再导入。')
-      const result: any = await extractText(pdf, { mergePages: false })
-      const pages: string[] = Array.isArray(result.text) ? result.text : [String(result.text ?? '')]
+      const result: any = await extractTextItems(pdf)
+      let pages: string[] = Array.isArray(result.items) ? result.items.map((items: any[]) => reconstructPdfPageText(items)) : []
+      if (!pages.some(p => p.trim())) {
+        // Fallback for unusual PDFs where structured text items are unavailable.
+        const legacy: any = await extractText(pdf, { mergePages: false })
+        pages = Array.isArray(legacy.text) ? legacy.text : [String(legacy.text ?? '')]
+      }
       const text = pages.map((t, i) => `\n第 ${i + 1} 页\n${t}`).join('\n').replace(/\n{3,}/g, '\n\n').trim()
       await pdf.destroy?.()
       if (!text.replace(/第 \d+ 页/g, '').trim()) {

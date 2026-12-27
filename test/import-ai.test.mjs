@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { LearnStore } from '../src/host/store.ts'
 import { LearnService } from '../src/host/service.ts'
+import { LearnAI } from '../src/host/ai.ts'
 
 function makeService() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-learn-import-ai-'))
@@ -84,4 +85,23 @@ test('imports.preview keeps analyzed chunks and reports failed chunk coverage wi
     assert.ok(preview.warnings.some(w => /未完成模型分析/.test(w) && /没有用本地规则替代/.test(w)))
     assert.equal(preview.questions.length, preview.coverage.analyzedChunks)
   } finally { cleanup() }
+})
+
+test('AI normalization keeps unanswered source questions for review but never accepts incomplete generated variants', () => {
+  const normalize = (raw, opts = {}) => LearnAI.prototype.normalizeVariant.call({}, raw, {}, opts)
+  const fill = normalize({ content: '当 x→0 时，cos2x−1 与 sin²kx 为等价无穷小，则 k = ____。', type: 'fill', answer: {}, answerText: '' }, { allowIncomplete: true })
+  assert.ok(fill)
+  assert.equal(fill.type, 'fill')
+  assert.equal(fill.status, 'needs_review')
+  assert.deepEqual(fill.answer.accepted, [])
+  assert.equal(normalize({ content: '未作答填空题', type: 'fill', answer: {}, answerText: '' }), null)
+
+  const multi = normalize({
+    content: '下列哪些是偶数？', type: 'multiple',
+    options: [{ key: 'A', text: '2' }, { key: 'B', text: '3' }, { key: 'C', text: '4' }],
+    answer: {}, answerText: '',
+  }, { allowIncomplete: true })
+  assert.ok(multi)
+  assert.equal(multi.status, 'needs_review')
+  assert.equal(normalize({ content: '多选', type: 'multiple', options: [{ key: 'A', text: 'x' }, { key: 'B', text: 'y' }], answer: { choice: ['A'] } }), null)
 })

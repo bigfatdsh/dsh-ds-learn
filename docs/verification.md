@@ -115,3 +115,10 @@
 - **AI 结果校验增强**：`normalizeVariant` 现在校验单选正确键存在、多选 >=2 个不重复且存在的正确键、判断题归一 true/false、填空必须有 accepted、数值必须有限、主观题必须有 reference/rubric/answerText；不合格项丢弃而不是猜测。
 - **测试**：importer 测试重写为解码 + 分块覆盖；新增 `test/import-ai.test.mjs`（long text 逐块全部调用 AI、coverage、跨块合并、失败块不回退）；service 导入测试改为无 AI 不产出 + mock AI preview/commit/undo；features 既有知识库 mock AI 测试继续通过。结果：tsc 0；**43/43** 通过；build 成功（client 1229 KiB / index 5131 KiB / tools 23 KiB）；`scripts/check.mjs` 44 项通过。
 - **明确未完成/边界**：长文档 AI 分块目前同步等待（没有可暂停/续跑的后台导入任务队列）；扫描 PDF/图片视觉 OCR、DOCX OMML 公式/图片结构保真依旧受当前解码链限制；真实模型下的长文档延迟、token 成本与答案正确性需用真实 DSH 账号验收；本轮自动化以 mock AI 验证分块调用和合并路径。
+
+## 0.3.1 修复「导入很多题却只有四道题」（2026-12-27）
+
+- 真实库只读排查：`questions=0`、`nodes=3`、`import_batches=2`。最新批次 `imp_ea92caa4…`（`高等数学B1复习题（2025）.pdf`，04:08）状态 `undone`，proposal 中 **engine=ai、coverage 1/1、questions=4（single 1 / calculation 2 / essay 1）、nodes=15、edges=22**；更早 03:51 的旧 `mixed` 批次有 84 题（46 fill / 35 short 等，多数是本地正则把 PDF 文字切坏的空答案题）。最新 AI job 用 `deepseek-account/deepseek-flash`，耗时 43 秒，任务 done；04:05 另一个 job 仍是 running（遗留状态）。
+- 根因：a) 0.3.0 提示词仍写「最多 8 道原题 + 5 道相似题」且只提取带答案完整题，复习题 PDF 多数无答案 → 模型仅提取 4 题；b) `normalizeVariant` 严格校验拒绝无答案的填空/数值/主观题（无答案解析则返回 null）；c) PDF 抽取未按坐标还原行，公式与题号文字乱序，模型难以读懂。不是分块丢失：该 PDF 抽取 5062 字只占 1/2 块（0.3.0 cap 7000）。
+- 修复：提示词改为全量提取（包括无答案/只有题干/计算证明题）并禁止编造答案；similarQuestions 最多 10 道且必须有答案；每块上限 80 原题/20 相似/32 节点/48 边、maxTokens 8000；`allowIncomplete` 仅用于源题，缺答案 → needs_review + 提示补充答案，生成变式仍严格拒绝；chunk 默认 2500 字/250 重叠；PDF 改用 `extractTextItems` 按 y 降序、x 升序重建行（纯格式解码），实测同一 PDF 文本长度 5062 字、可读题干/题号恢复、3 块。
+- 测试：新增 `allowIncomplete` 源题/严格生成题用例；tsc 0；44/44 通过；build 与 44 项门禁通过后重新安装 0.3.1。真实模型重新导入后的题量需由用户 DSH 账号验收。
