@@ -69,13 +69,11 @@ async function toolAddQuestion(args: any, exec: any, ctx: any) {
   const t = await resolveToolContext(exec, ctx, args.spaceId)
   const options = Array.isArray(args.options) ? parseOptions(args.options) : []
   const answer = String(args.answer ?? '').trim()
-  let type: QuestionType | undefined = args.type as QuestionType | undefined
-  if (!type) {
-    if (options.length >= 2) type = (answer.toUpperCase().match(/[A-H]/g) ?? []).length > 1 ? 'multiple' : 'single'
-    else if (/^(true|false|对|错|正确|错误)$/i.test(answer)) type = 'true_false'
-    else if (Number.isFinite(Number(answer))) type = 'numeric'
-    else type = 'short'
-  }
+  // Question-type classification is semantic work: the model must decide it explicitly.
+  // No local regex/answer-shape guessing here.
+  const allowedTypes: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
+  const type = allowedTypes.includes(args.type as QuestionType) ? args.type as QuestionType : undefined
+  if (!type) throw new LearnError('BAD_REQUEST', '缺少或无法识别题型：请先由模型判断题型，并在 type 中显式传入 single/multiple/true_false/fill/numeric/short/calculation/essay 之一。')
   const input: QuestionInput = {
     spaceId: t.spaceId, sessionId: t.sessionId, content: String(args.content ?? '').trim(), type, options,
     answer: { type }, answerText: answer,
@@ -250,7 +248,7 @@ export function apply(ctx: any): void {
     parameters: {
       content: { ...textInput('题干，支持 Markdown 与 $LaTeX$；选择题选项也可放 options 字段。'), required: true },
       answer: { ...textInput('参考答案：单选 "A"、多选 "A,C"、判断 "对/错"、数值如 "12"、填空文本或主观题参考要点。'), required: true },
-      type: { type: 'string', enum: ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay'], description: '题型；省略时按选项与答案推断。' },
+      type: { type: 'string', enum: ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay'], required: true, description: '题型必须由模型根据语义判断后显式传入（单选/多选/判断/填空/数值/简答/计算/论述），Host 不做推断。' },
       options: { type: 'array', items: { type: 'string' }, description: '选择题选项，如 ["A. 4","B. 6","C. 7","D. 9"]；非选择题省略。' },
       explanation: optInput('解析或关键思路。'), subject: optInput('科目，如数学。'),
       tags: { type: 'array', items: { type: 'string' }, description: '标签，最多 6 个。' },

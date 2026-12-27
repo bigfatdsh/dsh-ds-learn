@@ -18,7 +18,7 @@ test('RPC service flow: bootstrap → create → quiz → report → backup', as
   const { service, dir, cleanup } = makeService()
   try {
     const boot = await service.dispatch('app.bootstrap', {})
-    assert.equal(boot.version, '0.2.2')
+    assert.equal(boot.version, '0.3.0')
     assert.equal(boot.spaces.length, 1)
     assert.equal(boot.aiAvailable, false)
     const space = boot.spaces[0]
@@ -55,14 +55,41 @@ test('RPC service flow: bootstrap → create → quiz → report → backup', as
   } finally { cleanup() }
 })
 
-test('RPC import preview → commit → undo without AI', async () => {
+test('AI-only import: without the model nothing is semantically parsed and no local fallback runs', async () => {
   const { service, cleanup } = makeService()
   try {
     const boot = await service.dispatch('app.bootstrap', {})
     const space = boot.spaces[0]
     const preview = await service.dispatch('imports.preview', { spaceId: space.id, text: '# 力学\n1. 力等于质量乘什么？\n答案：加速度\n解析：F=ma。\n2. 1+1=?\n答案：2', fileName: '物理.md' })
-    assert.equal(preview.engine, 'local')
-    assert.ok(preview.questions.length >= 2)
+    assert.equal(preview.engine, 'pending')
+    assert.equal(preview.questions.length, 0)
+    assert.equal(preview.nodes.length, 0)
+    assert.ok(preview.coverage.totalChunks >= 1)
+    assert.equal(preview.coverage.analyzedChunks, 0)
+    assert.ok(preview.warnings.some(w => /AI 当前不可用|没有使用本地规则/.test(w)))
+  } finally { cleanup() }
+})
+
+test('RPC import preview → commit → undo with AI analysis (mock model)', async () => {
+  const { service, cleanup } = makeService()
+  try {
+    service.ai = {
+      status: async () => ({ available: true }),
+      analyzeImport: async (input) => ({
+        jobId: 'job-import-test',
+        data: {
+          summary: '力学基础',
+          nodes: [{ key: 'n1', spaceId: input.spaceId, kind: 'concept', title: '牛顿第二定律', summary: 'F=ma', contentMarkdown: 'F=ma', tags: ['力学'], aiGenerated: true, status: 'confirmed', selected: true, confidence: 0.86 }],
+          edges: [],
+          questions: [{ key: 'qAI1', spaceId: input.spaceId, content: '1+1=?', type: 'numeric', options: [], answer: { type: 'numeric', value: 2 }, answerText: '2', explanation: '加法', difficulty: 1, subject: '数学', tags: [], knowledgeTitles: [], aiGenerated: true, selected: true, source: { kind: 'file', fileName: input.sourceName, note: 'AI 从材料中提取' } }],
+        },
+      }),
+    }
+    const boot = await service.dispatch('app.bootstrap', {})
+    const space = boot.spaces[0]
+    const preview = await service.dispatch('imports.preview', { spaceId: space.id, text: '# 力学\n1. 力等于质量乘什么？\n答案：加速度\n解析：F=ma。\n2. 1+1=?\n答案：2', fileName: '物理.md' })
+    assert.equal(preview.engine, 'ai')
+    assert.ok(preview.questions.length >= 1)
     assert.ok(preview.nodes.length >= 1)
     const commit = await service.dispatch('imports.commit', { spaceId: space.id, batchId: preview.batchId })
     assert.equal(commit.batch.status, 'committed')

@@ -150,7 +150,7 @@ export function KnowledgePage(): React.ReactElement {
         <div>
           <div className="dsl-kn-eyebrow">Knowledge Base</div>
           <h1 className="dsl-kn-title">知识库</h1>
-          <p className="dsl-kn-lead">导入 DeepSeek 会话、讲义与教材，作为导师回答和 AI 出题的参考资料。导入后会自动分类并生成原题与相似题（进入待确认），也可以一键按当前标签生成整合讲义。</p>
+          <p className="dsl-kn-lead">导入 DeepSeek 会话、讲义与教材，作为导师回答和 AI 出题的参考资料。所有语义解析（题型、知识点、原题与相似题）全部交给 AI；长资料会按块全部送模型分析，不截断中间，AI 不可用时只保存原文、不用本地规则代替。也可以一键按当前标签生成整合讲义。</p>
         </div>
         <div className="dsl-kn-head-actions">
           <span className="dsl-kn-scope"><Icon name="book" size={14} /> 当前范围：{scopeLabel}</span>

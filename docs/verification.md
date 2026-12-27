@@ -106,3 +106,12 @@
 - 旧会话清理：先在 `~/.dsh/backups/ds-learn-legacy-sessions-20261227-114514/` 备份 workspace.json、learn.sqlite、相关会话目录与 projection cache；把 6 个旧会话 ID 写入 learn.sqlite settings 的 `pendingLegacySessionCleanup` 队列（只含旧学习工作区中不在 session_meta 的会话；保留新模型会话 `session-16e9899b…`）。Host 重启/重载时 `runPendingLegacySessionCleanup()` 通过活跃 workspaceRegistry 逐个 `detachSession`，再删除 `~/.dsh/sessions/*ds-learn*/<sid>` 与 projection cache，成功后清空队列。
 - 实际执行验证：安装 v0.2.2 后 Host 重载触发清理；`~/.dsh/sessions/*ds-learn*` 只剩新会话 `session-16e9899b-b0fc-4d13-a2ec-bd8072fa33d5`（1 个），DSH workspace.json 中 `DS Learn · 我的学习区` 的 sessionIds 也只剩该会话；旧 6 个 projection cache 文件已不存在，`pendingLegacySessionCleanup` 设置行已清空；learn.sqlite 中 questions/nodes 仍为 0，session_meta 保持原记录。空目录 `...sp_3e0706...` 会话父目录已无会话（仅留空目录）。
 - 验证：tsc 0；41/41 测试通过；build 成功（client 1228 KiB / index 5136 KiB / tools 22 KiB）；scripts/check.mjs 44 项通过；安装 0.2.2（restart-required/unmanaged-plugin）。本轮未操作前台 GUI；标签弹窗的真实显示需刷新/重启 DSH 后验收。
+
+## 0.3.0 导入解析全部交给 AI（2026-12-27）
+
+- **移除本地语义解析链**：`service.previewImport` 不再调用 `buildLocalPreview`；`importer.ts` 删除 `parseQuestionsFromText` / `buildLocalPreview` / `guessSubject` / heading 节点提取 / 表头猜题；CSV/XLSX 改为纯 Markdown 表格解码（保留原行列），PDF 上限放宽到 1000 页、XLSX 去掉前 8 表/1500 行截断。`learn_add_question` 的题型必须由模型显式传 `type`，Host 不再猜测。
+- **全量 AI 分块**：新增 `src/host/chunking.ts::chunkSourceText()`（默认 7000 字、400 字重叠，段落/标题边界切分，覆盖全文无中间丢失）。`service.analyzeImportText()` 逐块调用 `ai.analyzeImport({chunk:{index,total}})`；`ai.analyzeImport` 去掉 28k 截断，每块最多 24 节点 / 32 边 / 8 原题 + 5 相似题，每条带 evidence 与块号。跨块按标题合并节点、边签名去重、题干去重；返回 `coverage{totalChunks,analyzedChunks,failedChunks}`；失败块与不可用模型明确告警且绝不回退本地规则。`ImportPreview.engine` 新增 `'pending'`；导入中心展示「AI 解析 / 等待 AI 解析 / 已分析 x/y 块」。
+- **知识库自动出题统一**：`generateKnowledgeQuestions()` 改为调用同一个 `analyzeImportText()`（全量分块），知识点/关系/题目仍写入待确认；`knowledge.import` 的资料正文分块保存不受影响。
+- **AI 结果校验增强**：`normalizeVariant` 现在校验单选正确键存在、多选 >=2 个不重复且存在的正确键、判断题归一 true/false、填空必须有 accepted、数值必须有限、主观题必须有 reference/rubric/answerText；不合格项丢弃而不是猜测。
+- **测试**：importer 测试重写为解码 + 分块覆盖；新增 `test/import-ai.test.mjs`（long text 逐块全部调用 AI、coverage、跨块合并、失败块不回退）；service 导入测试改为无 AI 不产出 + mock AI preview/commit/undo；features 既有知识库 mock AI 测试继续通过。结果：tsc 0；**43/43** 通过；build 成功（client 1229 KiB / index 5131 KiB / tools 23 KiB）；`scripts/check.mjs` 44 项通过。
+- **明确未完成/边界**：长文档 AI 分块目前同步等待（没有可暂停/续跑的后台导入任务队列）；扫描 PDF/图片视觉 OCR、DOCX OMML 公式/图片结构保真依旧受当前解码链限制；真实模型下的长文档延迟、token 成本与答案正确性需用真实 DSH 账号验收；本轮自动化以 mock AI 验证分块调用和合并路径。

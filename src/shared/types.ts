@@ -494,7 +494,9 @@ export interface ImportPreview {
   edges: ImportProposalEdge[]
   warnings: string[]
   parsedAt: ISODate
-  engine: 'local' | 'ai' | 'mixed'
+  engine: 'local' | 'ai' | 'mixed' | 'pending'
+  /** Chunk-level model coverage for the AI-only import pipeline. */
+  coverage?: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }
 }
 
 export interface ImportBatch {

@@ -127,12 +127,15 @@ function sourceKindMeta(kind: string): { label: string; icon: IconName } {
 
 function engineMeta(engine: ImportPreview['engine']): { label: string; tone: BadgeTone; icon: IconName; title: string } {
   if (engine === 'ai') {
-    return { label: 'AI 整理', tone: 'ai', icon: 'sparkles', title: '这份识别结果由 AI 整理生成。' }
+    return { label: 'AI 解析', tone: 'ai', icon: 'sparkles', title: '题目、答案、题型与知识点全部由 AI 解析生成，Host 只做格式校验与保存。' }
+  }
+  if (engine === 'pending') {
+    return { label: '等待 AI 解析', tone: 'warning', icon: 'clock', title: 'AI 当前不可用或解析失败；原文已保留，没有使用本地规则替代。' }
   }
   if (engine === 'mixed') {
-    return { label: 'AI + 本地整理', tone: 'ai', icon: 'sparkles', title: '这份识别结果由 AI 与本地解析器共同生成。' }
+    return { label: '旧版导入数据', tone: 'info', icon: 'file', title: '这是旧版本地解析与 AI 混合生成的预览数据。' }
   }
-  return { label: '本地规则解析', tone: 'info', icon: 'file', title: '这份识别结果由本地规则解析生成，没有调用 AI。' }
+  return { label: '旧版本地规则数据', tone: 'info', icon: 'file', title: '旧版本导入留下的本地规则解析数据；新导入不再使用本地语义解析。' }
 }
 
 function emptySelection(): PreviewSelection {
@@ -208,6 +211,12 @@ function PreviewBody({ preview, selection, onChange }: {
         <div className="dsl-import-preview-badges">
           <Badge tone="info" icon={kind.icon}>{kind.label}</Badge>
           <Badge tone={engine.tone} icon={engine.icon} title={engine.title}>{engine.label}</Badge>
+          {preview.coverage && preview.coverage.totalChunks > 0 ? (
+            <Badge tone={preview.coverage.failedChunks.length > 0 ? 'warning' : 'ai'} icon="layers"
+              title="整份材料被分成多块后逐块交给 AI 分析；未分析块不会用本地规则猜测。">
+              已分析 {preview.coverage.analyzedChunks}/{preview.coverage.totalChunks} 块
+            </Badge>
+          ) : null}
         </div>
         <p className="dsl-import-preview-summary-text">
           {preview.summary || `识别 ${qTotal} 道题、${nTotal} 个知识点、${eTotal} 条关系。`}
@@ -248,7 +257,7 @@ function PreviewBody({ preview, selection, onChange }: {
           ) : null}
         </div>
         {qTotal === 0 ? (
-          <p className="dsl-import-pick-empty">没有识别到题目。可以补充「答案：」「解析：」后重新解析，或改用其他导入方式。</p>
+          <p className="dsl-import-pick-empty">AI 尚未从这份资料中解析出题目。若警告提示模型不可用或解析失败，请稍后重试；不会用本地规则代替。</p>
         ) : (
           <div className="dsl-import-picks">
             {preview.questions.map((question, index) => (
@@ -279,7 +288,7 @@ function PreviewBody({ preview, selection, onChange }: {
           ) : null}
         </div>
         {nTotal === 0 ? (
-          <p className="dsl-import-pick-empty">没有识别到知识点。题目仍可单独导入，也可以给文本加上「## 知识点标题」后重新解析。</p>
+          <p className="dsl-import-pick-empty">AI 尚未从这份资料中解析出知识点。题目仍可单独导入；若模型解析失败请稍后重试。</p>
         ) : (
           <div className="dsl-import-picks">
             {preview.nodes.map((node, index) => (
@@ -1025,7 +1034,7 @@ export function ImportPage() {
                       aria-describedby="dsl-import-text-hint"
                     />
                     <div id="dsl-import-text-hint" className="dsl-field-hint">
-                      用「答案：」「解析：」标出答案与解析更易识别；多道题之间建议空一行。整段笔记会尝试提取知识点。
+                      AI 会通读整份内容块并判断题目、答案、题型与知识点；不需要本地规则，也不会用正则猜题型。
                     </div>
                   </div>
                   <div className="dsl-import-submit-row">

@@ -5,19 +5,21 @@ import type {
   AttemptAnswer, BootstrapPayload, FileInfo, ImportPreview, ImportCommitResult, KnowledgeEdgeInput,
   KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizSubmission, Space, TodayPayload,
   QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
+  ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod } from '../shared/rpc.ts'
 import { clamp, normalizeTags, nowIso, pickSubjectColor } from '../shared/util.ts'
 import { LearnError, LearnStore } from './store.ts'
 import { LearnAI } from './ai.ts'
-import { buildLocalPreview, resolveInputText } from './importer.ts'
+import { resolveInputText } from './importer.ts'
+import { chunkSourceText } from './chunking.ts'
 
 export interface WorkspaceBridge {
   ensure(space: Space): Promise<string | null>
   rename?(space: Space): Promise<void>
 }
 
-export const APP_VERSION = '0.2.2'
+export const APP_VERSION = '0.3.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 function typeLabel(t: QuestionType): string {
@@ -242,79 +244,107 @@ export class LearnService {
     return this.store.setQuizAnalysis(spaceId, quizId, analysis)
   }
 
-  private async previewImport(spaceId: string, p: any): Promise<ImportPreview> {
-    const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: p.mime, base64: p.base64 })
-    let local = buildLocalPreview(spaceId, { name: src.name, kind: src.kind, text: src.text, warnings: src.warnings, engine: 'local' })
-    if (src.kind === 'share') {
-      // A shared conversation is mostly prose; only keep locally parsed questions that look complete.
-      local = { ...local, questions: local.questions.filter(q => (q.options?.length ?? 0) >= 2 || Boolean(q.answerText)) }
+  private async analyzeImportText(input: { spaceId: string; name: string; kind: 'file' | 'share' | 'text'; text: string }): Promise<{
+    summary: string; nodes: ImportProposalNode[]; edges: ImportProposalEdge[]; questions: ImportProposalQuestion[]
+    coverage: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }; warnings: string[]
+  }> {
+    const chunks = chunkSourceText(input.text)
+    const coverage = { totalChunks: chunks.length, analyzedChunks: 0, failedChunks: [] as number[] }
+    const warnings: string[] = []
+    const nodes: ImportProposalNode[] = []
+    const nodesByTitle = new Map<string, ImportProposalNode>()
+    const edges: ImportProposalEdge[] = []
+    const edgeSeen = new Set<string>()
+    let edgeSeq = 0
+    const questions: ImportProposalQuestion[] = []
+    const qSeen = new Set<string>()
+    let qSeq = 0
+    const summaries: string[] = []
+    if (chunks.length === 0) throw new LearnError('EMPTY_TEXT', '没有可解析的文本内容。')
+    let aiAvailable = false
+    try { aiAvailable = (await this.ai.status()).available } catch { aiAvailable = false }
+    if (!aiAvailable) {
+      coverage.failedChunks = chunks.map(chunk => chunk.index)
+      warnings.push('AI 当前不可用：资料原文已完整保留，尚未进行语义解析，也没有使用本地规则代替。恢复模型后请重试。')
+      return { summary: 'AI 尚未解析', nodes, edges, questions, coverage, warnings }
     }
-    let preview = local
-    const status = await this.ai.status()
-    if (status.available && src.text.trim().length >= 60) {
+    let lastError = ''
+    for (const chunk of chunks) {
       try {
-        const res = await this.ai.analyzeImport({ spaceId, sourceName: src.name, sourceKind: src.kind, text: src.text })
+        const res = await this.ai.analyzeImport({
+          spaceId: input.spaceId, sourceName: input.name, sourceKind: input.kind, text: chunk.text,
+          chunk: { index: chunk.index, total: chunks.length },
+        })
         const ai = res.data
-        const nodes = [...local.nodes]
-        const byTitle = new Map(nodes.map(n => [n.title.trim().toLowerCase(), n.key]))
+        coverage.analyzedChunks += 1
         const keyMap = new Map<string, string>()
-        let nextNode = nodes.length
         for (const an of ai.nodes) {
           const norm = an.title.trim().toLowerCase()
-          const existing = byTitle.get(norm)
-          if (existing) { keyMap.set(an.key, existing); continue }
-          const key = `n${++nextNode}`
-          nodes.push({ ...an, key, spaceId, selected: true })
-          byTitle.set(norm, key)
-          keyMap.set(an.key, key)
+          let target = nodesByTitle.get(norm)
+          if (!target) {
+            target = { ...an, key: `n${chunk.index + 1}_${nodes.length + 1}`, spaceId: input.spaceId, selected: true }
+            nodes.push(target)
+            nodesByTitle.set(norm, target)
+          }
+          keyMap.set(an.key, target.key)
         }
         for (const an of ai.nodes) {
           if (!an.parentId) continue
-          const mappedSelf = keyMap.get(an.key)
-          const mappedParent = keyMap.get(String(an.parentId))
-          if (!mappedSelf || !mappedParent || mappedSelf === mappedParent) continue
-          const targetNode = nodes.find(n => n.key === mappedSelf)
-          if (targetNode) targetNode.parentId = mappedParent
+          const selfKey = keyMap.get(an.key)
+          const parentKey = keyMap.get(String(an.parentId))
+          if (!selfKey || !parentKey || selfKey === parentKey) continue
+          const node = nodes.find(n => n.key === selfKey)
+          if (node) node.parentId = parentKey
         }
-        const edges = [...local.edges]
-        const edgeSeen = new Set(edges.map(e => `${e.fromKey}|${e.toKey}|${e.relation}`))
-        let nextEdge = edges.length
         for (const ae of ai.edges) {
-          const from = keyMap.get(ae.fromKey)
-          const to = keyMap.get(ae.toKey)
-          if (!from || !to || from === to) continue
-          const sig = `${from}|${to}|${ae.relation}`
+          const fromKey = keyMap.get(ae.fromKey)
+          const toKey = keyMap.get(ae.toKey)
+          if (!fromKey || !toKey || fromKey === toKey) continue
+          const sig = `${fromKey}|${toKey}|${ae.relation}`
           if (edgeSeen.has(sig)) continue
           edgeSeen.add(sig)
-          edges.push({ key: `e${++nextEdge}`, fromKey: from, toKey: to, relation: ae.relation, selected: true })
+          edges.push({ key: `e${++edgeSeq}`, fromKey, toKey, relation: ae.relation, selected: true })
         }
-        const questions = [...local.questions]
-        const qSeen = new Set(questions.map(q => q.content.replace(/\s+/g, '').toLowerCase()))
-        let nextQ = questions.length
         for (const aq of ai.questions) {
-          if (questions.length >= local.questions.length + 12) break
           const sig = aq.content.replace(/\s+/g, '').toLowerCase()
           if (!sig || qSeen.has(sig)) continue
           qSeen.add(sig)
-          questions.push({ ...aq, key: `q${++nextQ}`, spaceId, selected: true })
+          questions.push({ ...aq, key: `q${++qSeq}`, spaceId: input.spaceId, selected: true })
         }
-        preview = {
-          ...local, questions, nodes, edges, engine: 'mixed',
-          summary: ai.summary || local.summary,
-          warnings: [...local.warnings],
-        }
+        if (ai.summary) summaries.push(ai.summary.trim())
       } catch (error: any) {
-        local = { ...local, warnings: [...local.warnings, `AI 整理未完成：${error?.message ?? '模型不可用'}。已保留本地解析结果。`] }
-        preview = local
+        coverage.failedChunks.push(chunk.index)
+        const message = String(error?.message ?? error).slice(0, 200)
+        if (!lastError) lastError = message
       }
     }
+    if (coverage.failedChunks.length > 0) {
+      warnings.push(`有 ${coverage.failedChunks.length}/${chunks.length} 块未完成模型分析（第 ${coverage.failedChunks.map(i => i + 1).join('、')} 块）；未解析部分没有用本地规则替代，可重新导入或在模型恢复后重试。${lastError ? ` 最后错误：${lastError}` : ''}`)
+    }
+    if (coverage.analyzedChunks === 0) warnings.push('AI 分析未成功：原文已保留，但尚未生成题目或知识点。')
+    const summary = coverage.analyzedChunks > 0
+      ? `AI 已分析 ${coverage.analyzedChunks}/${chunks.length} 块。${summaries.join(' ').slice(0, 700)}`
+      : 'AI 尚未完成解析。'
+    return { summary, nodes, edges, questions, coverage, warnings }
+  }
+
+  private async previewImport(spaceId: string, p: any): Promise<ImportPreview> {
+    const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: p.mime, base64: p.base64 })
+    // AI-only semantics: local code only decodes the file/URL into full text and chunks it.
+    // No local regex parse and no local fallback when the model is unavailable.
+    const analysis = await this.analyzeImportText({ spaceId, name: src.name, kind: src.kind, text: src.text })
     const activeTag = this.store.getActiveTag()
-    if (activeTag) {
-      preview = {
-        ...preview,
-        questions: preview.questions.map(q => q.tags?.includes(activeTag) ? q : { ...q, tags: [...(q.tags ?? []), activeTag] }),
-        nodes: preview.nodes.map(n => (n as any).tags?.includes(activeTag) ? n : { ...n, tags: [...((n as any).tags ?? []), activeTag] }),
-      }
+    const questions: ImportProposalQuestion[] = analysis.questions.map(q =>
+      activeTag && !(q.tags ?? []).includes(activeTag) ? { ...q, tags: [...(q.tags ?? []), activeTag] } : q)
+    const nodes: ImportProposalNode[] = analysis.nodes.map(n =>
+      activeTag && !((n as any).tags ?? []).includes(activeTag) ? { ...n, tags: [...((n as any).tags ?? []), activeTag] } : n)
+    const preview: ImportPreview = {
+      batchId: `imp_${randomUUID()}`, spaceId,
+      sourceName: src.name, sourceKind: src.kind, summary: analysis.summary,
+      textPreview: src.text.replace(/\r/g, '').slice(0, 1800),
+      questions, nodes, edges: analysis.edges,
+      warnings: [...new Set([...src.warnings, ...analysis.warnings])],
+      parsedAt: nowIso(), engine: analysis.coverage.analyzedChunks > 0 ? 'ai' : 'pending', coverage: analysis.coverage,
     }
     return this.store.createImportPreview(spaceId, preview)
   }
@@ -371,40 +401,30 @@ export class LearnService {
   // ── knowledge base (model reference corpus) ──────────────────────────────
 
   private async generateKnowledgeQuestions(spaceId: string, doc: KnowledgeDoc): Promise<{ questions: number; nodes: number; warnings: string[] }> {
-    const warnings: string[] = []
     if (doc.text.trim().length < 60) return { questions: 0, nodes: 0, warnings: ['资料内容过短，未自动生成题目或知识点。'] }
-    const status = await this.ai.status()
-    if (!status.available) return { questions: 0, nodes: 0, warnings: ['当前模型暂不可用，已只保存为参考资料；稍后可点“重新自动出题”。'] }
+    const warnings: string[] = []
     try {
-      const res = await this.ai.analyzeImport({
-        spaceId, sourceName: doc.title, text: doc.text,
-        sourceKind: doc.kind === 'share' ? 'share' : doc.kind === 'file' ? 'file' : 'text',
+      const analysis = await this.analyzeImportText({
+        spaceId, name: doc.title, text: doc.text,
+        kind: doc.kind === 'share' ? 'share' : doc.kind === 'file' ? 'file' : 'text',
       })
-      const ai = res.data
+      warnings.push(...analysis.warnings)
       const keyToId = new Map<string, string>()
       let nodesCreated = 0
-      for (const an of ai.nodes) {
+      for (const an of analysis.nodes) {
         try {
           const existing = this.store.findNodeByTitle(spaceId, an.title, (an.kind || 'concept') as any)
           if (existing) { keyToId.set(an.key, existing.id); continue }
           const created = this.store.createNode({
-            spaceId, title: an.title, kind: (an.kind || 'concept') as any, summary: an.summary, contentMarkdown: an.contentMarkdown,
+            ...an, spaceId, status: 'pending',
             tags: [...new Set([...(an.tags ?? []), ...doc.tags])],
-            source: { kind: 'ai', fileName: doc.title, note: 'AI 从知识库资料提取' }, aiGenerated: true, status: 'pending',
+            source: an.source ?? { kind: 'ai', fileName: doc.title, note: 'AI 从知识库资料解析' },
           })
           keyToId.set(an.key, created.id)
           nodesCreated += 1
-        } catch { /* skip malformed node */ }
+        } catch { warnings.push('部分 AI 解析知识点格式不完整，已跳过。') }
       }
-      for (const an of ai.nodes) {
-        if (!an.parentId) continue
-        const id = keyToId.get(an.key)
-        const pid = keyToId.get(String(an.parentId))
-        if (id && pid && id !== pid) {
-          try { this.store.updateNode(spaceId, id, { parentId: pid, status: 'pending' } as any) } catch { /* ignore */ }
-        }
-      }
-      for (const ae of ai.edges) {
+      for (const ae of analysis.edges) {
         const from = keyToId.get(ae.fromKey)
         const to = keyToId.get(ae.toKey)
         if (!from || !to || from === to) continue
@@ -413,7 +433,7 @@ export class LearnService {
         } catch { /* duplicate or malformed edge */ }
       }
       let questionsCreated = 0
-      for (const aq of ai.questions) {
+      for (const aq of analysis.questions) {
         try {
           const created = this.store.createQuestion({
             ...aq, spaceId, status: 'needs_review', aiGenerated: true, parentQuestionId: undefined,
@@ -421,7 +441,7 @@ export class LearnService {
             source: { ...(aq.source ?? {}), kind: aq.source?.kind ?? 'ai', fileName: doc.title },
           }, { allowDuplicate: false })
           if (!created.duplicate) questionsCreated += 1
-        } catch { warnings.push('部分自动分类题目格式不完整，已跳过。') }
+        } catch { warnings.push('部分 AI 解析题目格式不完整，已跳过。') }
       }
       return { questions: questionsCreated, nodes: nodesCreated, warnings: [...new Set(warnings)] }
     } catch (error: any) {

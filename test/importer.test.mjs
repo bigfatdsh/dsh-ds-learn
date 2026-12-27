@@ -3,51 +3,37 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseQuestionsFromText, buildLocalPreview, textFromBuffer, stripHtml, resolveInputText } from '../src/host/importer.ts'
+import { textFromBuffer, stripHtml, resolveInputText } from '../src/host/importer.ts'
+import { chunkSourceText } from '../src/host/chunking.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
-test('text parser extracts numbered questions with options, answers, explanations', () => {
-  const text = [
-    '1. 下列哪个是质数？', 'A. 4', 'B. 6', 'C. 7', 'D. 9', '答案：C', '解析：7 只有 1 和它本身。',
-    '2. 2 + 3 = ?', '答案：5', '解析：加法。',
-    '3. 判断：地球是平的。', '答案：错误',
-  ].join('\n')
-  const qs = parseQuestionsFromText(text)
-  assert.equal(qs.length, 3)
-  assert.equal(qs[0].type, 'single')
-  assert.equal(qs[0].options.length, 4)
-  assert.equal(qs[0].answer.choice, 'C')
-  assert.match(qs[0].explanation, /只有 1/)
-  assert.equal(qs[1].type, 'numeric')
-  assert.equal(qs[1].answer.value, 5)
-  assert.equal(qs[2].type, 'true_false')
-  assert.equal(qs[2].answer.choice, 'false')
+test('chunkSourceText covers the whole long document without dropping the middle', () => {
+  const parts = []
+  for (let i = 1; i <= 120; i++) parts.push(`## 第 ${i} 节 知识点${i}\n\n这是第 ${i} 节的正文，包含一个标记 MIDDLE-${i}。` + '内容'.repeat(60))
+  const text = parts.join('\n\n')
+  assert.ok(text.length > 15000)
+  const chunks = chunkSourceText(text, 3000, 200)
+  assert.ok(chunks.length >= 2)
+  assert.equal(chunks[0].start, 0)
+  assert.equal(chunks[chunks.length - 1].end, text.length)
+  for (let i = 0; i < chunks.length; i++) {
+    assert.ok(chunks[i].text.trim().length > 0)
+    if (i > 0) {
+      assert.ok(chunks[i].start <= chunks[i - 1].end, 'adjacent chunks must overlap or touch')
+      assert.ok(chunks[i].end > chunks[i - 1].end, 'chunks must advance without gaps')
+    }
+  }
+  const all = chunks.map(c => c.text).join('\n')
+  for (const token of ['MIDDLE-1。', 'MIDDLE-40。', 'MIDDLE-80。', 'MIDDLE-120。']) assert.ok(all.includes(token), `missing ${token}`)
+  assert.ok(!all.includes('中间已截断'))
 })
 
-test('fill and inline option parsing', () => {
-  const qs = parseQuestionsFromText('1. 中国的首都是____。\n答案：北京/北平\n2. 选出偶数 A. 2 B. 3 C. 4 D. 5\n答案：A,C')
-  assert.equal(qs.length, 2)
-  assert.equal(qs[0].type, 'fill')
-  assert.deepEqual(qs[0].answer.accepted, ['北京', '北平'])
-  assert.equal(qs[1].type, 'multiple')
-  assert.deepEqual(qs[1].answer.choice, ['A', 'C'])
-  assert.equal(qs[1].options.length, 4)
-})
-
-test('local preview warnings, dedupe and heading nodes', () => {
-  const preview = buildLocalPreview('sp1', {
-    name: '数学练习.md', kind: 'file', engine: 'local', warnings: [],
-    text: '# 函数\n1. 函数 $f(x)=x^2$ 的导数？\n答案：2x\n2. 未给答案的题\nA. 1\nB. 2\n## 导数\n文字说明',
-  })
-  assert.ok(preview.questions.length >= 1)
-  assert.equal(preview.questions[0].type, 'short')
-  assert.equal(preview.questions[0].answer.reference, '2x')
-  assert.equal(preview.questions[0].subject, '数学')
-  assert.ok(preview.nodes.some(n => n.title === '函数'))
-  assert.ok(preview.warnings.some(w => w.includes('待确认')))
-  assert.equal(preview.engine, 'local')
-  assert.equal(preview.sourceName, '数学练习.md')
+test('chunkSourceText keeps a small document in one chunk', () => {
+  const chunks = chunkSourceText('短讲义。\n\n只有一个段落。', 3000, 200)
+  assert.equal(chunks.length, 1)
+  assert.equal(chunks[0].start, 0)
+  assert.equal(chunks[0].end, chunks[0].text.length)
 })
 
 test('html stripping removes scripts and keeps block text', () => {
@@ -58,36 +44,34 @@ test('html stripping removes scripts and keeps block text', () => {
   assert.ok(!out.text.includes('alert'))
 })
 
-test('DOCX fixture parses into a preview', async () => {
+test('DOCX fixture decodes to raw text without local question parsing', async () => {
   const buf = fs.readFileSync(path.join(here, 'fixtures', 'sample.docx'))
   const { text, warnings } = await textFromBuffer('sample.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buf)
   assert.ok(text.includes('质数'))
   assert.ok(Array.isArray(warnings))
-  const preview = buildLocalPreview('sp1', { name: 'sample.docx', kind: 'file', text, warnings, engine: 'local' })
-  assert.ok(preview.questions.length >= 2)
-  assert.equal(preview.questions[0].type, 'numeric')
-  assert.equal(preview.questions[1].type, 'single')
+  // The decoder must hand the whole text to AI rather than pre-classifying questions.
+  assert.ok(!text.includes('【本地解析】'))
 })
 
 test('resolveInputText handles pasted text and rejects empty', async () => {
   const res = await resolveInputText({ text: '1+1=?\n答案：2' })
   assert.equal(res.kind, 'text')
-  assert.ok(res.text.includes('1+1'))
+  assert.match(res.text, /1\+1/)
   await assert.rejects(() => resolveInputText({ text: '   ' }), /没有可解析/)
 })
 
-test('PDF, XLSX and CSV fixtures parse through the production import path', async () => {
+test('PDF/XLSX/CSV fixtures decode format only — tables stay tables for the model', async () => {
   const pdf = fs.readFileSync(path.join(here, 'fixtures', 'sample.pdf'))
   const pdfOut = await textFromBuffer('sample.pdf', 'application/pdf', pdf)
   assert.match(pdfOut.text, /What is|2 \+ 3/i)
   for (const [file, mime] of [['sample.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'], ['sample.csv', 'text/csv']]) {
     const buf = fs.readFileSync(path.join(here, 'fixtures', file))
     const out = await textFromBuffer(file, mime, buf)
-    const qs = parseQuestionsFromText(out.text)
-    assert.equal(qs.length, 2, `${file} should yield two questions`)
-    assert.equal(qs[0].type, 'single')
-    assert.equal(qs[0].answer.choice, 'C')
-    assert.equal(qs[1].type, 'numeric')
-    assert.equal(qs[1].answer.value, 7)
+    assert.ok(out.text.includes('| 题目 |'), `${file} should keep the table header`)
+    assert.ok(out.text.includes('下列哪个是质数'), `${file} should keep the raw table row`)
+    assert.ok(out.text.includes('3+4=?'), `${file} should keep all rows`)
+    // No local semantic conversion: the answer column must not be rewritten into "答案：..." question blocks.
+    assert.ok(!out.text.includes('1. 下列哪个是质数'))
+    assert.ok(!out.text.includes('答案：C'))
   }
 })

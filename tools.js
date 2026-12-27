@@ -96,13 +96,9 @@ async function toolAddQuestion(args, exec, ctx) {
   const t = await resolveToolContext(exec, ctx, args.spaceId);
   const options = Array.isArray(args.options) ? parseOptions(args.options) : [];
   const answer = String(args.answer ?? "").trim();
-  let type = args.type;
-  if (!type) {
-    if (options.length >= 2) type = (answer.toUpperCase().match(/[A-H]/g) ?? []).length > 1 ? "multiple" : "single";
-    else if (/^(true|false|对|错|正确|错误)$/i.test(answer)) type = "true_false";
-    else if (Number.isFinite(Number(answer))) type = "numeric";
-    else type = "short";
-  }
+  const allowedTypes = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
+  const type = allowedTypes.includes(args.type) ? args.type : void 0;
+  if (!type) throw new LearnError("BAD_REQUEST", "\u7F3A\u5C11\u6216\u65E0\u6CD5\u8BC6\u522B\u9898\u578B\uFF1A\u8BF7\u5148\u7531\u6A21\u578B\u5224\u65AD\u9898\u578B\uFF0C\u5E76\u5728 type \u4E2D\u663E\u5F0F\u4F20\u5165 single/multiple/true_false/fill/numeric/short/calculation/essay \u4E4B\u4E00\u3002");
   const input = {
     spaceId: t.spaceId,
     sessionId: t.sessionId,
@@ -327,7 +323,7 @@ function apply(ctx) {
     parameters: {
       content: { ...textInput("\u9898\u5E72\uFF0C\u652F\u6301 Markdown \u4E0E $LaTeX$\uFF1B\u9009\u62E9\u9898\u9009\u9879\u4E5F\u53EF\u653E options \u5B57\u6BB5\u3002"), required: true },
       answer: { ...textInput('\u53C2\u8003\u7B54\u6848\uFF1A\u5355\u9009 "A"\u3001\u591A\u9009 "A,C"\u3001\u5224\u65AD "\u5BF9/\u9519"\u3001\u6570\u503C\u5982 "12"\u3001\u586B\u7A7A\u6587\u672C\u6216\u4E3B\u89C2\u9898\u53C2\u8003\u8981\u70B9\u3002'), required: true },
-      type: { type: "string", enum: ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"], description: "\u9898\u578B\uFF1B\u7701\u7565\u65F6\u6309\u9009\u9879\u4E0E\u7B54\u6848\u63A8\u65AD\u3002" },
+      type: { type: "string", enum: ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"], required: true, description: "\u9898\u578B\u5FC5\u987B\u7531\u6A21\u578B\u6839\u636E\u8BED\u4E49\u5224\u65AD\u540E\u663E\u5F0F\u4F20\u5165\uFF08\u5355\u9009/\u591A\u9009/\u5224\u65AD/\u586B\u7A7A/\u6570\u503C/\u7B80\u7B54/\u8BA1\u7B97/\u8BBA\u8FF0\uFF09\uFF0CHost \u4E0D\u505A\u63A8\u65AD\u3002" },
       options: { type: "array", items: { type: "string" }, description: '\u9009\u62E9\u9898\u9009\u9879\uFF0C\u5982 ["A. 4","B. 6","C. 7","D. 9"]\uFF1B\u975E\u9009\u62E9\u9898\u7701\u7565\u3002' },
       explanation: optInput("\u89E3\u6790\u6216\u5173\u952E\u601D\u8DEF\u3002"),
       subject: optInput("\u79D1\u76EE\uFF0C\u5982\u6570\u5B66\u3002"),
