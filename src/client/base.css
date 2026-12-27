@@ -551,12 +551,33 @@ button.dsl-tag:hover { color: var(--dsl-accent); border-color: var(--dsl-accent-
 .dsl-session-back:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.18)); }
 
 /* Session ↔ tag manager in the Learn shell. */
-.dsl-session-manager { display: flex; flex-direction: column; gap: 9px; max-height: min(56vh, 520px); overflow: auto; padding-right: 2px; }
-.dsl-session-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 12px 14px; border: 1px solid var(--dsl-line); border-radius: 12px; background: var(--dsl-card, #fff); }
-.dsl-session-row-main { min-width: 0; flex: 1 1 260px; }
+.dsl-session-manager { display: flex; flex-direction: column; gap: 9px; max-height: min(58vh, 540px); overflow: auto; overscroll-behavior: contain; padding-right: 2px; }
+.dsl-session-row { display: flex; flex-direction: column; align-items: stretch; gap: 10px; padding: 12px 14px; border: 1px solid var(--dsl-border); border-radius: 12px; background: var(--dsl-surface); }
+.dsl-session-row-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.dsl-session-row-main { min-width: 0; flex: 1 1 auto; }
 .dsl-session-row-title { font-weight: 600; color: var(--dsl-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dsl-session-row-id { margin-top: 4px; color: var(--dsl-muted); font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dsl-session-row-edit { display: flex; align-items: center; gap: 8px; flex: 1 1 320px; min-width: 220px; }
-.dsl-session-row-edit .dsl-input { flex: 1 1 180px; min-width: 0; }
+.dsl-session-row-count { flex: none; padding: 2px 8px; border-radius: 999px; background: var(--dsl-accent-soft); color: var(--dsl-accent); font-size: 11.5px; line-height: 1.5; white-space: nowrap; }
+.dsl-session-taglist { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 24px; }
 .dsl-empty-quiet { padding: 18px 6px; color: var(--dsl-muted); font-size: 13px; line-height: 1.65; text-align: center; }
-.dsl-session-tag-chip { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; background: var(--dsl-accent-soft, rgba(47,148,118,.1)); color: var(--dsl-accent); font-size: 12px; }
+.dsl-session-tag-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 3px 6px 3px 10px; border: 1px solid var(--dsl-accent-line); border-radius: 999px; background: var(--dsl-accent-soft); color: var(--dsl-accent); font-size: 12.5px; line-height: 1.4; }
+.dsl-session-tag-chip > span { overflow-wrap: anywhere; }
+.dsl-session-row .dsl-session-tag-chip button { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; opacity: .72; }
+.dsl-session-row .dsl-session-tag-chip button:hover { opacity: 1; background: var(--dsl-surface); }
+.dsl-session-tag-empty { color: var(--dsl-subtle); font-size: 12px; line-height: 1.6; }
+.dsl-session-row-edit { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
+.dsl-session-row-edit .dsl-input { flex: 1 1 auto; min-width: 0; }
+.dsl-session-row-edit .dsl-btn { flex: none; }
+.dsl-session-tag-suggest { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dsl-session-tag-suggest-label { margin-right: 2px; color: var(--dsl-muted); font-size: 11.5px; }
+.dsl-session-tag-suggest-btn { display: inline-flex; align-items: center; gap: 3px; padding: 2px 9px; border: 1px dashed var(--dsl-border-strong); border-radius: 999px; background: transparent; color: var(--dsl-ink-2); font: inherit; font-size: 12px; line-height: 1.6; cursor: pointer; }
+.dsl-session-tag-suggest-btn:hover { border-color: var(--dsl-accent); background: var(--dsl-surface-2); color: var(--dsl-accent); }
+.dsl-session-tag-suggest-btn:disabled { opacity: .5; cursor: not-allowed; }
+@media (max-width: 600px) {
+  .dsl-session-manager { max-height: 60vh; padding-right: 0; }
+  .dsl-session-row { gap: 8px; padding: 11px 12px; }
+  .dsl-session-row-id { display: none; }
+  .dsl-session-row-edit { flex-wrap: wrap; }
+  .dsl-session-row-edit .dsl-input { flex: 1 1 100%; }
+  .dsl-session-row-edit .dsl-btn { flex: 1 1 100%; }
+}

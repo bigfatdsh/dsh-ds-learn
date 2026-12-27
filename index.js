@@ -86710,7 +86710,7 @@ async function resolveInputText(input) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.2.0";
+var APP_VERSION = "0.2.1";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 function typeLabel(t5) {

@@ -92,3 +92,10 @@
 - 测试：`test/features.test.mjs` 4 项新测试（两数学会话聚合/物理隔离、旧学习区合并、题型配额/基础模式拒绝/缺口提示、mock AI 的知识库导入→自动出题→检索→讲义全链路）；原有测试更新断言。最终：tsc 0 错误；40/40 通过；`node scripts/build.mjs` 成功（client.js 1224 KiB / index.js 5132 KiB / tools.js 22 KiB）；`scripts/check.mjs` 44 项通过。
 - 迁移演练：复制真实 `learn.sqlite` 到临时文件运行 `LearnStore` + `consolidateSingleLibrary()`，真实库 user_version=2、2 个旧学习区合并为 1 个，0 题目/0 节点保留完整，`questions.session_id` 列存在；未修改真实库副本之外的任何数据。
 - 安装：`plugin_manager remove_bundle` → `install_bundle`（本地链接）成功，version 0.2.0，返回 `restart-required/unmanaged-plugin`。本轮不操作前台 GUI；真实模型下的导入分类、讲义生成与 UI 点击需用户刷新/重启 DSH 后用真实 DSH 账号验收（自动化测试用 mock AI 走通代码路径）。
+
+
+## 0.2.1 标签界面主题/响应式适配（2026-12-27）
+
+- 根因：会话标签弹窗（以及同批新增的 Knowledge / Quiz 题型配额样式）引用了未在 base.css 定义的变量（如 `--dsl-card`、`--dsl-line`、`--dsl-focus-ring`），深色主题下回退到硬编码浅色（白底卡片）导致文字与背景对比异常；同时会话行是「标题 + 裸输入框」的横向布局，窄屏下不够清晰。
+- 修复：全部改用真实主题 token（`--dsl-surface`、`--dsl-border`、`--dsl-ink`、`--dsl-surface-2`、`--dsl-accent-line`、`--dsl-error-soft`、`--dsl-warning-soft` 等）；会话标签编辑器改为 chip 标签（可单独移除）、已有标签快捷添加、输入后 Enter 或点保存提交；桌面/移动端响应式（≤600px 输入与保存按钮全宽、隐藏会话长 ID、行高/间距收敛）。
+- 验证：tsc 0；41/41 测试通过（新增 CSS 变量定义完整性 + 标签编辑器/响应式规则契约测试）；build 成功；scripts/check.mjs 44 项通过；plugin_manager 重新安装（version 0.2.1，restart-required/unmanaged-plugin）。本轮未操作前台 GUI；真实页面刷新后由用户验收。

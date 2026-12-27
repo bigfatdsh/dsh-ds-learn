@@ -76,3 +76,21 @@ test('return button is shown only for Learn tutor sessions, in the header and in
   assert.match(src, /useSessions\(\(state: any\) => state\?\.byId\?\.\[sessionId \?\? ''\]\?\.projectionValues\?\.agentPreset\)/)
   assert.match(src, /selectPanel\?\.\('ds-learn'\)/)
 })
+
+test('tag manager, knowledge and typed-quiz styles use real theme tokens and have a responsive tag editor', () => {
+  const base = fs.readFileSync(path.join(clientDir, 'base.css'), 'utf8')
+  const defined = new Set([...base.matchAll(/(--dsl-[a-z0-9-]+)\s*:/g)].map(m => m[1]))
+  for (const file of ['base.css', 'pages/knowledge.css', 'pages/quiz.css']) {
+    const css = fs.readFileSync(path.join(clientDir, file), 'utf8')
+    const used = new Set([...css.matchAll(/var\((--dsl-[a-z0-9-]+)/g)].map(m => m[1]))
+    const missing = [...used].filter(name => !defined.has(name))
+    assert.deepEqual(missing, [], `${file} references undefined DS Learn CSS variables`)
+  }
+  assert.match(src, /parseTagDraft/)
+  assert.match(src, /dsl-session-tag-chip/)
+  assert.match(src, /dsl-session-tag-suggest-btn/)
+  assert.match(src, /移除标签/)
+  assert.match(base, /\.dsl-session-row-edit \{[^}]*min-width: 0/)
+  assert.match(base, /@media \(max-width: 600px\)/)
+  assert.match(base, /\.dsl-session-row-edit \{ flex-wrap: wrap; \}/)
+})

@@ -18,7 +18,7 @@ test('RPC service flow: bootstrap → create → quiz → report → backup', as
   const { service, dir, cleanup } = makeService()
   try {
     const boot = await service.dispatch('app.bootstrap', {})
-    assert.equal(boot.version, '0.2.0')
+    assert.equal(boot.version, '0.2.1')
     assert.equal(boot.spaces.length, 1)
     assert.equal(boot.aiAvailable, false)
     const space = boot.spaces[0]

@@ -63,6 +63,15 @@ function forgetTutorSession(spaceId: string, sessionId?: string): void {
   try { window.localStorage.removeItem(LAST_TUTOR_PREFIX + spaceId) } catch { /* storage is optional */ }
 }
 const TUTOR_SESSIONS_KEY = 'dsl.tutorSessionIds'
+/** Split the free-form tag draft (commas / Chinese commas / newlines) into a unique list. */
+function parseTagDraft(text: string | undefined): string[] {
+  return [...new Set(String(text ?? '').split(/[,，\n]/).map(tag => tag.trim()).filter(Boolean))]
+}
+function sameTagList(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false
+  const set = new Set(a)
+  return b.every(tag => set.has(tag))
+}
 function loadTutorSessionIds(): string[] {
   try {
     const raw = window.localStorage.getItem(TUTOR_SESSIONS_KEY)
@@ -239,7 +248,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
   const saveSessionTags = React.useCallback(async (row: any) => {
     const id = String(row.id ?? '')
     if (!id || savingTagId) return
-    const tags = String(tagDrafts[id] ?? '').split(/[,，]/).map(s => s.trim()).filter(Boolean)
+    const tags = parseTagDraft(tagDrafts[id])
     const title = String(row.title ?? row.displayTitle ?? sessionMetaMap[id]?.title ?? '')
     setSavingTagId(id)
     try {
@@ -511,7 +520,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
       <Modal open={sessionManagerOpen} onClose={() => setSessionManagerOpen(false)} title="会话标签" icon="book" size="md"
         description="会话是学习单元。给会话打上标签（例如：数学、高数），多个会话的题目、错题和知识树会在同一标签视图下聚合。">
         <div className="dsl-col">
-          <div className="dsl-notice dsl-notice--info"><Icon name="info" size={16} /><div>一个会话可以填多个标签，用逗号分隔。标签保存后，可在顶栏「学习范围」中选择它查看聚合题库与知识树；不选标签时显示全部。新对话会自动继承当前学习范围作为标签。</div></div>
+          <div className="dsl-notice dsl-notice--info"><Icon name="info" size={16} /><div>一个会话可添加多个标签：点下方已有标签快速添加，或在输入框里输入后保存。保存后可在顶栏「学习范围」选择标签查看聚合题库与知识树；不选标签时显示全部。新对话会自动继承当前学习范围作为标签。</div></div>
           {managerSessions.length === 0 ? (
             <div className="dsl-empty-quiet">还没有可标记的导师会话。点击「新对话」或「AI 导师」开始一个会话后，再回来打标签。</div>
           ) : (
@@ -520,19 +529,62 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
                 const id = String(row.id)
                 const meta = sessionMetaMap[id]
                 const title = String(row.title ?? row.displayTitle ?? meta?.title ?? `会话 ${id.slice(0, 8)}`)
-                const dirty = (tagDrafts[id] ?? '') !== (meta?.tags ?? []).join('，')
+                const currentTags = parseTagDraft(tagDrafts[id])
+                const savedTags = meta?.tags ?? []
+                const dirty = !sameTagList(currentTags, savedTags)
+                const knownTags = [...new Set([...dsl.tags, ...Object.values(sessionMetaMap).flatMap(item => item.tags)])]
+                  .filter(tag => !currentTags.includes(tag)).slice(0, 8)
+                const addTag = (tag: string) => {
+                  setTagDrafts(prev => {
+                    const next = parseTagDraft(prev[id])
+                    if (!next.includes(tag)) next.push(tag)
+                    return { ...prev, [id]: next.join('，') }
+                  })
+                }
+                const removeTag = (tag: string) => {
+                  setTagDrafts(prev => ({ ...prev, [id]: parseTagDraft(prev[id]).filter(item => item !== tag).join('，') }))
+                }
                 return (
                   <div key={id} className="dsl-session-row">
-                    <div className="dsl-session-row-main">
-                      <div className="dsl-session-row-title" title={title}>{title}</div>
-                      <div className="dsl-session-row-id">{id}</div>
+                    <div className="dsl-session-row-head">
+                      <div className="dsl-session-row-main">
+                        <div className="dsl-session-row-title" title={title}>{title}</div>
+                        <div className="dsl-session-row-id">{id}</div>
+                      </div>
+                      <span className="dsl-session-row-count">{currentTags.length > 0 ? `${currentTags.length} 个标签` : '未分类'}</span>
+                    </div>
+                    <div className="dsl-session-taglist" aria-label={`${title} 已添加的标签`}>
+                      {currentTags.length > 0 ? currentTags.map(tag => (
+                        <span key={tag} className="dsl-session-tag-chip">
+                          <span>{tag}</span>
+                          <button type="button" aria-label={`移除标签 ${tag}`} title={`移除标签 ${tag}`} onClick={() => removeTag(tag)} disabled={savingTagId === id}>
+                            <Icon name="close" size={11} />
+                          </button>
+                        </span>
+                      )) : <span className="dsl-session-tag-empty">还没有标签，添加后会出现在顶栏「学习范围」中</span>}
                     </div>
                     <div className="dsl-session-row-edit">
-                      <input className="dsl-input" aria-label={`会话 ${title} 的标签`} placeholder="标签，如：数学，高数"
-                        value={tagDrafts[id] ?? ''} onChange={e => setTagDrafts(prev => ({ ...prev, [id]: e.target.value }))} />
+                      <input className="dsl-input" aria-label={`添加 ${title} 的标签`} placeholder="添加标签，如：数学，高数（多个用逗号分隔）"
+                        value={tagDrafts[id] ?? ''} onChange={e => setTagDrafts(prev => ({ ...prev, [id]: e.target.value }))}
+                        onKeyDown={event => {
+                          if (event.nativeEvent.isComposing || event.keyCode === 229) return
+                          if (event.key === 'Enter') {
+                            event.preventDefault()
+                            if (dirty && !savingTagId) void saveSessionTags(row)
+                          }
+                        }} />
                       <Button size="sm" variant={dirty ? 'primary' : 'secondary'} loading={savingTagId === id} disabled={!dirty || (!!savingTagId && savingTagId !== id)}
                         onClick={() => void saveSessionTags(row)}>保存</Button>
                     </div>
+                    {knownTags.length > 0 ? (
+                      <div className="dsl-session-tag-suggest">
+                        <span className="dsl-session-tag-suggest-label">已有标签</span>
+                        {knownTags.map(tag => (
+                          <button key={tag} type="button" className="dsl-session-tag-suggest-btn" disabled={savingTagId === id}
+                            onClick={() => addTag(tag)}><span aria-hidden="true">＋</span>{tag}</button>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 )
               })}
