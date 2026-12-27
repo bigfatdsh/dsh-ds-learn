@@ -5,6 +5,7 @@ import type {
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
+import { ExplanationModal } from '../ExplanationModal.tsx'
 import { Badge, Button, Card, Field, IconButton, InlineNotice, Modal, PageHeader, SectionHeader, Segmented, cx } from '../ui.tsx'
 import { Icon, type IconName } from '../icons.tsx'
 import { MathText, plainPreview } from '../math.tsx'
@@ -2475,6 +2476,21 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
     setExpanded(next)
   }
 
+  const latestQuizRef = React.useRef(quiz)
+  latestQuizRef.current = quiz
+  const explanationRefreshSeqRef = React.useRef(0)
+  const refreshAfterExplanation = React.useCallback(() => {
+    const requestQuiz = quiz
+    const refreshSeq = ++explanationRefreshSeqRef.current
+    const previousWarning = requestQuiz.analysisError
+    void api.getQuiz(spaceId, requestQuiz.id).then(updated => {
+      // A regrade or another quiz update may land while this refresh is in
+      // flight; never overwrite newer quiz state with an older response.
+      if (!mountedRef.current || refreshSeq !== explanationRefreshSeqRef.current || latestQuizRef.current !== requestQuiz) return
+      onUpdate(previousWarning && !updated.analysisError ? { ...updated, analysisError: previousWarning } : updated)
+    }).catch(() => undefined)
+  }, [mountedRef, onUpdate, quiz, spaceId])
+
   if (!report) {
     return (
       <div ref={rootRef} className="dsl-page dsl-quiz-page">
@@ -2775,6 +2791,7 @@ function ReviewView({ quiz, spaceId, aiAvailable, onUpdate, onRestart, onHome }:
                   onUpdate={onUpdate}
                   analysisBefore={report.aiAnalysis ?? ''}
                   onAnalysisInvalidated={() => setAnalysisInvalidated(true)}
+                  onExplanationGenerated={refreshAfterExplanation}
                   open={Boolean(expanded[item.questionId])}
                   onToggle={() => setExpanded(previous => ({ ...previous, [item.questionId]: !previous[item.questionId] }))}
                 />
@@ -2819,12 +2836,13 @@ interface ReviewResultRowProps {
   onUpdate: (quiz: Quiz) => void
   analysisBefore: string
   onAnalysisInvalidated: () => void
+  onExplanationGenerated: () => void
   open: boolean
   onToggle: () => void
 }
 
 function ReviewResultRow({
-  item, index, spaceId, quizId, onUpdate, analysisBefore, onAnalysisInvalidated, open, onToggle,
+  item, index, spaceId, quizId, onUpdate, analysisBefore, onAnalysisInvalidated, onExplanationGenerated, open, onToggle,
 }: ReviewResultRowProps) {
   const { toast } = useDsl()
   const panelId = React.useId()
@@ -2843,6 +2861,7 @@ function ReviewResultRow({
   const [regradeTags, setRegradeTags] = React.useState('')
   const [regradeError, setRegradeError] = React.useState<string | null>(null)
   const [regradeSubmitting, setRegradeSubmitting] = React.useState(false)
+  const [explainOpen, setExplainOpen] = React.useState(false)
 
   React.useEffect(() => () => { mountedRef.current = false }, [])
 
@@ -2905,24 +2924,36 @@ function ReviewResultRow({
 
   return (
     <div className={cx('dsl-quiz-result', open && 'is-open', `dsl-quiz-result--${status}`)}>
-      <button
-        type="button"
-        className="dsl-quiz-result-head"
-        aria-expanded={open}
-        aria-controls={panelId}
-        onClick={onToggle}
-      >
-        <span className="dsl-quiz-result-head-main">
-          <span className="dsl-quiz-result-tags">
-            <span className="dsl-quiz-result-index">第 {index + 1} 题</span>
-            <Badge tone="neutral">{TYPE_LABEL[item.type] ?? item.type}</Badge>
-            {item.aiGenerated && <Badge tone="ai" icon="sparkles">AI 生成</Badge>}
-            <Badge tone={meta.tone} icon={meta.icon}>{meta.label}</Badge>
+      <div className="dsl-quiz-result-head-row">
+        <button
+          type="button"
+          className="dsl-quiz-result-head"
+          aria-expanded={open}
+          aria-controls={panelId}
+          onClick={onToggle}
+        >
+          <span className="dsl-quiz-result-head-main">
+            <span className="dsl-quiz-result-tags">
+              <span className="dsl-quiz-result-index">第 {index + 1} 题</span>
+              <Badge tone="neutral">{TYPE_LABEL[item.type] ?? item.type}</Badge>
+              {item.aiGenerated && <Badge tone="ai" icon="sparkles">AI 生成</Badge>}
+              <Badge tone={meta.tone} icon={meta.icon}>{meta.label}</Badge>
+            </span>
+            {!open && <span className="dsl-quiz-result-preview">{plainPreview(item.content, 100)}</span>}
           </span>
-          {!open && <span className="dsl-quiz-result-preview">{plainPreview(item.content, 100)}</span>}
-        </span>
-        <span className="dsl-quiz-result-chevron" aria-hidden="true"><Icon name={open ? 'chevronUp' : 'chevronDown'} size={18} /></span>
-      </button>
+          <span className="dsl-quiz-result-chevron" aria-hidden="true"><Icon name={open ? 'chevronUp' : 'chevronDown'} size={18} /></span>
+        </button>
+        <Button
+          variant="secondary"
+          size="sm"
+          icon="sparkles"
+          className="dsl-quiz-explain-btn"
+          aria-label={`查看第 ${index + 1} 题详细解析`}
+          onClick={() => setExplainOpen(true)}
+        >
+          查看详细解析
+        </Button>
+      </div>
       {open && (
         <div id={panelId} className="dsl-quiz-result-body">
           <div className="dsl-quiz-result-stem"><MathText text={item.content} /></div>
@@ -3020,6 +3051,16 @@ function ReviewResultRow({
           {regradeError && <InlineNotice tone="error">{regradeError}</InlineNotice>}
         </div>
       </Modal>
+      {explainOpen ? (
+        <ExplanationModal
+          key={`quiz:${spaceId}:${quizId}:${item.itemId}`}
+          spaceId={spaceId}
+          target={{ kind: 'quiz_item', id: item.itemId }}
+          questionType={item.type}
+          onClose={() => setExplainOpen(false)}
+          onGenerated={onExplanationGenerated}
+        />
+      ) : null}
     </div>
   )
 }

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type {
   AIJob, AiBudgetInfo, AiTokenUsage, AnswerSpec, Attempt, AttemptAnswer, AttemptContext, AttemptInput, BootstrapPayload, Confidence,
   EdgeRelation, GraphPayload, ImportBatch, ImportEnrichment, ImportPreview, KnowledgeDelta, KnowledgeEdge, KnowledgeEdgeInput,
@@ -6,7 +6,8 @@ import type {
   GraphEdgeDeleteImpact, GraphNodeDeleteImpact, ImportDeleteBlocker, ImportDeleteImpact,
   KnowledgeDeleteImpact, KnowledgeDeleteResult, QuestionDeleteImpact, QuestionDeleteResult,
   KnowledgeNode, KnowledgeNodeInput, MasteryEvidence, MasteryView, NodeDetail, NodeKind, Question, QuestionInput,
-  QuestionOption, QuestionStats, QuestionType, Quiz, QuizConfig, QuizDraftMeta, QuizMode, QuizQuestionView, QuizReport,
+  ExplanationDoc, ExplanationResult, QuestionOption, QuestionStats, QuestionType, Quiz, QuizConfig, QuizDraftMeta,
+  QuizMode, QuizQuestionView, QuizReport, WrongKnowledgeBackfillResult,
   QuizResultItem, QuizSubmission, QuizStatus, ReportPayload, Settings, SourceRef, Space, TodayPayload, WrongState,
   SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeChunk, KnowledgeSearchHit,
 } from '../shared/types.ts'
@@ -157,6 +158,43 @@ function normalizeQuizDraftMeta(meta: QuizDraftMeta | undefined): QuizDraftMeta 
     out.durationMs = durationMs
   }
   return out
+}
+
+function stableJsonValue(value: unknown): any {
+  if (Array.isArray(value)) return value.map(stableJsonValue)
+  if (isRecord(value)) {
+    const out: Record<string, any> = {}
+    for (const key of Object.keys(value).sort()) out[key] = stableJsonValue(value[key])
+    return out
+  }
+  return value
+}
+
+function stableJson(value: unknown): string {
+  return JSON.stringify(stableJsonValue(value))
+}
+
+function normalizeKnowledgeName(value: unknown): string {
+  return String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function normalizeKnowledgeAliases(values: unknown): string[] {
+  if (!Array.isArray(values)) return []
+  return [...new Set(values.map(normalizeKnowledgeName).filter(Boolean))]
+}
+
+function knowledgeInputHash(question: Question): string {
+  const snapshot = {
+    content: question.content,
+    type: question.type,
+    options: question.options,
+    answer: question.answer,
+    answerText: question.answerText,
+    explanation: question.explanation,
+    subject: question.subject,
+    tags: [...new Set(question.tags.map(tag => String(tag).trim()).filter(Boolean))].sort(),
+  }
+  return createHash('sha256').update(stableJson(snapshot)).digest('hex')
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -410,6 +448,53 @@ export interface QuestionListFilters {
   sort?: 'recent' | 'created' | 'difficulty' | 'wrong'
   limit?: number
   offset?: number
+}
+
+export interface ExplanationRecord {
+  id: string
+  spaceId: string
+  cacheKey: string
+  promptVersion: string
+  schemaVersion: number
+  status: 'ready' | 'needs_review'
+  doc: ExplanationDoc
+  questionType?: QuestionType
+  subject?: string
+  referenceCheck?: string
+  sourceKind: string
+  sourceId?: string
+  aiJobId?: string
+  model?: string
+  usage?: Record<string, any>
+  createdAt: string
+}
+
+export interface KnowledgePointInput {
+  title: string
+  summary?: string
+  aliases?: string[]
+  role?: string
+  confidence?: number
+  evidence?: string
+}
+
+export interface KnowledgeRunRecord {
+  id: string
+  spaceId: string
+  questionId: string
+  trigger: string
+  quizId?: string
+  attemptId?: string
+  scopeTag: string
+  inputHash: string
+  status: string
+  error?: string
+  resultJson: string
+  aiJobId?: string
+  createdAt: string
+  startedAt?: string
+  finishedAt?: string
+  attemptCount: number
 }
 
 export class LearnStore {
@@ -946,6 +1031,7 @@ export class LearnStore {
     if (row.answer_draft) q.answerDraft = row.answer_draft
     if (row.answer_evidence) q.answerEvidence = row.answer_evidence
     if (row.answer_ref) q.answerRef = row.answer_ref
+    if (row.knowledge_mode) q.knowledgeMode = row.knowledge_mode === 'manual' ? 'manual' : 'auto'
     if (stats) q.stats = stats
     return q
   }
@@ -1072,8 +1158,14 @@ export class LearnStore {
       )
       const nodeSource: SourceRef = input.sessionId && !source.sessionId ? { ...source, sessionId: input.sessionId } : source
       const nodeIds = this.resolveKnowledgeNodes(input.spaceId, input.knowledgeNodeIds, input.knowledgeTitles, nodeSource, aiGenerated, opts.createdNodeIds)
+      const linkOrigin = source.kind === 'manual' ? 'manual' : source.kind === 'ai' ? 'ai'
+        : ['file', 'share', 'text'].includes(source.kind) ? 'import' : 'legacy'
       for (const nodeId of nodeIds) {
-        this.run('INSERT OR IGNORE INTO question_nodes(question_id, node_id) VALUES(?, ?)', id, nodeId)
+        this.run(
+          `INSERT OR IGNORE INTO question_nodes(question_id, node_id, space_id, origin, role, weight, created_at)
+           VALUES(?, ?, ?, ?, 'primary', 1, ?)`,
+          id, nodeId, input.spaceId, linkOrigin, now,
+        )
       }
     })
     return this.getQuestion(input.spaceId, id)
@@ -1101,6 +1193,8 @@ export class LearnStore {
       status: patch.status ?? existing.status,
     }
     const answerEdited = patch.answer !== undefined || patch.answerText !== undefined
+    const knowledgeEdited = patch.knowledgeNodeIds !== undefined || patch.knowledgeTitles !== undefined
+    mergedInput.knowledgeMode = patch.knowledgeMode ?? (knowledgeEdited ? 'manual' : (existing.knowledgeMode ?? 'auto'))
     mergedInput.answerSource = patch.answerSource ?? (answerEdited ? 'manual' : existing.answerSource) ?? null
     mergedInput.answerStatus = patch.answerStatus ?? (answerEdited ? 'ready' : existing.answerStatus) ?? null
     mergedInput.answerConfidence = patch.answerConfidence ?? (answerEdited ? undefined : existing.answerConfidence) ?? null
@@ -1117,7 +1211,7 @@ export class LearnStore {
         `UPDATE questions SET content=?, type=?, options=?, answer=?, answer_text=?, explanation=?, subject=?, tags=?, session_id=?,
            difficulty=?, source=?, ai_generated=?, parent_question_id=?, fingerprint=?, status=?, auto_gradable=?,
            answer_source=?, answer_status=?, answer_confidence=?, answer_verified_at=?, answer_reasoning=?, answer_draft=?, answer_evidence=?, answer_ref=?,
-           updated_at=?, version=version+1 WHERE id=? AND space_id=?`,
+           knowledge_mode=?, updated_at=?, version=version+1 WHERE id=? AND space_id=?`,
         n.content, n.type, JSON.stringify(n.options), JSON.stringify(n.answer), n.answerText,
         String(mergedInput.explanation ?? '').trim(), String(mergedInput.subject ?? '').trim(),
         JSON.stringify(normalizeTags(mergedInput.tags)), mergedInput.sessionId ?? null, clampDifficulty(mergedInput.difficulty),
@@ -1126,13 +1220,19 @@ export class LearnStore {
         mergedInput.answerSource ?? null, mergedInput.answerStatus ?? null, mergedInput.answerConfidence ?? null,
         mergedInput.answerVerifiedAt ?? null, mergedInput.answerReasoning ?? null, mergedInput.answerDraft ?? null,
         mergedInput.answerEvidence ?? null, mergedInput.answerRef ?? null,
-        now, id, spaceId,
+        mergedInput.knowledgeMode, now, id, spaceId,
       )
       if (patch.knowledgeNodeIds !== undefined || patch.knowledgeTitles !== undefined) {
         this.run('DELETE FROM question_nodes WHERE question_id=?', id)
         const nodeSource = mergedInput.sessionId && !mergedInput.source?.sessionId ? { ...(mergedInput.source ?? { kind: 'manual' }), sessionId: mergedInput.sessionId } : mergedInput.source
         const nodeIds = this.resolveKnowledgeNodes(spaceId, mergedInput.knowledgeNodeIds, mergedInput.knowledgeTitles, nodeSource, Boolean(mergedInput.aiGenerated))
-        for (const nodeId of nodeIds) this.run('INSERT OR IGNORE INTO question_nodes(question_id, node_id) VALUES(?, ?)', id, nodeId)
+        for (const nodeId of nodeIds) {
+          this.run(
+            `INSERT OR IGNORE INTO question_nodes(question_id, node_id, space_id, origin, role, weight, created_at)
+             VALUES(?, ?, ?, 'manual', 'primary', 1, ?)`,
+            id, nodeId, spaceId, now,
+          )
+        }
       }
     })
     return this.getQuestion(spaceId, id)
@@ -1232,7 +1332,304 @@ export class LearnStore {
     this.getQuestion(spaceId, questionId)
     const n = this.one<{ id: string }>('SELECT id FROM nodes WHERE id=? AND space_id=?', nodeId, spaceId)
     if (!n) throw new LearnError('NODE_NOT_FOUND', '知识点不存在。')
-    this.run('INSERT OR IGNORE INTO question_nodes(question_id, node_id) VALUES(?, ?)', questionId, nodeId)
+    this.run(
+      `INSERT OR IGNORE INTO question_nodes(question_id, node_id, space_id, origin, role, weight, created_at)
+       VALUES(?, ?, ?, 'manual', 'primary', 1, ?)`,
+      questionId, nodeId, spaceId, nowIso(),
+    )
+  }
+
+  ingestKnowledgePoints(input: {
+    spaceId: string
+    questionId?: string
+    points: KnowledgePointInput[]
+    origin?: string
+    runId?: string
+    scopeTag?: string
+  }): { nodeIds: string[]; primary: Array<Record<string, unknown>>; suggestions: Array<Record<string, unknown>>; skipped?: string } {
+    const normalized = (input.points ?? []).map(point => {
+      const title = String(point?.title ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ')
+      const confidence = Number(point?.confidence)
+      return {
+        title,
+        titleKey: normalizeKnowledgeName(title),
+        summary: String(point?.summary ?? '').trim(),
+        aliases: normalizeKnowledgeAliases(point?.aliases),
+        role: String(point?.role ?? 'primary'),
+        confidence: Number.isFinite(confidence) ? confidence : 0,
+        numericConfidence: confidence,
+        evidence: String(point?.evidence ?? '').trim(),
+      }
+    }).filter(point => point.titleKey)
+    const suggestions = normalized.filter(point => !(
+      point.role === 'primary' && Number.isFinite(point.numericConfidence) && point.confidence >= 0.85
+    )).map(point => ({
+      title: point.title, summary: point.summary, aliases: point.aliases, role: point.role,
+      confidence: point.confidence, evidence: point.evidence,
+    }))
+    if (!input.questionId) return { nodeIds: [], primary: [], suggestions, skipped: 'no_question' }
+    let question: Question
+    try { question = this.getQuestion(input.spaceId, input.questionId) } catch {
+      return { nodeIds: [], primary: [], suggestions, skipped: 'question_not_found' }
+    }
+    if (question.status === 'archived') return { nodeIds: [], primary: [], suggestions, skipped: 'archived' }
+    if ((question.knowledgeMode ?? 'auto') === 'manual') {
+      return { nodeIds: [], primary: [], suggestions, skipped: 'manual' }
+    }
+    const tag = String(input.scopeTag ?? '').trim() || question.tags.find(item => String(item).trim()) || ''
+    const origin = String(input.origin ?? 'ai')
+    const linked: string[] = []
+    const primary: Array<Record<string, unknown>> = []
+    return this.tx(() => {
+      const nodes = this.all<Row>("SELECT * FROM nodes WHERE space_id=? AND kind='concept'", input.spaceId).map(row => this.nodeFromRow(row))
+      for (const point of normalized) {
+        if (!(point.role === 'primary' && Number.isFinite(point.numericConfidence) && point.confidence >= 0.85)) continue
+        const candidateKeys = new Set([point.titleKey, ...point.aliases])
+        let node = nodes.find(item => normalizeKnowledgeName(item.title) === point.titleKey)
+        if (!node) {
+          node = nodes.find(item => {
+            if (candidateKeys.has(normalizeKnowledgeName(item.title))) return true
+            return (item.aliases ?? []).some(alias => candidateKeys.has(normalizeKnowledgeName(alias)))
+          })
+        }
+        if (!node) {
+          node = this.createNode({
+            spaceId: input.spaceId, kind: 'concept', title: point.titleKey, summary: point.summary,
+            aliases: point.aliases.filter(alias => alias !== point.titleKey), tags: tag ? [tag] : [],
+            source: { kind: 'ai', note: origin }, aiGenerated: true, status: 'confirmed',
+          })
+          nodes.push(node)
+        } else {
+          const existingTitleKey = normalizeKnowledgeName(node.title)
+          const mergedAliases = [...new Set([
+            ...normalizeKnowledgeAliases(node.aliases ?? []),
+            ...point.aliases,
+            ...(existingTitleKey !== point.titleKey ? [point.titleKey] : []),
+          ])].filter(alias => alias !== existingTitleKey)
+          const mergedTags = tag && !node.tags.includes(tag) ? [...node.tags, tag] : node.tags
+          const patch: Partial<KnowledgeNodeInput> = {}
+          if (!node.summary && point.summary) patch.summary = point.summary
+          if (mergedTags.length !== node.tags.length) patch.tags = mergedTags
+          if (JSON.stringify(mergedAliases) !== JSON.stringify(node.aliases ?? [])) patch.aliases = mergedAliases
+          if (Object.keys(patch).length > 0) {
+            node = this.updateNode(input.spaceId, node.id, patch)
+            const index = nodes.findIndex(item => item.id === node!.id)
+            if (index >= 0) nodes[index] = node
+          }
+        }
+        const now = nowIso()
+        this.run(
+          `INSERT OR IGNORE INTO question_nodes(question_id, node_id, space_id, origin, role, confidence, weight, run_id, created_at)
+           VALUES(?, ?, ?, ?, 'primary', ?, 1, ?, ?)`,
+          question.id, node.id, input.spaceId, origin, point.confidence, input.runId ?? null, now,
+        )
+        if (!linked.includes(node.id)) linked.push(node.id)
+        primary.push({
+          title: point.title, summary: point.summary, aliases: point.aliases, nodeId: node.id,
+          confidence: point.confidence, evidence: point.evidence, role: 'primary',
+        })
+      }
+      return { nodeIds: linked, primary, suggestions }
+    })
+  }
+
+  private knowledgeRunFromRow(row: Row): KnowledgeRunRecord {
+    const run: KnowledgeRunRecord = {
+      id: row.id, spaceId: row.space_id, questionId: row.question_id, trigger: row.trigger,
+      scopeTag: String(row.scope_tag ?? ''), inputHash: row.input_hash, status: row.status,
+      resultJson: String(row.result_json ?? '{}'), createdAt: row.created_at, attemptCount: Number(row.attempt_count ?? 0),
+    }
+    if (row.quiz_id) run.quizId = row.quiz_id
+    if (row.attempt_id) run.attemptId = row.attempt_id
+    if (row.error) run.error = row.error
+    if (row.ai_job_id) run.aiJobId = row.ai_job_id
+    if (row.started_at) run.startedAt = row.started_at
+    if (row.finished_at) run.finishedAt = row.finished_at
+    return run
+  }
+
+  private hasKnowledgeRun(questionId: string, inputHash: string): boolean {
+    const row = this.one<{ id: string }>(
+      `SELECT id FROM question_knowledge_runs
+       WHERE question_id=? AND input_hash=? AND (status='applied' OR status IN ('queued','running')) LIMIT 1`,
+      questionId, inputHash,
+    )
+    return Boolean(row)
+  }
+
+  enqueueWrongKnowledgeRun(input: {
+    spaceId: string
+    questionId: string
+    trigger: string
+    quizId?: string
+    attemptId?: string
+    scopeTag?: string
+  }): string | undefined {
+    let question: Question
+    try { question = this.getQuestion(input.spaceId, input.questionId) } catch { return undefined }
+    if (question.status === 'archived' || (question.knowledgeMode ?? 'auto') === 'manual') return undefined
+    const hash = knowledgeInputHash(question)
+    if (this.hasKnowledgeRun(question.id, hash)) return undefined
+    const id = `qkr_${randomUUID()}`
+    const now = nowIso()
+    const scopeTag = String(input.scopeTag ?? '').trim() || question.tags.find(tag => String(tag).trim()) || this.getActiveTag() || ''
+    this.run(
+      `INSERT INTO question_knowledge_runs(id, space_id, question_id, "trigger", quiz_id, attempt_id, scope_tag, input_hash,
+         status, result_json, created_at, attempt_count)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'queued', '{}', ?, 0)`,
+      id, input.spaceId, question.id, input.trigger, input.quizId ?? null, input.attemptId ?? null,
+      scopeTag, hash, now,
+    )
+    return id
+  }
+
+  private cancelQueuedKnowledgeRunsForAttempt(attemptId: string): void {
+    this.run(
+      `UPDATE question_knowledge_runs SET status='skipped', error='改判为正确，取消归类', finished_at=?
+       WHERE attempt_id=? AND status IN ('queued', 'running')`,
+      nowIso(), attemptId,
+    )
+  }
+
+  recoverStaleKnowledgeRuns(cutoffIso: string, spaceId?: string): number {
+    return this.tx(() => {
+      const rows = spaceId
+        ? this.all<Row>(
+            "SELECT * FROM question_knowledge_runs WHERE status='running' AND (started_at IS NULL OR started_at <= ?) AND space_id=?",
+            cutoffIso, spaceId,
+          )
+        : this.all<Row>(
+            "SELECT * FROM question_knowledge_runs WHERE status='running' AND (started_at IS NULL OR started_at <= ?)",
+            cutoffIso,
+          )
+      let recovered = 0
+      for (const row of rows) {
+        const conflicting = this.one<{ id: string }>(
+          "SELECT id FROM question_knowledge_runs WHERE question_id=? AND input_hash=? AND status IN ('queued', 'running') AND id<>? LIMIT 1",
+          row.question_id, row.input_hash, row.id,
+        )
+        if (conflicting) {
+          this.run(
+            "UPDATE question_knowledge_runs SET status='failed', error=?, result_json=?, finished_at=? WHERE id=? AND status='running'",
+            '运行超时，已有新的同类任务', JSON.stringify({ retryable: false, timeout: true }), nowIso(), row.id,
+          )
+        } else {
+          this.run(
+            "UPDATE question_knowledge_runs SET status='queued', error=?, result_json=?, started_at=NULL WHERE id=? AND status='running'",
+            '运行超时，已重新排队', JSON.stringify({ retryable: true, timeout: true }), row.id,
+          )
+          recovered += 1
+        }
+      }
+      return recovered
+    })
+  }
+
+  isWrongKnowledgeRunApplicable(runId: string): boolean {
+    const run = this.one<Row>('SELECT * FROM question_knowledge_runs WHERE id=?', runId)
+    if (!run || run.status !== 'running') return false
+    const questionRow = this.one<Row>('SELECT * FROM questions WHERE id=? AND space_id=?', run.question_id, run.space_id)
+    if (!questionRow || questionRow.status === 'archived') return false
+    const question = this.getQuestion(run.space_id, run.question_id)
+    if ((question.knowledgeMode ?? 'auto') === 'manual') return false
+    if (knowledgeInputHash(question) !== run.input_hash) return false
+    if (!run.attempt_id) return false
+    const attempt = this.one<Row>('SELECT * FROM attempts WHERE id=? AND space_id=? AND question_id=?', run.attempt_id, run.space_id, run.question_id)
+    if (!attempt || Number(attempt.score) >= 0.5 || String(attempt.graded_by) === 'pending') return false
+    const latest = this.one<Row>(
+      "SELECT id, score, graded_by FROM attempts WHERE space_id=? AND question_id=? AND graded_by<>'pending' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      run.space_id, run.question_id,
+    )
+    return Boolean(latest && Number(latest.score) < 0.5)
+  }
+
+  claimNextWrongKnowledgeRun(spaceId?: string): KnowledgeRunRecord | null {
+    return this.tx(() => {
+      const row = spaceId
+        ? this.one<Row>("SELECT * FROM question_knowledge_runs WHERE status='queued' AND space_id=? ORDER BY created_at ASC, id ASC LIMIT 1", spaceId)
+        : this.one<Row>("SELECT * FROM question_knowledge_runs WHERE status='queued' ORDER BY created_at ASC, id ASC LIMIT 1")
+      if (!row) return null
+      const changed = this.run(
+        "UPDATE question_knowledge_runs SET status='running', started_at=COALESCE(started_at, ?), attempt_count=attempt_count+1 WHERE id=? AND status='queued'",
+        nowIso(), row.id,
+      )
+      if (changed !== 1) return null
+      return this.knowledgeRunFromRow(this.one<Row>('SELECT * FROM question_knowledge_runs WHERE id=?', row.id)!)
+    })
+  }
+
+  completeWrongKnowledgeRun(runId: string, result: Record<string, unknown>, aiJobId?: string): void {
+    this.run(
+      `UPDATE question_knowledge_runs SET status='applied', error=NULL, result_json=?, ai_job_id=COALESCE(?, ai_job_id), finished_at=?
+       WHERE id=?`,
+      JSON.stringify(result), aiJobId ?? null, nowIso(), runId,
+    )
+  }
+
+  failWrongKnowledgeRun(runId: string, error: string, result?: Record<string, unknown>): void {
+    this.run(
+      `UPDATE question_knowledge_runs SET status='failed', error=?, result_json=COALESCE(?, result_json), finished_at=?
+       WHERE id=?`,
+      String(error).slice(0, 500), result ? JSON.stringify(result) : null, nowIso(), runId,
+    )
+  }
+
+  skipWrongKnowledgeRun(runId: string, reason: string): void {
+    this.run(
+      "UPDATE question_knowledge_runs SET status='skipped', error=?, finished_at=? WHERE id=?",
+      String(reason).slice(0, 500), nowIso(), runId,
+    )
+  }
+
+  backfillWrongKnowledge(spaceId: string, limit?: number): WrongKnowledgeBackfillResult {
+    const questions = this.listQuestions(spaceId, { view: 'wrong', limit: 100000 }).items
+    let skipped = 0
+    const eligible: Question[] = []
+    for (const question of questions) {
+      if ((question.knowledgeMode ?? 'auto') === 'manual') { skipped += 1; continue }
+      const hash = knowledgeInputHash(question)
+      if (this.hasKnowledgeRun(question.id, hash)) { skipped += 1; continue }
+      eligible.push(question)
+    }
+    const max = limit === undefined || limit === null
+      ? eligible.length
+      : Math.max(1, Math.min(100, Math.trunc(Number(limit) || 1)))
+    let queued = 0
+    let remaining = 0
+    for (let i = 0; i < eligible.length; i++) {
+      if (i >= max) { remaining += 1; continue }
+      const question = eligible[i]!
+      const attempt = this.one<{ id: string }>(
+        "SELECT id FROM attempts WHERE space_id=? AND question_id=? AND score<0.5 AND graded_by<>'pending' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        spaceId, question.id,
+      )
+      if (!attempt) { skipped += 1; continue }
+      const id = this.enqueueWrongKnowledgeRun({
+        spaceId, questionId: question.id, trigger: 'backfill', attemptId: attempt.id,
+        scopeTag: this.getActiveTag() || question.tags.find(tag => String(tag).trim()) || '',
+      })
+      if (id) queued += 1
+      else skipped += 1
+    }
+    return { queued, skipped, remaining }
+  }
+
+  applyKnowledgeLinksToQuizSnapshots(spaceId: string, questionId: string): number {
+    const question = this.getQuestion(spaceId, questionId)
+    if (question.knowledgeNodeIds.length === 0) return 0
+    const rows = this.all<{ id: string; quiz_id: string }>(
+      `SELECT qi.id, qi.quiz_id FROM quiz_items qi JOIN quizzes z ON z.id=qi.quiz_id
+       WHERE qi.question_id=? AND z.space_id=?
+         AND (qi.knowledge_node_ids IS NULL OR TRIM(qi.knowledge_node_ids) IN ('', '[]'))`,
+      questionId, spaceId,
+    )
+    if (rows.length === 0) return 0
+    const nodeIds = JSON.stringify(question.knowledgeNodeIds)
+    this.tx(() => {
+      for (const row of rows) this.run('UPDATE quiz_items SET knowledge_node_ids=? WHERE id=?', nodeIds, row.id)
+      for (const quizId of new Set(rows.map(row => row.quiz_id))) this.rebuildQuizReport(spaceId, quizId)
+    })
+    return rows.length
   }
 
   /** Re-grade an existing attempt (manual correction) and keep its quiz report coherent. */
@@ -1240,13 +1637,29 @@ export class LearnStore {
     const row = this.one<Row>('SELECT * FROM attempts WHERE id=? AND space_id=?', attemptId, spaceId)
     if (!row) throw new LearnError('ATTEMPT_NOT_FOUND', '作答记录不存在。')
     const s = clamp(Number(score), 0, 1)
-    this.run(
-      'UPDATE attempts SET score=?, correct=?, graded_by=?, feedback=?, error_tags=? WHERE id=?',
-      s, s >= 0.5 ? 1 : 0, 'manual', feedback, JSON.stringify(errorTags ?? json<string[]>(row.error_tags, [])), attemptId,
-    )
-    const updated = this.attemptFromRow(this.one<Row>('SELECT * FROM attempts WHERE id=?', attemptId)!)
-    if (row.quiz_id) this.rebuildQuizReport(spaceId, row.quiz_id, undefined, { invalidateAnalysis: true })
-    return updated
+    return this.tx(() => {
+      this.run(
+        'UPDATE attempts SET score=?, correct=?, graded_by=?, feedback=?, error_tags=? WHERE id=?',
+        s, s >= 0.5 ? 1 : 0, 'manual', feedback, JSON.stringify(errorTags ?? json<string[]>(row.error_tags, [])), attemptId,
+      )
+      const updated = this.attemptFromRow(this.one<Row>('SELECT * FROM attempts WHERE id=?', attemptId)!)
+      if (s < 0.5) {
+        let scopeTag = this.getActiveTag()
+        if (row.quiz_id) {
+          const quizRow = this.one<Row>('SELECT config FROM quizzes WHERE id=?', row.quiz_id)
+          const config = json<QuizConfig>(quizRow?.config, { count: 0, timeLimitSec: 0, mode: 'basic' })
+          scopeTag = String(config.tag || scopeTag || '')
+        }
+        this.enqueueWrongKnowledgeRun({
+          spaceId, questionId: row.question_id, trigger: row.quiz_id ? 'quiz.regrade' : 'regrade',
+          quizId: row.quiz_id ?? undefined, attemptId, scopeTag,
+        })
+      } else {
+        this.cancelQueuedKnowledgeRunsForAttempt(attemptId)
+      }
+      if (row.quiz_id) this.rebuildQuizReport(spaceId, row.quiz_id, undefined, { invalidateAnalysis: true })
+      return updated
+    })
   }
 
   regradeQuizItem(spaceId: string, quizId: string, itemId: string, score: number, feedback = '', errorTags?: string[]): Quiz {
@@ -1285,6 +1698,7 @@ export class LearnStore {
     const node: KnowledgeNode = {
       id: row.id, spaceId: row.space_id, kind: row.kind as NodeKind, title: row.title, summary: row.summary,
       contentMarkdown: row.content_markdown, parentId: row.parent_id ?? null, tags: json<string[]>(row.tags, []),
+      aliases: json<string[]>(row.aliases, []),
       sessionIds: json<string[]>(row.session_ids, []), aiGenerated: bool(row.ai_generated), status: row.status,
       positionX: row.position_x === null || row.position_x === undefined ? null : Number(row.position_x),
       positionY: row.position_y === null || row.position_y === undefined ? null : Number(row.position_y),
@@ -1349,12 +1763,13 @@ export class LearnStore {
     const sessionIds = [...new Set(asStringArray(input.sessionIds).concat(input.source?.sessionId ? [input.source.sessionId] : []))]
     this.run(
       `INSERT INTO nodes(id, space_id, kind, title, summary, content_markdown, parent_id, tags, source, session_ids,
-         ai_generated, status, position_x, position_y, pinned, created_at, updated_at)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ai_generated, status, position_x, position_y, pinned, aliases, created_at, updated_at)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, input.spaceId, kind, title, String(input.summary ?? '').trim(), String(input.contentMarkdown ?? '').trim(),
       input.parentId ?? null, JSON.stringify(normalizeTags(input.tags)), source ? JSON.stringify(source) : null,
       JSON.stringify(sessionIds), input.aiGenerated ? 1 : 0, input.status ?? 'confirmed',
-      input.positionX ?? null, input.positionY ?? null, input.pinned ? 1 : 0, now, now,
+      input.positionX ?? null, input.positionY ?? null, input.pinned ? 1 : 0,
+      JSON.stringify(normalizeKnowledgeAliases(input.aliases)), now, now,
     )
     return this.getNode(input.spaceId, id)
   }
@@ -1363,6 +1778,7 @@ export class LearnStore {
     const existing = this.getNode(patch.spaceId ?? '', nodeId)
     const sessionIds = [...new Set([...existing.sessionIds, ...asStringArray(patch.sessionIds), ...(patch.source?.sessionId ? [patch.source.sessionId] : [])])]
     const tags = normalizeTags([...existing.tags, ...(patch.tags ?? [])])
+    const aliases = [...new Set([...(existing.aliases ?? []), ...normalizeKnowledgeAliases(patch.aliases)])]
     let content = existing.contentMarkdown
     if (patch.contentMarkdown && patch.contentMarkdown.trim() && !content.includes(patch.contentMarkdown.trim())) {
       content = content ? `${content}\n\n${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim()
@@ -1370,8 +1786,8 @@ export class LearnStore {
     let summary = existing.summary
     if (!summary && patch.summary) summary = patch.summary.trim()
     this.run(
-      'UPDATE nodes SET content_markdown=?, summary=?, tags=?, session_ids=?, updated_at=? WHERE id=?',
-      content, summary, JSON.stringify(tags), JSON.stringify(sessionIds), nowIso(), nodeId,
+      'UPDATE nodes SET content_markdown=?, summary=?, tags=?, session_ids=?, aliases=?, updated_at=? WHERE id=?',
+      content, summary, JSON.stringify(tags), JSON.stringify(sessionIds), JSON.stringify(aliases), nowIso(), nodeId,
     )
     return this.getNode(existing.spaceId, nodeId)
   }
@@ -1405,6 +1821,7 @@ export class LearnStore {
       assign('parent_id', patch.parentId || null)
     }
     if (patch.tags !== undefined) assign('tags', JSON.stringify(normalizeTags(patch.tags)))
+    if (patch.aliases !== undefined) assign('aliases', JSON.stringify(normalizeKnowledgeAliases(patch.aliases)))
     if (patch.source !== undefined) assign('source', patch.source ? JSON.stringify(patch.source) : null)
     if (patch.sessionIds !== undefined) assign('session_ids', JSON.stringify(asStringArray(patch.sessionIds)))
     if (patch.status !== undefined) assign('status', patch.status)
@@ -1725,7 +2142,16 @@ export class LearnStore {
     } else {
       graded = { score: 0, correct: false, gradedBy: 'pending', feedback: input.feedback ?? '等待 AI 批改' }
     }
-    return this.insertAttempt(spaceId, q, { ...input, context: input.context ?? 'practice' }, graded)
+    return this.tx(() => {
+      const attempt = this.insertAttempt(spaceId, q, { ...input, context: input.context ?? 'practice' }, graded)
+      if (graded.gradedBy !== 'pending' && graded.score < 0.5) {
+        this.enqueueWrongKnowledgeRun({
+          spaceId, questionId: q.id, trigger: 'practice', attemptId: attempt.id,
+          scopeTag: this.getActiveTag() || q.tags.find(tag => String(tag).trim()) || '',
+        })
+      }
+      return attempt
+    })
   }
 
   selectQuizQuestions(spaceId: string, config: QuizConfig, excludeIds: string[] = []): Question[] {
@@ -2023,6 +2449,8 @@ export class LearnStore {
           hintsUsed: { ...(draftMeta.hintsUsed ?? {}), ...(submission.hintsUsed ?? {}) },
           durationMs: { ...(draftMeta.durationMs ?? {}), ...(submission.durationMs ?? {}) },
         }
+    const quizConfig = json<QuizConfig>(row.config, { count: 0, timeLimitSec: 0, mode: 'basic' })
+    const knowledgeScopeTag = String(quizConfig.tag || this.getActiveTag() || '')
     const before = this.masterySnapshot(spaceId)
     const now = nowIso()
     let pendingCount = 0
@@ -2057,6 +2485,11 @@ export class LearnStore {
           attemptId, spaceId, qid, quizId, it.id, JSON.stringify(answer), graded.score, graded.correct ? 1 : 0,
           confidence ?? null, hintsUsed, durationMs, graded.gradedBy, graded.feedback, JSON.stringify(graded.errorTags ?? []), now,
         )
+        if (graded.gradedBy !== 'pending' && graded.gradedBy !== 'unanswered' && graded.score < 0.5) {
+          this.enqueueWrongKnowledgeRun({
+            spaceId, questionId: qid, trigger: 'quiz.code', quizId, attemptId, scopeTag: knowledgeScopeTag,
+          })
+        }
       }
       const status: QuizStatus = pendingCount > 0 ? 'submitted' : 'graded'
       const submittedAt = late ? row.deadline_at : now
@@ -2130,6 +2563,9 @@ export class LearnStore {
 
   applyAiGrades(spaceId: string, quizId: string, grades: Record<string, { score: number; feedback?: string; errorTags?: string[]; correct?: boolean }>): Quiz {
     const rows = this.all<Row>("SELECT * FROM attempts WHERE quiz_id=? AND graded_by='pending'", quizId)
+    const quizRow = this.one<Row>('SELECT config FROM quizzes WHERE id=? AND space_id=?', quizId, spaceId)
+    const config = json<QuizConfig>(quizRow?.config, { count: 0, timeLimitSec: 0, mode: 'basic' })
+    const scopeTag = String(config.tag || this.getActiveTag() || '')
     this.tx(() => {
       for (const r of rows) {
         const g = grades[r.question_id]
@@ -2139,6 +2575,11 @@ export class LearnStore {
           'UPDATE attempts SET score=?, correct=?, graded_by=?, feedback=?, error_tags=? WHERE id=?',
           s, s >= 0.5 ? 1 : 0, 'ai', String(g.feedback ?? ''), JSON.stringify(g.errorTags ?? []), r.id,
         )
+        if (s < 0.5) {
+          this.enqueueWrongKnowledgeRun({
+            spaceId, questionId: r.question_id, trigger: 'quiz.ai', quizId, attemptId: r.id, scopeTag,
+          })
+        }
       }
     })
     this.rebuildQuizReport(spaceId, quizId)
@@ -2185,6 +2626,90 @@ export class LearnStore {
   listAttemptsByQuiz(spaceId: string, quizId: string): Attempt[] {
     return this.all<Row>('SELECT * FROM attempts WHERE space_id=? AND quiz_id=? ORDER BY created_at ASC', spaceId, quizId)
       .map(r => this.attemptFromRow(r))
+  }
+
+  getAttempt(spaceId: string, attemptId: string): Attempt | undefined {
+    const row = this.one<Row>('SELECT * FROM attempts WHERE id=? AND space_id=?', attemptId, spaceId)
+    return row ? this.attemptFromRow(row) : undefined
+  }
+
+  getQuizItemExplanationSource(spaceId: string, itemId: string): {
+    quizId: string; itemId: string; questionId: string; content: string; type: QuestionType
+    options: QuestionOption[]; answer: AnswerSpec; answerText: string; explanation: string
+    difficulty: number; subject: string; tags: string[]; source: SourceRef
+  } {
+    const row = this.one<Row>(
+      `SELECT qi.*, z.space_id AS quiz_space_id, q.subject AS question_subject, q.tags AS question_tags,
+              q.source AS question_source
+       FROM quiz_items qi JOIN quizzes z ON z.id=qi.quiz_id
+       LEFT JOIN questions q ON q.id=qi.question_id AND q.space_id=z.space_id
+       WHERE qi.id=? AND z.space_id=?`,
+      itemId, spaceId,
+    )
+    if (!row) throw new LearnError('QUIZ_ITEM_NOT_FOUND', '测验题目不存在。')
+    const itemSource = json<SourceRef>(row.source, { kind: 'manual' })
+    const questionSource = row.question_source ? json<SourceRef>(row.question_source, itemSource) : itemSource
+    const source: SourceRef = { ...questionSource, ...itemSource }
+    return {
+      quizId: String(row.quiz_id), itemId: String(row.id), questionId: String(row.question_id),
+      content: String(row.content ?? ''), type: row.type as QuestionType,
+      options: json<QuestionOption[]>(row.options, []),
+      answer: { ...json<AnswerSpec>(row.answer, { type: row.type as QuestionType }), type: row.type as QuestionType },
+      answerText: String(row.answer_text ?? ''), explanation: String(row.explanation ?? ''),
+      difficulty: Number(row.difficulty) || 3,
+      subject: String(row.question_subject ?? ''), tags: json<string[]>(row.question_tags, []), source,
+    }
+  }
+
+  private explanationFromRow(row: Row): ExplanationRecord {
+    const record: ExplanationRecord = {
+      id: row.id, spaceId: row.space_id, cacheKey: row.cache_key,
+      promptVersion: String(row.prompt_version ?? 'explain-v1'), schemaVersion: Number(row.schema_version ?? 1),
+      status: row.status === 'needs_review' ? 'needs_review' : 'ready',
+      doc: json<ExplanationDoc>(row.doc_json, null as any),
+      sourceKind: String(row.source_kind ?? 'question'), createdAt: row.created_at,
+    }
+    if (row.question_type) record.questionType = row.question_type as QuestionType
+    if (row.subject) record.subject = row.subject
+    if (row.reference_check) record.referenceCheck = row.reference_check
+    if (row.source_id) record.sourceId = row.source_id
+    if (row.ai_job_id) record.aiJobId = row.ai_job_id
+    if (row.model) record.model = row.model
+    if (row.usage_json) record.usage = json<Record<string, any>>(row.usage_json, {})
+    return record
+  }
+
+  getActiveExplanation(spaceId: string, cacheKey: string): ExplanationRecord | undefined {
+    const row = this.one<Row>(
+      'SELECT * FROM explanation_docs WHERE space_id=? AND cache_key=? AND is_active=1 ORDER BY created_at DESC LIMIT 1',
+      spaceId, cacheKey,
+    )
+    if (!row) return undefined
+    const record = this.explanationFromRow(row)
+    return record.doc && typeof record.doc === 'object' ? record : undefined
+  }
+
+  saveExplanationDoc(input: {
+    spaceId: string; cacheKey: string; promptVersion: string; schemaVersion: number
+    status: 'ready' | 'needs_review'; doc: ExplanationDoc; questionType?: QuestionType; subject?: string
+    referenceCheck?: string; sourceKind: string; sourceId?: string; aiJobId?: string; model?: string
+    usage?: Record<string, unknown>
+  }): ExplanationRecord {
+    const id = `exp_${randomUUID()}`
+    const now = nowIso()
+    this.tx(() => {
+      this.run('UPDATE explanation_docs SET is_active=0 WHERE space_id=? AND cache_key=? AND is_active=1', input.spaceId, input.cacheKey)
+      this.run(
+        `INSERT INTO explanation_docs(id, space_id, cache_key, prompt_version, schema_version, status, doc_json,
+           question_type, subject, reference_check, source_kind, source_id, ai_job_id, model, usage_json, is_active, created_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+        id, input.spaceId, input.cacheKey, input.promptVersion, input.schemaVersion, input.status,
+        JSON.stringify(input.doc), input.questionType ?? null, input.subject ?? null, input.referenceCheck ?? null,
+        input.sourceKind, input.sourceId ?? null, input.aiJobId ?? null, input.model ?? null,
+        JSON.stringify(input.usage ?? {}), now,
+      )
+    })
+    return this.explanationFromRow(this.one<Row>('SELECT * FROM explanation_docs WHERE id=?', id)!)
   }
 
   setQuizAnalysis(spaceId: string, quizId: string, analysis: string): Quiz {

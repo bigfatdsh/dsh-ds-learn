@@ -213,6 +213,11 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
   const [sessionMetaMap, setSessionMetaMap] = React.useState<Record<string, SessionMeta>>({})
   const [tagDrafts, setTagDrafts] = React.useState<Record<string, string>>({})
   const [savingTagId, setSavingTagId] = React.useState('')
+  const mainRef = React.useRef<HTMLElement | null>(null)
+  React.useLayoutEffect(() => {
+    const el = mainRef.current
+    if (el) el.scrollTop = 0
+  }, [view, dsl.activeSpace.id, dsl.activeTag])
 
   const sessionsService = (() => { try { return ctx.get?.('sessions') ?? ctx.sessions } catch { return undefined } })()
   const workspacesService = (() => { try { return ctx.get?.('workspaces') ?? ctx.workspaces } catch { return undefined } })()
@@ -497,7 +502,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
             <IconButton icon="settings" label="设置" size="md" onClick={() => nav('settings')} />
           </div>
 
-          <main className={`dsl-main ${view === 'graph' ? 'dsl-main--flush' : ''}`}>
+          <main ref={mainRef} className={`dsl-main ${view === 'graph' ? 'dsl-main--flush' : ''}`}>
             <div key={`${view}:${dsl.activeSpace.id}:${dsl.activeTag}`} className={`dsl-page ${view === 'graph' ? 'dsl-page--flush' : ''}`}>
               <PageBoundary resetKey={`${view}:${dsl.activeSpace.id}:${dsl.activeTag}:${dsl.refreshKey}`}>{page}</PageBoundary>
             </div>

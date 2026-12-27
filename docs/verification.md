@@ -1,6 +1,38 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.14.0）**：当前版本是「待确认 AI 一键自动确认」（`package.json` / `APP_VERSION` = 0.14.0），离线 **407/407** 通过；**真实库已实际执行自动确认（有 AI 调用并写入真实数据，非只读）**：运行前 28 个 needs_review（14 ai_verified + 14 ai_conflict）经两次运行后仍余 1 个 `ai_conflict`（`q_af5cda52…`）待人工复核；最终 142 题 = active 70 / needs_review 1，来源 ai_adjudicated 13、ai_verified 41、material 13、manual 3、ai_generated 71。版本/迁移无变化（仍 v11）；真实库仍无 quizzes/attempts（0/0）。v0.14.0 已安装（`application:"applied"`，version 0.14.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。本文件旧章节保留。
+> **当前状态指引（2026-12-27，v0.15.0）**：当前版本是「详细解析 + 错题知识点自动归类 + Q5 数据修正」（`package.json` / `APP_VERSION` = 0.15.0），离线 **445/445** 通过；真实库已迁至 v12（142 题 / 1 quiz / 5 attempts / 1 report / 10 nodes / 10 question_nodes / 5 applied runs / 3 explanation_docs / 122 ai_jobs、今日 122/500）；**本轮真实库发生写入**（Q5 修正/改判、详细解析、错题归类；非只读）。最终 142 题全部 active，原题 answer_source `ai_verified` 41 / `ai_adjudicated` 14 / `material` 12 / `manual` 4（AI 子题 71 `ai_generated`）。v0.15.0 已安装（`application:"applied"`，version 0.15.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效；本文件旧章节保留。
+
+## v0.15.0 — 2026-12-27（详细解析 + 错题知识点自动归类 + Q5 数据修正；`package.json` / `APP_VERSION` = 0.15.0）
+
+**结论先行**：离线 **445/445** 通过；真实库已迁至 v12，并执行了真实 AI 详细解析/错题知识点归类与 Q5 数据修正/改判（**有真实调用与写入，非只读**）。Q5 已修正为 `3/2` 并重判 score 0，该测验 report 0/5（correctCount 0 / wrongCount 5 / accuracy 0 / graded，旧 `aiAnalysis` 已清空）；最终 142 题全部 active，旧 Q5 矛盾解析缓存保留但不用于当前 target。v0.15.0 已安装（`application:"applied"`，version 0.15.0），页面刷新后生效。
+
+### 已执行离线证据（2026-12-27 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **445/445** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 27.9s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 445 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，**0 次真实 provider 调用**）。新增 `test/ai-explanation-knowledge.test.mjs`（5）、`test/client-explanation-modal.test.mjs`（15）、`test/client-navigation-reset.test.mjs`（5）、`test/v015-explain-knowledge.test.mjs`（13）及回归。
+- 覆盖：导航/滚动复位、ExplanationDoc 结构/矛盾/不可解/坏 JSON、缓存命中补齐入库且 `needs_review`/`contradicts` 不自动入库、失败不缓存/并发单飞、错题知识点 worker（CAS/单飞/stale running/改判正确不写入/缓存 ready 不入库）、`questions.backfillWrongKnowledge`、Q5 类改判/报告重建等。
+- 独立审查：provider PASS、migration PASS、UI 3 P1 已修、后端 P1（改判正确 running 仍入库）+ P2 已修、测试复核 2 中风险（缓存命中不补链、needs_review 自动入库）已修；全量 445。
+
+### 真实运行（2026-12-27，真实 AI 调用与写入，非只读）
+
+- 备份：`/tmp/dslearn-v015-pre-20261227-205928.sqlite`（迁移前）、`/tmp/dslearn-v015-pre-q5fix-20261227-210541.sqlite`（改 Q5 前）。
+- v12 迁移后及修正后：142 题 / 1 quiz / 5 attempts / 1 quiz_report / 10 nodes / 10 question_nodes / 5 `question_knowledge_runs`（全部 applied）/ 3 explanation_docs（2 ready + 1 needs_review 旧 Q5 `contradicts` 缓存；`is_active` 按 hash）/ 122 ai_jobs。
+- 错题归类：backfill 4 道错题 → 4 runs applied / 4 nodes / 4 links；Q5 改判自动归类后共 5 错题已归类；nodes 全部 kind concept / status confirmed / tags ["数学"] / `ai_generated=1`；Q1 3 links、Q5 4 links、其余各 1；报告 `byKnowledge` 当前 5 行基于快照主点。
+- 详细解析真实：Q1 4 steps / 5 formulas / 2 verifications / 5 mistakes / `answerCheck=agrees` / `state=ready`；再次 get/generate `cached=true`、0s、AI job 不增加；Q5 修正后 6 steps / 3 formulas / 3 mistakes / `agrees` / `ready`；前面 2 次失败是未加 JSON 转义提示所致，保留 failed logs；旧 Q5 `contradicts` 缓存保留历史哈希但当前 target 不用。
+- Q5 修正：真实 Q5 `q_fe380917…` 原 answer/rubric/answerText=0 错误，学生填 0 被误判对；经 RPC 修正 answer/rubric=`3/2`、answerText=`$\frac{3}{2}$`、`answerSource=manual`；同步该测验 `quiz_items` 快照；`quizzes.regrade` 该题 score 0；当前该测验 report `score=0,total=5,accuracy=0,correctCount=0,wrongCount=5,unansweredCount=0`、`status=graded`，旧 `aiAnalysis` 已清空。
+- 真实库只读核对（最终）：142 题全部 active；原题 answer_source `ai_verified` 41 / `ai_adjudicated` 14 / `material` 12 / `manual` 4（AI 子题 71 `ai_generated`）；`question.explain` 3 done / 2 failed、`question.knowledge_classify` 5 done；ai_jobs 总 122、今日 122/500、running 0。
+
+### 安装与边界
+
+- v0.15.0 已构建并通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装：`application:"applied"`，version 0.15.0；profile `node_modules/dsh-ds-learn` 指向当前仓库；`list_plugins` 中 `include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`；页面刷新后生效。
+- DSH 原生顶栏 blank 会话 `hideChrome` 仍由 DSH 决定；解析生成失败/修复需额外调用、失败不缓存；旧 Q5 contradict 缓存保留历史哈希但当前 target 不用；Q5 历史解释缓存（旧 hash）不是当前展示；旧 `aiAnalysis` 因改判清空需重新分析；详细解析的高置信知识点也会入库（Q1/Q5 多节点），与 auto-classify 单主点不同；真实 Q5 修正/改判是真实操作（非只读）。
+- v0.14 及更早历史边界保留（如真实模型批改/分析质量未普遍验证、backup 无恢复、autoCapture 遗留字段等）；v0.14 章节里“仍余 1 个 ai_conflict”是当时时点记录，本 v0.15.0 只读快照已无 `needs_review` 题（原题 answer_source 见上）。
 
 ## v0.14.0 — 2026-12-27（待确认 AI 一键自动确认；`package.json` / `APP_VERSION` = 0.14.0）
 

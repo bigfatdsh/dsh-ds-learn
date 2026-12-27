@@ -1,9 +1,11 @@
 import React from 'react'
 import type {
-  AnswerSpec, AutoConfirmResult, Question, QuestionDeleteImpact, QuestionInput, QuestionOption, QuestionType, SourceRef,
+  AnswerSpec, AutoConfirmResult, ExplanationTarget, Question, QuestionDeleteImpact, QuestionInput, QuestionOption,
+  QuestionType, SourceRef,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
+import { ExplanationModal, explanationTargetKey } from '../ExplanationModal.tsx'
 import { Icon, type IconName } from '../icons.tsx'
 import { MathText, plainPreview } from '../math.tsx'
 import {
@@ -1150,6 +1152,7 @@ interface DetailProps {
   onConfirm: (question: Question) => void
   onDelete: (question: Question) => void
   onAdoptConflict: (question: Question, candidate: ConflictCandidateKey) => void
+  onExplain: (question: Question) => void
 }
 
 function ConflictAnswerPanel({ question, adopting, busy, onAdopt }: {
@@ -1277,7 +1280,7 @@ function ConflictAnswerPanel({ question, adopting, busy, onAdopt }: {
 
 function QuestionDetailDrawer({
   question, nodeTitles, wrongMode, busy, conflictAdopting, error, onClose, onEdit, onToggleArchive, onConfirm, onDelete,
-  onAdoptConflict,
+  onAdoptConflict, onExplain,
 }: DetailProps) {
   const isChoice = question.type === 'single' || question.type === 'multiple'
   const isSubjective = question.type === 'short' || question.type === 'calculation' || question.type === 'essay'
@@ -1466,14 +1469,24 @@ function QuestionDetailDrawer({
           </div>
           )}
 
-          {(!isConflict || question.explanation?.trim()) ? (
-            <div className="dsl-bank-detail-subsection">
+          <div className="dsl-bank-detail-subsection">
+            <div className="dsl-bank-detail-subheading-row">
               <h4 className="dsl-bank-detail-subheading">解析</h4>
-              {question.explanation?.trim()
-                ? <MathText text={question.explanation} className="dsl-bank-detail-explain" />
-                : <div className="dsl-bank-detail-note">暂无解析。</div>}
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="sparkles"
+                className="dsl-bank-explain-btn"
+                disabled={actionsBusy}
+                onClick={() => onExplain(question)}
+              >
+                查看详细解析
+              </Button>
             </div>
-          ) : null}
+            {question.explanation?.trim()
+              ? <MathText text={question.explanation} className="dsl-bank-detail-explain" />
+              : <div className="dsl-bank-detail-note">暂无解析。</div>}
+          </div>
         </section>
 
         <section className="dsl-bank-detail-section">
@@ -1726,6 +1739,7 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
   const [autoConfirmBusy, setAutoConfirmBusy] = React.useState(false)
   const [autoConfirmError, setAutoConfirmError] = React.useState<string | null>(null)
   const [autoConfirmResult, setAutoConfirmResult] = React.useState<AutoConfirmResult | null>(null)
+  const [explanationRequest, setExplanationRequest] = React.useState<{ target: ExplanationTarget; resumeDetail: Question } | null>(null)
   const graphSequence = React.useRef(0)
   const questionDeleteSeqRef = React.useRef(0)
   const questionDeleteLockRef = React.useRef(false)
@@ -1734,8 +1748,19 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
   const autoConfirmSeqRef = React.useRef(0)
   const autoConfirmLockRef = React.useRef(false)
   const pendingCountSeqRef = React.useRef(0)
+  const bankMountedRef = React.useRef(true)
+  const detailRef = React.useRef<Question | null>(detail)
+  detailRef.current = detail
+  const explanationQuestionIdRef = React.useRef<string | null>(null)
+  const explanationSpaceIdRef = React.useRef<string | null>(null)
+  const detailRefreshSeqRef = React.useRef(0)
   const spaceIdRef = React.useRef(spaceId)
   spaceIdRef.current = spaceId
+
+  React.useEffect(() => {
+    bankMountedRef.current = true
+    return () => { bankMountedRef.current = false }
+  }, [])
 
   React.useEffect(() => {
     setConflictAdopting(null)
@@ -1744,6 +1769,7 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
     setAutoConfirmError(null)
     setAutoConfirmResult(null)
     setAutoConfirmIncludeConflicts(true)
+    setExplanationRequest(null)
     autoConfirmLockRef.current = false
     return () => {
       questionDeleteSeqRef.current += 1
@@ -2056,6 +2082,47 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
         setAutoConfirmBusy(false)
       }
     }
+  }
+
+  const reloadDetailQuestion = (questionId: string) => {
+    const requestSpaceId = spaceIdRef.current
+    const seq = ++detailRefreshSeqRef.current
+    api.getQuestion(requestSpaceId, questionId).then(fresh => {
+      if (!bankMountedRef.current || spaceIdRef.current !== requestSpaceId || seq !== detailRefreshSeqRef.current) return
+      setDetail(prev => prev && prev.id === fresh.id ? fresh : prev)
+    }).catch(() => undefined)
+  }
+
+  const openQuestionExplanation = (question: Question) => {
+    explanationQuestionIdRef.current = question.id
+    explanationSpaceIdRef.current = spaceId
+    setDetailError(null)
+    setDetail(null)
+    setExplanationRequest({
+      target: { kind: 'question', id: question.id },
+      resumeDetail: question,
+    })
+  }
+
+  const closeQuestionExplanation = () => {
+    const resume = explanationRequest?.resumeDetail ?? null
+    setExplanationRequest(null)
+    if (!resume) return
+    // Return to the detail drawer only after the explanation dialog has closed,
+    // so two focus-trapping dialogs never overlap. Refresh the question because
+    // explanation generation may update derived knowledge evidence.
+    setDetail(resume)
+    reloadDetailQuestion(resume.id)
+  }
+
+  const handleQuestionExplanationGenerated = () => {
+    if (!bankMountedRef.current || explanationSpaceIdRef.current !== spaceIdRef.current) return
+    invalidate()
+    loadGraph()
+    // If the modal was closed while generating, the drawer was already reopened
+    // with an early snapshot. Reload it now that knowledge/evidence has landed.
+    const questionId = explanationQuestionIdRef.current
+    if (questionId && detailRef.current?.id === questionId) reloadDetailQuestion(questionId)
   }
 
   const loadQuestionDeleteImpact = React.useCallback((question: Question, restoreDetail: boolean) => {
@@ -2625,6 +2692,19 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
           onConfirm={confirmFromDetail}
           onDelete={question => openQuestionDelete(question, true)}
           onAdoptConflict={adoptConflictAnswer}
+          onExplain={openQuestionExplanation}
+        />
+      ) : null}
+
+      {explanationRequest ? (
+        <ExplanationModal
+          key={explanationTargetKey(explanationRequest.target)}
+          spaceId={spaceId}
+          target={explanationRequest.target}
+          subject={explanationRequest.resumeDetail.subject}
+          questionType={explanationRequest.resumeDetail.type}
+          onClose={closeQuestionExplanation}
+          onGenerated={handleQuestionExplanationGenerated}
         />
       ) : null}
 

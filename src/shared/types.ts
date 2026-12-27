@@ -88,6 +88,8 @@ export interface QuestionInput {
   answerEvidence?: string
   /** JSON provenance: matchedFrom, key label/section, chunk or knowledge doc/ordinal, confidence. */
   answerRef?: string
+  /** Auto knowledge classification is allowed only while this stays auto. */
+  knowledgeMode?: 'auto' | 'manual'
 }
 
 export interface WrongState {
@@ -136,6 +138,7 @@ export interface Question {
   answerDraft?: string
   answerEvidence?: string
   answerRef?: string
+  knowledgeMode?: 'auto' | 'manual'
   fingerprint: string
   status: QuestionStatus
   autoGradable: boolean
@@ -329,6 +332,7 @@ export interface KnowledgeNodeInput {
   positionX?: number | null
   positionY?: number | null
   pinned?: boolean
+  aliases?: string[]
 }
 
 export interface KnowledgeNode {
@@ -347,6 +351,7 @@ export interface KnowledgeNode {
   positionX: number | null
   positionY: number | null
   pinned: boolean
+  aliases?: string[]
   createdAt: ISODate
   updatedAt: ISODate
   mastery?: MasteryView
@@ -761,6 +766,76 @@ export interface AutoConfirmResult {
   confirmedIds: string[]
   remainingIds: string[]
   messages: string[]
+}
+
+export type ExplanationTarget =
+  | { kind: 'question'; id: string }
+  | { kind: 'quiz_item'; id: string }
+  | { kind: 'import_question'; batchId: string; key: string }
+
+export interface ExplanationFormula {
+  id: string
+  name: string
+  statement: string
+  when: string
+}
+
+export interface ExplanationStep {
+  index: number
+  title: string
+  what: string
+  why: string
+  math: string[]
+  result: string
+  check?: string
+  formulaIds?: string[]
+}
+
+export interface ExplanationKnowledgePoint {
+  key: string
+  title: string
+  kind: 'concept' | 'formula' | 'technique' | 'pitfall'
+  summary: string
+  aliases?: string[]
+  stepIndexes?: number[]
+  confidence?: number
+}
+
+export interface ExplanationAnswerCheck {
+  status: 'agrees' | 'contradicts' | 'not_comparable' | 'reference_incomplete'
+  note: string
+}
+
+export interface ExplanationDoc {
+  schemaVersion: number
+  solvable: boolean
+  limitation?: string
+  goal: string
+  given: string[]
+  formulas: ExplanationFormula[]
+  steps: ExplanationStep[]
+  verification: Array<{ method: string; text: string; math?: string[] }>
+  commonMistakes: Array<{ mistake: string; why: string; fix: string }>
+  finalAnswer: { text: string; math?: string[]; choice?: string | string[] }
+  answerCheck: ExplanationAnswerCheck
+  knowledgePoints: ExplanationKnowledgePoint[]
+}
+
+export interface ExplanationResult {
+  state: 'missing' | 'ready' | 'needs_review'
+  cacheKey: string
+  explanationId?: string
+  doc?: ExplanationDoc
+  questionType?: QuestionType
+  subject?: string
+  generatedAt?: ISODate
+  cached?: boolean
+}
+
+export interface WrongKnowledgeBackfillResult {
+  queued: number
+  skipped: number
+  remaining: number
 }
 
 export interface KnowledgeDeleteImpact {

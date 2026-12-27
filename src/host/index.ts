@@ -296,7 +296,13 @@ export async function apply(ctx: any, config?: any): Promise<void> {
     try { service.sweepExpiredQuizzes() } catch (error: any) {
       try { ctx.logger?.warn?.(`[ds-learn] quiz sweep failed: ${String(error?.message ?? error).slice(0, 160)}`) } catch { /* ignore */ }
     }
+    void service.processWrongKnowledgeQueue().catch((error: any) => {
+      try { ctx.logger?.warn?.(`[ds-learn] wrong knowledge queue failed: ${String(error?.message ?? error).slice(0, 160)}`) } catch { /* ignore */ }
+    })
   }, 10_000)
+  void service.processWrongKnowledgeQueue().catch((error: any) => {
+    try { ctx.logger?.warn?.(`[ds-learn] wrong knowledge startup recovery failed: ${String(error?.message ?? error).slice(0, 160)}`) } catch { /* ignore */ }
+  })
   sweepTimer.unref?.()
 
   const route = ctx.connection.fetch.register({

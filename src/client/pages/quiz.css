@@ -2746,3 +2746,11 @@
 @media (max-width: 560px) {
   .dsl-quiz-regrade-foot .dsl-btn { flex: 1 1 140px; }
 }
+
+/* Detailed explanation entry beside the result accordion toggle (never nested in it) */
+.dsl-quiz-result-head-row { display: flex; align-items: flex-start; gap: 4px 8px; flex-wrap: wrap; min-width: 0; }
+.dsl-quiz-result-head-row > .dsl-quiz-result-head { width: auto; flex: 1 1 320px; min-width: 0; }
+.dsl-quiz-result-head-row > .dsl-quiz-explain-btn { flex: 0 0 auto; margin-top: 12px; margin-right: 16px; }
+@media (max-width: 560px) {
+  .dsl-quiz-result-head-row > .dsl-quiz-explain-btn { margin: 0 16px 12px auto; }
+}

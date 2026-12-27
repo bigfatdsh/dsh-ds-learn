@@ -2,12 +2,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import type {
-  AttemptAnswer, AutoConfirmResult, BootstrapPayload, FileInfo, ImportPreview, ImportCommitResult, KnowledgeEdgeInput,
+  AttemptAnswer, AutoConfirmResult, BootstrapPayload, ExplanationDoc, ExplanationResult, ExplanationTarget, FileInfo,
+  ImportPreview, ImportCommitResult, KnowledgeEdgeInput,
   KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizDraftMeta, QuizResultItem, QuizSubmission, Space, TodayPayload,
   QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
   ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
   ImportBatch, ImportJobState, ImportJobProgress, ImportAnswerKey, AiBudgetInfo,
-  ImportDeleteImpact, ImportDeleteResult, ImportEnrichment,
+  ImportDeleteImpact, ImportDeleteResult, ImportEnrichment, WrongKnowledgeBackfillResult,
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod, SessionOrganizeResult } from '../shared/rpc.ts'
 import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
@@ -32,7 +33,7 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.14.0'
+export const APP_VERSION = '0.15.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -40,6 +41,46 @@ const ANSWER_BATCH_SIZE = 30
 const MIN_STRUCTURED_SPLIT_CHARS = 600
 const AUTO_CONFIRM_CONFIDENCE = 0.85
 const CONFLICT_REVIEW_BATCH_SIZE = 5
+const EXPLANATION_PROMPT_VERSION = 'explain-v2'
+const EXPLANATION_SCHEMA_VERSION = 1
+const STALE_WRONG_KNOWLEDGE_RUN_MS = 10 * 60 * 1000
+function explanationStableJson(value: unknown): string {
+  const normalize = (input: unknown): any => {
+    if (Array.isArray(input)) return input.map(normalize)
+    if (input && typeof input === 'object') {
+      const out: Record<string, any> = {}
+      for (const key of Object.keys(input as Record<string, unknown>).sort()) {
+        out[key] = normalize((input as Record<string, unknown>)[key])
+      }
+      return out
+    }
+    return input
+  }
+  return JSON.stringify(normalize(value))
+}
+interface ExplanationSnapshot {
+  content: string
+  type: QuestionType
+  options: Array<{ key: string; text: string }>
+  answerText: string
+  explanation: string
+  subject: string
+  difficulty: number
+  tags: string[]
+  reference: unknown
+}
+interface ResolvedExplanationTarget {
+  cacheKey: string
+  sourceKind: string
+  sourceId: string
+  sourceName: string
+  batchId?: string
+  questionId?: string
+  questionType: QuestionType
+  subject: string
+  requiresReview: boolean
+  snapshot: ExplanationSnapshot
+}
 function typeLabel(t: QuestionType): string {
   return ({ single: '单选', multiple: '多选', true_false: '判断', fill: '填空', numeric: '数值', short: '简答', calculation: '计算', essay: '论述' } as Record<QuestionType, string>)[t]
 }
@@ -55,6 +96,18 @@ function answerSpecHasContent(answer: unknown): boolean {
   if (Array.isArray(spec.accepted) && spec.accepted.some((value: unknown) => String(value).trim() !== '')) return true
   if (typeof spec.reference === 'string' && spec.reference.trim() !== '') return true
   return typeof spec.value === 'number' && Number.isFinite(spec.value)
+}
+
+function explanationTargetNeedsReview(value: {
+  answerSource?: unknown
+  answerStatus?: unknown
+  answerText?: unknown
+  answer?: unknown
+}): boolean {
+  const source = String(value.answerSource ?? '')
+  const status = String(value.answerStatus ?? '')
+  const noAnswer = !String(value.answerText ?? '').trim() && !answerSpecHasContent(value.answer)
+  return source === 'ai_conflict' || status === 'conflict' || source === 'missing' || status === 'missing' || noAnswer
 }
 
 function answerSpecDisplayText(answer: unknown): string {
@@ -248,6 +301,8 @@ export class LearnService {
   private importJobHandles = new Map<string, { promise: Promise<void>; pauseRequested: boolean; cancelRequested: boolean }>()
   private importEnrichmentHandles = new Map<string, Promise<void>>()
   private questionAutoConfirmHandles = new Map<string, { includeConflicts: boolean; promise: Promise<AutoConfirmResult> }>()
+  private explanationTasks = new Map<string, Promise<ExplanationResult>>()
+  private wrongKnowledgeWorkers = new Map<string, Promise<{ processed: number; applied: number; failed: number; skipped: number }>>()
   private sessionOrganizeTasks = new Map<string, Promise<SessionOrganizeResult>>()
 
   constructor(ctx: any, store: LearnStore, dataDir: string, bridge?: WorkspaceBridge) {
@@ -908,6 +963,318 @@ export class LearnService {
       quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
       return { ...quiz, analysisError: message }
     }
+  }
+
+  private resolveExplanationTarget(spaceId: string, target: ExplanationTarget): ResolvedExplanationTarget {
+    if (!target || typeof target !== 'object') throw new LearnError('BAD_REQUEST', '缺少解析目标。')
+    let questionType: QuestionType
+    let subject = ''
+    let snapshot: ExplanationSnapshot
+    let sourceKind = ''
+    let sourceId = ''
+    let sourceName = ''
+    let batchId: string | undefined
+    let questionId: string | undefined
+    let requiresReview = false
+    if (target.kind === 'question') {
+      const question = this.store.getQuestion(spaceId, String(target.id ?? ''))
+      questionId = question.id
+      questionType = question.type
+      subject = question.subject
+      sourceKind = 'question'
+      sourceId = question.id
+      sourceName = question.source.fileName || question.source.sessionTitle || '题目详细解析'
+      batchId = question.source.batchId
+      requiresReview = explanationTargetNeedsReview(question)
+      snapshot = {
+        content: question.content, type: question.type, options: question.options, answerText: question.answerText,
+        explanation: question.explanation, subject: question.subject, difficulty: question.difficulty,
+        tags: question.tags, reference: question.answer,
+      }
+    } else if (target.kind === 'quiz_item') {
+      const item = this.store.getQuizItemExplanationSource(spaceId, String(target.id ?? ''))
+      questionId = item.questionId
+      questionType = item.type
+      subject = item.subject
+      sourceKind = 'quiz_item'
+      sourceId = item.itemId
+      sourceName = item.source.fileName || item.source.sessionTitle || '测验题目解析'
+      batchId = item.source.batchId
+      let sourceQuestion: Question | undefined
+      try { if (questionId) sourceQuestion = this.store.getQuestion(spaceId, questionId) } catch { /* snapshot only */ }
+      requiresReview = explanationTargetNeedsReview(item) || Boolean(sourceQuestion && explanationTargetNeedsReview(sourceQuestion))
+      snapshot = {
+        content: item.content, type: item.type, options: item.options, answerText: item.answerText,
+        explanation: item.explanation, subject: item.subject, difficulty: item.difficulty,
+        tags: item.tags, reference: item.answer,
+      }
+    } else if (target.kind === 'import_question') {
+      const importBatchId = String(target.batchId ?? '').trim()
+      const key = String(target.key ?? '').trim()
+      if (!importBatchId || !key) throw new LearnError('BAD_REQUEST', '导入题目目标缺少批次或题目标识。')
+      const preview = this.store.getImportPreview(spaceId, importBatchId)
+      const question = preview.questions.find(item => item.key === key)
+      if (!question) throw new LearnError('IMPORT_QUESTION_NOT_FOUND', '导入预览中找不到这道题。')
+      questionType = (question.type ?? 'short') as QuestionType
+      subject = String(question.subject ?? '')
+      sourceKind = 'import_question'
+      sourceId = `${importBatchId}:${key}`
+      sourceName = preview.sourceName
+      batchId = importBatchId
+      requiresReview = explanationTargetNeedsReview(question)
+      snapshot = {
+        content: String(question.content ?? ''), type: questionType, options: question.options ?? [],
+        answerText: String(question.answerText ?? ''), explanation: String(question.explanation ?? ''),
+        subject, difficulty: Number(question.difficulty ?? 3), tags: question.tags ?? [],
+        reference: question.answer ?? null,
+      }
+    } else {
+      throw new LearnError('BAD_REQUEST', '不支持的解析目标。')
+    }
+    const normalized: ExplanationSnapshot = {
+      content: snapshot.content.trim(),
+      type: snapshot.type,
+      options: snapshot.options.map(option => ({ key: String(option.key ?? '').trim(), text: String(option.text ?? '').trim() })),
+      answerText: snapshot.answerText.trim(),
+      explanation: snapshot.explanation.trim(),
+      subject: snapshot.subject.trim(),
+      difficulty: Number(snapshot.difficulty) || 0,
+      tags: [...new Set(snapshot.tags.map(tag => String(tag).trim()).filter(Boolean))].sort(),
+      reference: snapshot.reference ?? null,
+    }
+    const cacheKey = createHash('sha256').update(explanationStableJson({
+      promptVersion: EXPLANATION_PROMPT_VERSION, schemaVersion: EXPLANATION_SCHEMA_VERSION, ...normalized,
+    })).digest('hex')
+    return {
+      cacheKey, sourceKind, sourceId, sourceName, batchId, questionId,
+      questionType, subject: normalized.subject, requiresReview, snapshot: normalized,
+    }
+  }
+
+  private explanationResult(
+    record: NonNullable<ReturnType<LearnStore['getActiveExplanation']>>, cached: boolean, requiresReview = false,
+  ): ExplanationResult {
+    return {
+      state: requiresReview ? 'needs_review' : record.status, cacheKey: record.cacheKey, explanationId: record.id, doc: record.doc,
+      questionType: record.questionType, subject: record.subject, generatedAt: record.createdAt, cached,
+    }
+  }
+
+  private ingestExplanationKnowledge(
+    spaceId: string,
+    resolved: ResolvedExplanationTarget,
+    record: NonNullable<ReturnType<LearnStore['getActiveExplanation']>>,
+  ): void {
+    if (resolved.requiresReview || !resolved.questionId || record.status !== 'ready') return
+    const doc = record.doc
+    if (!doc || doc.solvable !== true) return
+    const answerCheck = doc.answerCheck?.status
+    if (answerCheck === 'contradicts' || answerCheck === 'reference_incomplete') return
+    try {
+      const question = this.store.getQuestion(spaceId, resolved.questionId)
+      const points = (doc.knowledgePoints ?? []).map(point => ({
+        title: point.title, summary: point.summary, aliases: point.aliases,
+        confidence: typeof point.confidence === 'number' ? point.confidence : 0, role: 'primary',
+        evidence: `详细解析知识点（${point.kind}）`,
+      }))
+      this.store.ingestKnowledgePoints({
+        spaceId, questionId: question.id, points, origin: 'ai', runId: record.id,
+        scopeTag: this.store.getActiveTag() || question.tags.find(tag => String(tag).trim()) || '',
+      })
+    } catch (error: any) {
+      this.noteAiWarning(spaceId, 'explain.knowledge', `详细解析知识点入库失败：${String(error?.message ?? error).slice(0, 160)}`, {
+        explanationId: record.id, questionId: resolved.questionId,
+      }, 'question', resolved.questionId)
+    }
+  }
+
+  private getExplanation(spaceId: string, target: ExplanationTarget): ExplanationResult {
+    const resolved = this.resolveExplanationTarget(spaceId, target)
+    const record = this.store.getActiveExplanation(spaceId, resolved.cacheKey)
+    if (!record) {
+      return {
+        state: 'missing', cacheKey: resolved.cacheKey, questionType: resolved.questionType, subject: resolved.subject,
+      }
+    }
+    this.ingestExplanationKnowledge(spaceId, resolved, record)
+    return this.explanationResult(record, true, resolved.requiresReview)
+  }
+
+  private generateExplanation(spaceId: string, target: ExplanationTarget, force = false): Promise<ExplanationResult> {
+    const resolved = this.resolveExplanationTarget(spaceId, target)
+    const cached = this.store.getActiveExplanation(spaceId, resolved.cacheKey)
+    if (!force && cached) {
+      this.ingestExplanationKnowledge(spaceId, resolved, cached)
+      return Promise.resolve(this.explanationResult(cached, true, resolved.requiresReview))
+    }
+    const key = `${spaceId}:${resolved.cacheKey}`
+    const running = this.explanationTasks.get(key)
+    if (running) return running
+    const task = this.generateExplanationInner(spaceId, resolved, force).finally(() => {
+      if (this.explanationTasks.get(key) === task) this.explanationTasks.delete(key)
+    })
+    this.explanationTasks.set(key, task)
+    return task
+  }
+
+  private async generateExplanationInner(spaceId: string, resolved: ResolvedExplanationTarget, force: boolean): Promise<ExplanationResult> {
+    if (!force) {
+      const cached = this.store.getActiveExplanation(spaceId, resolved.cacheKey)
+      if (cached) {
+        this.ingestExplanationKnowledge(spaceId, resolved, cached)
+        return this.explanationResult(cached, true, resolved.requiresReview)
+      }
+    }
+    const runId = `explain_${randomUUID()}`
+    const response = await this.ai.explainQuestion({
+      spaceId, sourceName: resolved.sourceName,
+      question: {
+        content: resolved.snapshot.content, type: resolved.snapshot.type, options: resolved.snapshot.options,
+        answerText: resolved.snapshot.answerText, explanation: resolved.snapshot.explanation,
+        subject: resolved.snapshot.subject || undefined, difficulty: resolved.snapshot.difficulty,
+        tags: resolved.snapshot.tags, reference: resolved.snapshot.reference,
+      },
+      ...(resolved.batchId ? { batchId: resolved.batchId } : {}), runId,
+    })
+    const doc = response.data
+    const answerCheckStatus = doc.answerCheck?.status
+    const status: 'ready' | 'needs_review' = (resolved.requiresReview || !doc.solvable
+      || answerCheckStatus === 'contradicts' || answerCheckStatus === 'reference_incomplete') ? 'needs_review' : 'ready'
+    let model: string | undefined
+    let usage: Record<string, unknown> | undefined
+    try {
+      const job = this.store.getAiJob(response.jobId)
+      model = job.model
+      usage = job.usage as Record<string, unknown> | undefined
+    } catch { /* optional job metadata */ }
+    const record = this.store.saveExplanationDoc({
+      spaceId, cacheKey: resolved.cacheKey, promptVersion: EXPLANATION_PROMPT_VERSION,
+      schemaVersion: EXPLANATION_SCHEMA_VERSION, status, doc, questionType: resolved.questionType,
+      subject: resolved.subject, referenceCheck: answerCheckStatus, sourceKind: resolved.sourceKind,
+      sourceId: resolved.sourceId, aiJobId: response.jobId, model, usage,
+    })
+    this.ingestExplanationKnowledge(spaceId, resolved, record)
+    try {
+      this.store.recordAudit(spaceId, 'ai.explain', `生成详细解析：${resolved.snapshot.content.replace(/\s+/g, ' ').slice(0, 80)}`, {
+        cacheKey: resolved.cacheKey, explanationId: record.id, targetKind: resolved.sourceKind,
+        sourceId: resolved.sourceId, questionType: resolved.questionType, subject: resolved.subject,
+        status, solvable: doc.solvable, answerCheck: answerCheckStatus, aiJobId: response.jobId, model,
+      }, 'explanation', record.id)
+    } catch { /* audit is best-effort for explanation generation */ }
+    return this.explanationResult(record, false, resolved.requiresReview)
+  }
+
+  processWrongKnowledgeQueue(spaceId?: string): Promise<{ processed: number; applied: number; failed: number; skipped: number }> {
+    const key = spaceId ?? '*'
+    const running = this.wrongKnowledgeWorkers.get(key)
+    if (running) return running
+    const task = this.processWrongKnowledgeQueueInner(spaceId).finally(() => {
+      if (this.wrongKnowledgeWorkers.get(key) === task) this.wrongKnowledgeWorkers.delete(key)
+    })
+    this.wrongKnowledgeWorkers.set(key, task)
+    return task
+  }
+
+  private async processWrongKnowledgeQueueInner(spaceId?: string): Promise<{ processed: number; applied: number; failed: number; skipped: number }> {
+    let processed = 0
+    let applied = 0
+    let failed = 0
+    let skipped = 0
+    const audit = (auditSpaceId: string, kind: string, summary: string, diff: Record<string, unknown>, questionId?: string): void => {
+      try { this.store.recordAudit(auditSpaceId, kind, summary, diff, 'question', questionId ?? '') } catch { /* best-effort audit */ }
+    }
+    this.store.recoverStaleKnowledgeRuns(new Date(Date.now() - STALE_WRONG_KNOWLEDGE_RUN_MS).toISOString(), spaceId)
+    while (true) {
+      const run = this.store.claimNextWrongKnowledgeRun(spaceId)
+      if (!run) break
+      processed += 1
+      try {
+        const question = this.store.getQuestion(run.spaceId, run.questionId)
+        if (question.status === 'archived' || (question.knowledgeMode ?? 'auto') === 'manual') {
+          const reason = question.status === 'archived' ? '题目已归档' : '题目知识点为手动维护模式'
+          this.store.skipWrongKnowledgeRun(run.id, reason)
+          skipped += 1
+          audit(run.spaceId, 'knowledge.classify.skipped', `跳过错题知识点归类：${reason}`, {
+            runId: run.id, questionId: question.id, reason,
+          }, question.id)
+          continue
+        }
+        const attempt = run.attemptId ? this.store.getAttempt(run.spaceId, run.attemptId) : undefined
+        if (!attempt) throw new Error('错题归类缺少对应作答记录。')
+        const batchId = typeof (question.source as any)?.batchId === 'string' && (question.source as any).batchId.trim()
+          ? String((question.source as any).batchId).trim() : undefined
+        const response = await this.ai.classifyWrongKnowledge({
+          spaceId: run.spaceId,
+          items: [{
+            id: question.id, content: question.content, type: question.type, options: question.options,
+            answerText: question.answerText, explanation: question.explanation, reference: question.answer,
+            rubric: (question.answer as any)?.rubric, studentAnswer: attempt.answer, feedback: attempt.feedback,
+            subject: question.subject, tags: question.tags,
+          }],
+          ...(batchId ? { batchId } : {}), runId: run.id,
+        })
+        const result: any = (response.data ?? []).find((item: any) => String(item?.id ?? '') === question.id) ?? response.data?.[0]
+        if (!this.store.isWrongKnowledgeRunApplicable(run.id)) {
+          const reason = '运行期间改判为正确，题目或作答状态已变化，取消本次归类'
+          this.store.skipWrongKnowledgeRun(run.id, reason)
+          skipped += 1
+          audit(run.spaceId, 'knowledge.classify.skipped', `跳过错题知识点归类：${reason}`, {
+            runId: run.id, questionId: question.id, reason,
+          }, question.id)
+          continue
+        }
+        const points = Array.isArray(result?.points) ? result.points : []
+        if (points.length === 0) throw new Error('AI 未返回可用的知识点。')
+        const ingested = this.store.ingestKnowledgePoints({
+          spaceId: run.spaceId, questionId: question.id, points,
+          scopeTag: run.scopeTag, origin: 'ai', runId: run.id,
+        })
+        if (ingested.skipped) {
+          const reason = `跳过知识点入库：${ingested.skipped}`
+          this.store.skipWrongKnowledgeRun(run.id, reason)
+          skipped += 1
+          audit(run.spaceId, 'knowledge.classify.skipped', `跳过错题知识点归类：${reason}`, {
+            runId: run.id, questionId: question.id, reason,
+          }, question.id)
+          continue
+        }
+        const snapshots = this.store.applyKnowledgeLinksToQuizSnapshots(run.spaceId, question.id)
+        this.store.completeWrongKnowledgeRun(run.id, {
+          primary: ingested.primary, suggestions: ingested.suggestions, nodeIds: ingested.nodeIds,
+          snapshotBackfilled: snapshots,
+        }, response.jobId)
+        applied += 1
+        audit(run.spaceId, 'knowledge.classify.applied', `错题知识点归类完成：${ingested.nodeIds.length} 个知识点`, {
+          runId: run.id, questionId: question.id, nodeIds: ingested.nodeIds,
+          primaryCount: ingested.primary.length, suggestions: ingested.suggestions.length,
+          snapshotBackfilled: snapshots, aiJobId: response.jobId,
+        }, question.id)
+      } catch (error: any) {
+        failed += 1
+        const message = String(error?.message ?? error).slice(0, 500)
+        this.store.failWrongKnowledgeRun(run.id, message, { retryable: true, error: message })
+        audit(run.spaceId, 'knowledge.classify.failed', `错题知识点归类失败：${message.slice(0, 180)}`, {
+          runId: run.id, questionId: run.questionId, error: message,
+        }, run.questionId)
+        if (isAiStopError(error)) break
+      }
+    }
+    return { processed, applied, failed, skipped }
+  }
+
+  private async backfillWrongKnowledge(spaceId: string, limit?: number): Promise<WrongKnowledgeBackfillResult> {
+    const recovered = this.store.recoverStaleKnowledgeRuns(new Date(Date.now() - STALE_WRONG_KNOWLEDGE_RUN_MS).toISOString(), spaceId)
+    const result = this.store.backfillWrongKnowledge(spaceId, limit)
+    if (recovered > 0) {
+      result.queued += recovered
+      result.skipped = Math.max(0, result.skipped - recovered)
+    }
+    void this.processWrongKnowledgeQueue(spaceId).catch(error => {
+      this.noteAiWarning(spaceId, 'knowledge.backfill', `错题知识点后台归类未能完成：${String(error?.message ?? error).slice(0, 160)}`, {
+        queued: result.queued,
+      })
+    })
+    return result
   }
 
   private answerTextKey(value: unknown): string {
@@ -2346,7 +2713,7 @@ export class LearnService {
     const tables = [
       'spaces', 'settings', 'session_meta', 'knowledge_docs', 'knowledge_chunks', 'nodes', 'edges', 'questions',
       'question_nodes', 'attempts', 'quizzes', 'quiz_items', 'quiz_reports', 'import_batches', 'import_chunks',
-      'import_batch_items', 'ai_jobs', 'audit', 'files',
+      'import_batch_items', 'ai_jobs', 'audit', 'files', 'explanation_docs', 'question_knowledge_runs',
     ]
     const data: Record<string, unknown[]> = {}
     for (const t of tables) {
@@ -3633,6 +4000,19 @@ export class LearnService {
       case 'questions.autoConfirm': {
         const spaceId = this.getSpaceId(p)
         return this.autoConfirmQuestions(spaceId, p.includeConflicts !== false)
+      }
+      case 'questions.backfillWrongKnowledge': {
+        const spaceId = this.getSpaceId(p)
+        const limit = p.limit === undefined ? undefined : Number(p.limit)
+        return this.backfillWrongKnowledge(spaceId, limit)
+      }
+      case 'explanations.get': {
+        const spaceId = this.getSpaceId(p)
+        return this.getExplanation(spaceId, p.target as ExplanationTarget)
+      }
+      case 'explanations.generate': {
+        const spaceId = this.getSpaceId(p)
+        return this.generateExplanation(spaceId, p.target as ExplanationTarget, p.force === true)
       }
       case 'questions.attempt': {
         const spaceId = this.getSpaceId(p)

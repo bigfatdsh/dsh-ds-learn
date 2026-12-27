@@ -1,6 +1,6 @@
 import type {
   AiBudgetInfo, AttemptAnswer, AttemptInput, ImportBatchPage, KnowledgeEdgeInput, KnowledgeNodeInput,
-  QuestionInput, QuizConfig, QuizDraftMeta, QuizSubmission, Settings,
+  QuestionInput, QuizConfig, QuizDraftMeta, QuizSubmission, Settings, ExplanationTarget,
 } from '../shared/types.ts'
 import { RpcError, type LearnRpc, type RpcMethod, type RpcParams, type RpcResult, type RpcTransport } from '../shared/rpc.ts'
 
@@ -73,6 +73,13 @@ export const api = {
   deleteQuestion: (spaceId: string, id: string) => rpc('questions.delete', { spaceId, id }),
   adoptConflictAnswer: (spaceId: string, id: string, candidate: 'first' | 'second') => rpc('questions.adoptConflict', { spaceId, id, candidate }),
   autoConfirmQuestions: (spaceId: string, includeConflicts = true) => rpc('questions.autoConfirm', { spaceId, includeConflicts }),
+  getExplanation: (spaceId: string, target: ExplanationTarget) => rpc('explanations.get', { spaceId, target }),
+  generateExplanation: (spaceId: string, target: ExplanationTarget, force = false) => (
+    rpc('explanations.generate', { spaceId, target, ...(force ? { force: true } : {}) })
+  ),
+  backfillWrongKnowledge: (spaceId: string, limit?: number) => (
+    rpc('questions.backfillWrongKnowledge', { spaceId, ...(limit ? { limit } : {}) })
+  ),
   attempt: (spaceId: string, input: AttemptInput) => rpc('questions.attempt', { spaceId, input }),
   createQuiz: (spaceId: string, config: QuizConfig) => rpc('quizzes.create', { spaceId, config }),
   getQuiz: (spaceId: string, id: string) => rpc('quizzes.get', { spaceId, id }),

@@ -1530,3 +1530,8 @@
     transform: none;
   }
 }
+
+/* Detailed explanation entry in question detail */
+.dsl-bank-detail-subheading-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; min-width: 0; margin-bottom: 6px; }
+.dsl-bank-detail-subheading-row .dsl-bank-detail-subheading { margin: 0; }
+.dsl-bank-explain-btn { flex: 0 0 auto; }

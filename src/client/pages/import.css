@@ -301,3 +301,13 @@
   .dsl-import-enrich-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dsl-import-enrich-footrow .dsl-btn { flex: 1 1 140px; }
 }
+
+/* Detailed explanation action stays outside the card label/checkbox */
+.dsl-import-pick--with-action { flex-wrap: wrap; cursor: default; }
+.dsl-import-pick--with-action > .dsl-import-pick-body { cursor: pointer; }
+.dsl-import-pick-actions { display: flex; flex: 1 1 100%; justify-content: flex-end; min-width: 0; }
+.dsl-import-explain-btn { flex: 0 0 auto; }
+@media (max-width: 560px) {
+  .dsl-import-pick-actions { padding-left: 27px; }
+  .dsl-import-explain-btn { width: 100%; }
+}

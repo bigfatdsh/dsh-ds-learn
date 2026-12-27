@@ -100,7 +100,7 @@ test('v9 migration backfills ownership from documents, entity sources and commit
     store.close()
 
     store = new LearnStore(h.file)
-    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 11)
+    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 12)
     assert.ok(store.db.prepare('PRAGMA table_info(ai_jobs)').all().some(row => row.name === 'hidden_at'))
     assert.ok(store.db.prepare("PRAGMA index_list('import_batch_items')").all()
       .some(row => row.name === 'idx_import_batch_items_entity'))

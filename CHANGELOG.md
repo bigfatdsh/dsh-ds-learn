@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.15.0 — 2026-12-27
+
+详细解析 + 错题知识点自动归类 + Q5 真实数据修正；修复页面切换后滚动未复位导致的顶部导航“消失”。**真实库已迁至 v12，执行了真实 AI 解析/知识点归类与 Q5 修正/改判（非只读）；离线 445/445。**
+
+### 导航与数据（v12）
+
+- LearnFrame 在 view / space / activeTag 变化时立即复位 `.dsl-main` 的 `scrollTop=0`；shellbar / mobile-top 仍无条件渲染；新增 `client-navigation-reset` 测试。DSH 原生空会话 `hideChrome` 是宿主行为，本插件未改 DSH。
+- 迁移 v12：新增 `explanation_docs`、`question_knowledge_runs`、`nodes.aliases`、`questions.knowledge_mode`、`question_nodes` 新列（space_id / origin / role / confidence / weight / run_id / created_at）回填；旧数据无损（142 题 / 5 attempts / 1 quiz 等）。
+
+### 详细解析
+
+- 新增 AI `explainQuestion` → 结构化 `ExplanationDoc`（goal / given / formulas / steps what-why-math-result / verification / commonMistakes / finalAnswer / answerCheck / knowledgePoints；面向基础薄弱、禁跳步、独立推导、矛盾必须 `contradicts`）；提示词提醒 JSON 中 LaTeX 反斜杠双写（explain-v2）。
+- `explanations.get` / `explanations.generate`：内容哈希缓存、`force`、并发单飞、失败不缓存、跨 question / quiz_item / import 共享、目标权限校验。
+- Quiz 逐题、Bank/错题详情、Import 预览「详细解析」+ 共享 `ExplanationModal`（加载/错误/重试/重新生成二次确认/答案冲突或不可解警示/公式 MathText/移动端/a11y/关闭后不取消生成）。`needs_review` / `contradicts` 不自动入库知识点；缓存命中后补齐入库。
+- 真实：Q1 详细解析 4 steps / 5 formulas / 2 verifications / 5 mistakes / `agrees` / `ready`；再次 get/generate `cached=true`、0s、AI job 不增加；Q5 修正后 6 steps / 3 formulas / 3 mistakes / `agrees` / `ready`；前面 2 次失败是缺少 JSON 转义提示所致，保留 failed logs；旧 Q5 `contradicts` 缓存保留历史哈希、当前 target 不用。
+
+### 错题知识点自动归类
+
+- 错误定稿（客观 code、AI 批改、人工改判、练习）入队 `question_knowledge_runs`；worker（10s timer + backfill kick，CAS/单飞、stale running 回收、兼容 manual/归档/预算）用 AI `classifyWrongKnowledge` 提炼高置信知识点；统一 ingest 节点/别名去重（同 space，NFKC），写 `question_nodes`（`origin=ai`）；高置信 primary 自动建/复用并关联；入队时捕获 `scopeTag`（数学）；改判正确取消 queued/running 且 worker 返回后复查不写；成功后回填 `quiz_items` 空 knowledge 快照并重建 `quiz_reports`（保留 aiAnalysis）；`questions.backfillWrongKnowledge` RPC。
+- 真实：backfill 4 道错题 → 4 runs applied / 4 nodes / 4 links；Q5 改判自动归类后共 5 错题已归类；nodes 全部 concept / confirmed / tags ["数学"] / `ai_generated=1`；Q1 3 links、Q5 4 links、其余各 1；`nodes=10`、`question_nodes=10`；`explanation_docs=3`（2 ready + 1 needs_review 旧 Q5 contradicts）；详细解析的高置信知识点也会入库（与 auto-classify 单主点不同）。
+
+### Q5 数据修正与改判（真实操作）
+
+- Q5 `q_fe380917…`（lim...=3/2）原 answer/rubric/answerText=0 错误，学生填 0 被误判对；经 RPC 修正 answer/rubric=3/2、`answerText=$\frac{3}{2}$`、`answerSource=manual`；同步 `quiz_items` 快照；`quizzes.regrade` 该题 score 0；当前该测验 report 0/5、correct0 / wrong5 / accuracy0、`status=graded`（旧 `aiAnalysis` 已清空）。
+- 当前真实库只读核对：142 题 / 1 quiz / 5 attempts / 1 report / 10 nodes / 10 question_nodes / 5 applied knowledge runs / 3 explanation_docs / 122 ai_jobs；原题 answer_source 为 `ai_verified` 41 / `ai_adjudicated` 14 / `material` 12 / `manual` 4（AI 子题 71 `ai_generated`），142 题全部 active；`question.explain` 3 done / 2 failed，`question.knowledge_classify` 5 done；今日 122/500、running 0。备份：`/tmp/dslearn-v015-pre-20261227-205928.sqlite`（迁移前）、`/tmp/dslearn-v015-pre-q5fix-20261227-210541.sqlite`（改 Q5 前）。
+
+### 验证
+
+- 已执行：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **445/445** 通过（0 fail/skip/cancel/todo，约 27.9s）；build 成功；check **45/45**。新增 `test/ai-explanation-knowledge.test.mjs`（5）、`test/client-explanation-modal.test.mjs`（15）、`test/client-navigation-reset.test.mjs`（5）、`test/v015-explain-knowledge.test.mjs`（13）及回归。
+- 独立审查：provider PASS、migration PASS、UI 3 P1 已修、后端 P1（改判正确 running 仍入库）+ P2 已修、测试复核 2 中风险（缓存命中不补链、needs_review 自动入库）已修；全量 445。
+- 安装：v0.15.0 已构建并通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.15.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+
+### 已知边界
+
+- DSH 原生顶栏 blank 会话 `hideChrome` 仍由 DSH 决定；解析生成失败/修复需额外调用、失败不缓存；旧 Q5 contradict 缓存保留历史哈希但当前 target 不用；Q5 历史解释缓存（旧 hash）不是当前展示；旧 `aiAnalysis` 因改判清空需重新分析；详细解析的高置信知识点也会入库（Q1/Q5 多节点），与 auto-classify 单主点不同；真实 Q5 修正/改判是真实操作（非只读）。
+
 ## 0.14.0 — 2026-12-27
 
 待确认 AI 一键自动确认：Bank 待确认页可一键批量确认已校验题，并可选 AI 独立复核冲突题；新增 `ai_adjudicated` 来源与审计。**真实库已执行自动确认（真实 AI 调用与写入），最终仍余 1 个冲突待人工复核；离线 407/407。**

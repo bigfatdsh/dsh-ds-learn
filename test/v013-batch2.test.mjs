@@ -173,7 +173,7 @@ test('draft_meta migrates to v11, round-trips through getQuiz, and survives late
   const h = makeHarness()
   let reopened
   try {
-    assert.equal(Number(h.store.db.prepare('PRAGMA user_version').get().user_version), 11)
+    assert.equal(Number(h.store.db.prepare('PRAGMA user_version').get().user_version), 12)
     assert.ok(h.store.db.prepare('PRAGMA table_info(quizzes)').all().some(col => col.name === 'draft_meta'))
     const q = makeQuestion(h, { content: '草稿元数据主观题' })
     const quiz = h.store.createQuiz(h.space.id, { count: 1, timeLimitSec: 60, mode: 'smart' }, { questionIds: [q.id] })

@@ -95,7 +95,7 @@ test('v8/v9/v10 migrations add job, ledger, pagination and enrichment structures
     old.close()
 
     let store = new LearnStore(file)
-    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 11)
+    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 12)
     const columns = store.db.prepare('PRAGMA table_info(ai_jobs)').all().map(column => column.name)
     for (const name of ['batch_id', 'run_id', 'stage']) assert.ok(columns.includes(name), `missing ai_jobs.${name}`)
     for (const index of ['idx_ai_jobs_batch', 'idx_ai_jobs_run']) {
@@ -118,7 +118,7 @@ test('v8/v9/v10 migrations add job, ledger, pagination and enrichment structures
     store.close()
 
     store = new LearnStore(file)
-    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 11)
+    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 12)
     assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM ai_jobs').get().n, 1)
     store.close()
   } finally {
@@ -129,7 +129,7 @@ test('v8/v9/v10 migrations add job, ledger, pagination and enrichment structures
 test('import history page reports true total, stable cursor and priority order', () => {
   const { store, cleanup } = tempStore()
   try {
-    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 11)
+    assert.equal(Number(store.db.prepare('PRAGMA user_version').get().user_version), 12)
     const space = store.ensureDefaultSpace()
     const other = store.createSpace({ name: '另一个学习区' })
     const statuses = [

@@ -1,0 +1,42 @@
+/* DS Learn · detailed explanation modal */
+.dsl-explain { display: flex; flex-direction: column; gap: 13px; min-width: 0; overflow-x: hidden; }
+.dsl-explain-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.dsl-explain-cache { color: var(--dsl-muted); font-size: 11.5px; }
+.dsl-explain-age { margin-left: auto; color: var(--dsl-muted); font-size: 11.5px; line-height: 1.5; }
+.dsl-explain-loading { display: flex; align-items: center; gap: 8px; padding: 12px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-md); background: var(--dsl-surface-2); color: var(--dsl-ink-2); font-size: 13px; line-height: 1.6; }
+.dsl-explain-doc { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.dsl-explain-alerts { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dsl-explain-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dsl-explain-heading { margin: 0; color: var(--dsl-ink); font-size: 14px; font-weight: 650; line-height: 1.5; }
+.dsl-explain-prose { margin: 0; max-width: 100%; color: var(--dsl-ink-2); font-size: 13px; line-height: 1.75; overflow-wrap: anywhere; overflow-x: auto; }
+.dsl-explain-muted { color: var(--dsl-muted); font-size: 12.5px; line-height: 1.65; }
+.dsl-explain-list { display: flex; flex-direction: column; gap: 5px; margin: 0; padding-left: 1.25em; min-width: 0; color: var(--dsl-ink-2); font-size: 13px; line-height: 1.7; }
+.dsl-explain-list li { min-width: 0; }
+.dsl-explain-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.dsl-explain-field-label { color: var(--dsl-muted); font-size: 11.5px; font-weight: 650; line-height: 1.5; }
+.dsl-explain-formula-grid, .dsl-explain-card-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dsl-explain-formula, .dsl-explain-card { display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 11px 12px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-md); background: var(--dsl-surface-2); }
+.dsl-explain-formula-name, .dsl-explain-card-title { margin: 0; color: var(--dsl-ink); font-size: 13px; font-weight: 650; line-height: 1.55; overflow-wrap: anywhere; }
+.dsl-explain-steps { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.dsl-explain-step { display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 12px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-lg); background: var(--dsl-surface); }
+.dsl-explain-step-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.dsl-explain-step-index { flex: none; padding: 2px 8px; border: 1px solid var(--dsl-accent-line); border-radius: 999px; background: var(--dsl-accent-soft); color: var(--dsl-accent); font-size: 11.5px; font-weight: 650; line-height: 1.5; }
+.dsl-explain-step-title { margin: 0; min-width: 0; color: var(--dsl-ink); font-size: 13.5px; font-weight: 650; line-height: 1.55; overflow-wrap: anywhere; }
+.dsl-explain-why { padding: 9px 11px; border-left: 3px solid var(--dsl-accent); border-radius: 0 var(--dsl-radius-sm) var(--dsl-radius-sm) 0; background: var(--dsl-accent-soft); }
+.dsl-explain-check { padding: 8px 10px; border: 1px dashed var(--dsl-border); border-radius: var(--dsl-radius-sm); background: var(--dsl-surface-2); }
+.dsl-explain-math-list { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.dsl-explain-math-item { display: block; max-width: 100%; overflow-x: auto; padding: 7px 9px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-sm); background: var(--dsl-surface-2); }
+.dsl-explain-final { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px; border: 1px solid var(--dsl-accent-line); border-radius: var(--dsl-radius-md); background: color-mix(in srgb, var(--dsl-accent-soft) 54%, var(--dsl-surface)); }
+.dsl-explain-choice { color: var(--dsl-ink-2); font-size: 12.5px; line-height: 1.7; overflow-wrap: anywhere; }
+.dsl-explain-mistake { background: color-mix(in srgb, var(--dsl-warning-soft) 44%, var(--dsl-surface)); }
+.dsl-explain-kps { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.dsl-explain-kp { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0; padding: 3px 8px 3px 4px; border: 1px solid var(--dsl-border); border-radius: 999px; background: var(--dsl-surface-2); color: var(--dsl-ink); font-size: 12px; line-height: 1.5; }
+.dsl-explain-kp-title { min-width: 0; overflow-wrap: anywhere; }
+.dsl-explain-confirm-copy { flex: 1 1 100%; margin: 0; color: var(--dsl-warning); font-size: 12.5px; line-height: 1.6; }
+
+@media (max-width: 640px) {
+  .dsl-explain-step { padding: 10px; }
+  .dsl-explain-formula, .dsl-explain-card, .dsl-explain-final { padding: 10px; }
+  .dsl-explain-age { flex-basis: 100%; margin-left: 0; }
+  .dsl-explain-prose { font-size: 12.5px; }
+}

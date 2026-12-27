@@ -432,6 +432,7 @@ const MIGRATIONS: string[] = [
   -- v11: preserve draft confidence/hints/duration through late auto-submit
   ALTER TABLE quizzes ADD COLUMN draft_meta TEXT NOT NULL DEFAULT '{}';
   `,
+  `-- v12: explanations, knowledge classification runs and richer knowledge links`,
 ]
 
 const V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL = `
@@ -462,11 +463,92 @@ const V9_LEGACY_IMPORT_JOB_BATCH_BACKFILL = `
     ) = 1
 `
 
-function tableHasColumn(db: Db, table: 'ai_jobs' | 'import_batches' | 'quizzes', column: string): boolean {
-  const sql = table === 'ai_jobs' ? 'PRAGMA table_info(ai_jobs)'
-    : table === 'import_batches' ? 'PRAGMA table_info(import_batches)' : 'PRAGMA table_info(quizzes)'
+function tableHasColumn(db: Db, table: string, column: string): boolean {
+  if (!/^[a-z_]+$/.test(table)) return false
+  const sql = `PRAGMA table_info(${table})`
   const columns = db.prepare(sql).all() as Array<{ name?: string }>
   return columns.some(item => item.name === column)
+}
+
+function tableExists(db: Db, table: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
+}
+
+function migrateV12(db: Db): void {
+  const addColumn = (table: string, column: string, definition: string): void => {
+    if (tableExists(db, table) && !tableHasColumn(db, table, column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`)
+    }
+  }
+  addColumn('nodes', 'aliases', "aliases TEXT NOT NULL DEFAULT '[]'")
+  addColumn('questions', 'knowledge_mode', "knowledge_mode TEXT NOT NULL DEFAULT 'auto'")
+  if (tableExists(db, 'question_nodes')) {
+    addColumn('question_nodes', 'space_id', 'space_id TEXT')
+    addColumn('question_nodes', 'origin', "origin TEXT NOT NULL DEFAULT 'legacy'")
+    addColumn('question_nodes', 'role', "role TEXT NOT NULL DEFAULT 'primary'")
+    addColumn('question_nodes', 'confidence', 'confidence REAL')
+    addColumn('question_nodes', 'weight', 'weight REAL NOT NULL DEFAULT 1')
+    addColumn('question_nodes', 'run_id', 'run_id TEXT')
+    addColumn('question_nodes', 'created_at', 'created_at TEXT')
+    if (tableExists(db, 'questions')) {
+      db.exec(`UPDATE question_nodes SET space_id = (SELECT q.space_id FROM questions q WHERE q.id = question_nodes.question_id) WHERE space_id IS NULL`)
+      db.exec(`UPDATE question_nodes SET created_at = (SELECT q.created_at FROM questions q WHERE q.id = question_nodes.question_id) WHERE created_at IS NULL`)
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS idx_question_nodes_space ON question_nodes(space_id)')
+    db.exec('CREATE INDEX IF NOT EXISTS idx_question_nodes_run ON question_nodes(run_id)')
+  }
+  if (tableExists(db, 'spaces') && tableExists(db, 'questions')) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS explanation_docs (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        cache_key TEXT NOT NULL,
+        prompt_version TEXT NOT NULL DEFAULT 'explain-v1',
+        schema_version INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'ready',
+        doc_json TEXT NOT NULL DEFAULT '{}',
+        question_type TEXT,
+        subject TEXT,
+        reference_check TEXT,
+        source_kind TEXT NOT NULL DEFAULT 'question',
+        source_id TEXT,
+        ai_job_id TEXT,
+        model TEXT,
+        usage_json TEXT NOT NULL DEFAULT '{}',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_explanation_docs_active
+        ON explanation_docs(space_id, cache_key) WHERE is_active = 1;
+      CREATE INDEX IF NOT EXISTS idx_explanation_docs_history
+        ON explanation_docs(space_id, cache_key, created_at);
+
+      CREATE TABLE IF NOT EXISTS question_knowledge_runs (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        question_id TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+        "trigger" TEXT NOT NULL,
+        quiz_id TEXT,
+        attempt_id TEXT,
+        scope_tag TEXT NOT NULL DEFAULT '',
+        input_hash TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        error TEXT,
+        result_json TEXT NOT NULL DEFAULT '{}',
+        ai_job_id TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_question_knowledge_runs_question
+        ON question_knowledge_runs(question_id, status);
+      CREATE INDEX IF NOT EXISTS idx_question_knowledge_runs_space_status
+        ON question_knowledge_runs(space_id, status);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_question_knowledge_runs_inflight
+        ON question_knowledge_runs(question_id, input_hash) WHERE status IN ('queued', 'running');
+    `)
+  }
 }
 
 function backfillLegacyImportAiJobBatches(db: Db): void {
@@ -492,6 +574,8 @@ export function openDatabase(file: string): Db {
         if (i === 10) {
           const hasQuizTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quizzes'").get())
           if (hasQuizTable && !tableHasColumn(db, 'quizzes', 'draft_meta')) db.exec(MIGRATIONS[i]!)
+        } else if (i === 11) {
+          migrateV12(db)
         } else {
           db.exec(MIGRATIONS[i]!)
         }

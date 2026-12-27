@@ -1,11 +1,12 @@
 import React from 'react'
 import { MAX_IMPORT_FILE_BYTES } from '../../shared/types.ts'
 import type {
-  AiBudgetInfo, ImportBatch, ImportCommitResult, ImportDeleteImpact, ImportJobState, ImportPreview,
+  AiBudgetInfo, ExplanationTarget, ImportBatch, ImportCommitResult, ImportDeleteImpact, ImportJobState, ImportPreview,
   ImportProposalEdge, ImportProposalNode, ImportProposalQuestion,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
+import { ExplanationModal, explanationTargetKey } from '../ExplanationModal.tsx'
 import { Icon, type IconName } from '../icons.tsx'
 import { MathText, plainPreview } from '../math.tsx'
 import {
@@ -229,11 +230,13 @@ function PrefixBadge({ children, tone = 'info' }: { children: React.ReactNode; t
   return <Badge tone={tone}>{children}</Badge>
 }
 
-function PreviewBody({ preview, selection, onChange, batch }: {
+function PreviewBody({ preview, selection, onChange, batch, onExplainQuestion, explainDisabled = false }: {
   preview: ImportPreview
   selection: PreviewSelection
   onChange: (next: PreviewSelection) => void
   batch?: ImportBatch | null
+  onExplainQuestion: (question: ImportProposalQuestion) => void
+  explainDisabled?: boolean
 }) {
   const engine = engineMeta(preview.engine)
   const kind = sourceKindMeta(preview.sourceKind)
@@ -367,6 +370,8 @@ function PreviewBody({ preview, selection, onChange, batch }: {
                 question={question}
                 checked={selection.questions.has(question.key)}
                 onToggle={checked => toggleOne('questions', question.key, checked)}
+                onExplain={() => onExplainQuestion(question)}
+                explainDisabled={explainDisabled}
               />
             ))}
           </div>
@@ -441,21 +446,25 @@ function PreviewBody({ preview, selection, onChange, batch }: {
   )
 }
 
-function QuestionPick({ question, checked, onToggle }: {
+function QuestionPick({ question, checked, onToggle, onExplain, explainDisabled }: {
   question: ImportProposalQuestion; checked: boolean; onToggle: (checked: boolean) => void
+  onExplain: () => void
+  explainDisabled: boolean
 }) {
   const typeLabel = QUESTION_TYPE_LABEL[String(question.type ?? '')] ?? '题目'
   const answerMeta = answerSourceMeta(question.answerSource)
+  const inputId = React.useId()
   return (
-    <label className={cx('dsl-import-pick', checked && 'is-checked')}>
+    <div className={cx('dsl-import-pick', 'dsl-import-pick--with-action', checked && 'is-checked')}>
       <input
+        id={inputId}
         type="checkbox"
         className="dsl-import-pick-check"
         checked={checked}
         onChange={event => onToggle(event.target.checked)}
         aria-label={`选择题目 ${question.key}`}
       />
-      <div className="dsl-import-pick-body">
+      <label htmlFor={inputId} className="dsl-import-pick-body">
         <div className="dsl-import-pick-meta">
           <span className="dsl-import-key dsl-mono">{question.key}</span>
           <Badge tone="info">{typeLabel}</Badge>
@@ -518,8 +527,21 @@ function QuestionPick({ question, checked, onToggle }: {
             <span>{question.warning}</span>
           </div>
         ) : null}
+      </label>
+      <div className="dsl-import-pick-actions">
+        <Button
+          variant="secondary"
+          size="sm"
+          icon="sparkles"
+          className="dsl-import-explain-btn"
+          disabled={explainDisabled}
+          onClick={onExplain}
+          aria-label={`查看详细解析：${question.key}`}
+        >
+          查看详细解析
+        </Button>
       </div>
-    </label>
+    </div>
   )
 }
 
@@ -853,6 +875,12 @@ export function ImportPage() {
   const [preview, setPreview] = React.useState<ImportPreview | null>(null)
   const [previewBatch, setPreviewBatch] = React.useState<ImportBatch | null>(null)
   const [previewOpen, setPreviewOpen] = React.useState(false)
+  const [explanationRequest, setExplanationRequest] = React.useState<{
+    target: ExplanationTarget
+    questionType?: ImportProposalQuestion['type']
+    subject?: string
+    restorePreviewBatchId?: string
+  } | null>(null)
   const [selection, setSelection] = React.useState<PreviewSelection>(() => emptySelection())
   const [allowPartialImport, setAllowPartialImport] = React.useState(false)
   const [committing, setCommitting] = React.useState(false)
@@ -950,6 +978,7 @@ export function ImportPage() {
     setPreview(null)
     setPreviewBatch(null)
     setPreviewOpen(false)
+    setExplanationRequest(null)
     setSelection(emptySelection())
     setAllowPartialImport(false)
     setCommitError(null)
@@ -1634,6 +1663,28 @@ export function ImportPage() {
     setPreviewOpen(false)
     setAllowPartialImport(false)
     setCommitError(null)
+  }
+
+  const explainPreviewQuestion = (question: ImportProposalQuestion) => {
+    if (!preview || committing || batchControlBusy[preview.batchId]) return
+    // Close the preview dialog first: explanation uses its own focus-trapping
+    // modal at page level, so the two dialogs never overlap.
+    setExplanationRequest({
+      target: { kind: 'import_question', batchId: preview.batchId, key: question.key },
+      questionType: question.type,
+      subject: question.subject,
+      restorePreviewBatchId: preview.batchId,
+    })
+    setPreviewOpen(false)
+  }
+
+  const closePreviewExplanation = () => {
+    const request = explanationRequest
+    setExplanationRequest(null)
+    const currentPreview = previewRef.current
+    if (!request?.restorePreviewBatchId || !currentPreview || currentPreview.batchId !== request.restorePreviewBatchId) return
+    if (committing || batchControlBusy[currentPreview.batchId]) return
+    setPreviewOpen(true)
   }
 
   const confirmImport = async () => {
@@ -2555,8 +2606,28 @@ export function ImportPage() {
             </div>
           ) : undefined}
         >
-          {preview ? <PreviewBody preview={preview} selection={selection} onChange={setSelection} batch={previewBatch} /> : null}
+          {preview ? (
+            <PreviewBody
+              preview={preview}
+              selection={selection}
+              onChange={setSelection}
+              batch={previewBatch}
+              onExplainQuestion={explainPreviewQuestion}
+              explainDisabled={committing || previewControlBusy}
+            />
+          ) : null}
         </Modal>
+
+        {explanationRequest ? (
+          <ExplanationModal
+            key={explanationTargetKey(explanationRequest.target)}
+            spaceId={activeSpace.id}
+            target={explanationRequest.target}
+            questionType={explanationRequest.questionType}
+            subject={explanationRequest.subject}
+            onClose={closePreviewExplanation}
+          />
+        ) : null}
 
         <Modal
           open={undoTarget !== null}

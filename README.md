@@ -3,7 +3,7 @@
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
 - **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.14.0（待确认 AI 一键自动确认；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定）
+- **当前版本**：0.15.0（详细解析、错题知识点自动归类与 Q5 真实修正；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -13,8 +13,10 @@
 |---|---|
 | 会话与标签 | **会话是学习单元**：所有导师会话进入同一个学习工作区，不再按科目新建工作区。每个会话可打多个标签（数学、高数…）；顶栏按标签聚合范围，多个带同一标签的会话共用题库与知识树（同名知识点合并，题目保留来源会话）。顶栏「会话标签」可管理所有历史/新会话的标签；v0.13.0 起自动整理重试 2 次、幂等去重与失败审计，手动 `sessions.organize` 需显式 text（无 UI 按钮）。 |
 | 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）；支持归档/恢复与永久删除（作答/测验引用阻断，子变题保留）；v0.12.0 起 file/share/text 来源原题 `ai_generated=0`，AI 相似子题以 `parentQuestionId` 关联原题；v0.14.0 起待确认页支持「AI 一键自动确认」（已校验题免 AI 批量确认 + 可选 AI 复核冲突题，结果 `ai_adjudicated` 显示「AI 复核确认」）。 |
-| 错题库 | 不是题目副本，而是由作答证据派生的视图：答错自动进入，答对可恢复为「已攻克」；红色身份主题；支持待攻克/已攻克筛选与错题小测。 |
-| 测验 | 创建：选当前标签范围、**按题型填数量**（单选/多选/判断/填空/数值/简答/计算/论述，各 0–20、合计 1–60）、限时、基础/智能模式、错题优先。基础模式只出可自动判分的客观题；智能模式可用主观题，并按缺少的题型让 AI 生成相似变式补齐；题型不足时会明确提示，不偷偷改题型。支持自动保存草稿、断点继续、服务端截止时间、到点自动交卷；v0.13.0 起支持来源选择（原题 / AI / 混合，默认混合；原题模式禁 AI 补题、严格 quota），冲突/缺答案题不进入新卷、不送 AI，空答不计作答/错题/掌握度（报告带 `unansweredCount`）。 |
+| 错题库 | 不是题目副本，而是由作答证据派生的视图：答错自动进入，答对可恢复为「已攻克」；红色身份主题；支持待攻克/已攻克筛选与错题小测；v0.15.0 起错误定稿自动归类知识点并显示（见「错题知识点（v0.15.0）」）。 |
+| 错题知识点（v0.15.0） | 错误定稿（客观 code、AI 批改、人工改判、练习）自动入队 `question_knowledge_runs`；后台 worker 用 AI `classifyWrongKnowledge` 提炼高置信知识点，节点/别名统一去重（同 space、NFKC），写 `question_nodes`（origin=ai）；高置信 primary 自动建/复用并关联；改判正确不写入并取消队列；`questions.backfillWrongKnowledge` 可回填；Bank/今日/报告/知识树自动可见。 |
+| 测验 | 创建：选当前标签范围、**按题型填数量**（单选/多选/判断/填空/数值/简答/计算/论述，各 0–20、合计 1–60）、限时、基础/智能模式、错题优先。基础模式只出可自动判分的客观题；智能模式可用主观题，并按缺少的题型让 AI 生成相似变式补齐；题型不足时会明确提示，不偷偷改题型。支持自动保存草稿、断点继续、服务端截止时间、到点自动交卷；v0.13.0 起支持来源选择（原题 / AI / 混合，默认混合；原题模式禁 AI 补题、严格 quota），冲突/缺答案题不进入新卷、不送 AI，空答不计作答/错题/掌握度（报告带 `unansweredCount`）；v0.15.0 起逐题支持「详细解析」，并有返回顶部/导航滚动复位修复。 |
+| 详细解析（v0.15.0） | 逐题「详细解析」：AI 生成结构化 `ExplanationDoc`（目标/已知/公式/步骤 what-why-math-result/验证/易错点/最终答案/`answerCheck`/知识点），步骤化、公式 `MathText` 渲染；Quiz 逐题、Bank/错题库详情、Import 预览共用 `ExplanationModal`（加载/错误/重试/重新生成二次确认、答案冲突/不可解警示）；按内容哈希缓存、`force`、并发单飞、失败不缓存；`contradicts`/`needs_review` 不自动入库知识点。 |
 | 知识树 | Canvas 自动布局 + 缩放/平移/适应画面、搜索定位、会话筛选、节点/关系绘制、节点抽屉、附知识点分组、编辑/新增、关联关系、待确认节点确认或移除、掌握度证据链；导入统一跳转导入中心（不再在知识树内嵌分享链接导入）；v0.11.0 起支持节点/关系删除（影响模态、子节点上移、清测验快照引用、保留作答与审计）；v0.13.0 起待确认边可确认/编辑/拒绝/删除，节点范围可清除。 |
 | 掌握度 | 贝叶斯式证据累加：答对/答错、题目难度、提示次数、作答信心、时间衰减；错题未清红色标记；颜色随证据由红→橙→黄绿→绿连续变化；讲解/作答可追溯。 |
 | 今日学习 | 今日主行动、到期知识、薄弱知识、错题、最近测验、关键统计；从「孩子该练什么」直接进入题单；v0.13.0 起修正到期/预填/真实 quizCount/strongest 等口径。 |
@@ -51,7 +53,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源（真实批 `imp_c33da686…` 已补全至 done）；v0.13.0 全模块稳定与测验来源选择；v0.14.0 新增待确认 AI 一键自动确认（真实库执行后仍余 1 个 `ai_conflict` 待人工复核；见「待确认 AI 一键自动确认（v0.14.0）」）。v0.14.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.14.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源（真实批 `imp_c33da686…` 已补全至 done）；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 新增逐题详细解析、错题知识点自动归类，并真实修正 Q5 错误答案/误判（真实库已迁至 v12，见「详细解析、错题知识点与数据修正（v0.15.0）」）。v0.15.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.15.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
 
 ### 关键路径（已启用）
 
@@ -196,6 +198,38 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - 离线：`tsc --noEmit` exit 0；`node --test` **407/407**；build 成功；`check` 45/45；独立后端/测试审查通过，UI 审查无 P0/P1；后端 P1 `includeConflicts` 并发已修并测试；版本/迁移无变化（仍 v11）。
 - 边界：最后 1 道真实冲突仍需人工；AI 裁决可能失败，失败批保留原状；AI 复核不自动 repair JSON（失败需重试）；真实模型质量只在这 28 题上实际跑过，不等于普遍准确率保证。
 
+## 详细解析、错题知识点与数据修正（v0.15.0）
+
+> v0.15.0 真实库已迁至 v12，并在真实库上执行过 Q5 答案修正/改判、详细解析生成与错题知识点归类（**有真实 AI 调用与写入，不是只读**）。操作前本机备份：`/tmp/dslearn-v015-pre-20261227-205928.sqlite`（迁移前）与 `/tmp/dslearn-v015-pre-q5fix-20261227-210541.sqlite`（改 Q5 前）。详见 [docs/verification.md](docs/verification.md)。
+
+### 导航与滚动
+
+- 修复测验/页面切换后顶部导航“消失”的实际原因——滚动位置未复位：`LearnFrame` 在 view / space / activeTag 变化时立即复位 `.dsl-main` 的 `scrollTop=0`；shellbar / mobile-top 仍无条件渲染。**DSH 原生空会话的 `hideChrome` 是宿主行为，本插件未修改 DSH。** 新增 `test/client-navigation-reset.test.mjs`。
+
+### 详细解析（v0.15.0）
+
+- 新增 AI `explainQuestion` → 结构化 `ExplanationDoc`：`goal` / `given` / `formulas` / `steps`（what/why/math/result）/ `verification` / `commonMistakes` / `finalAnswer` / `answerCheck` / `knowledgePoints`；面向基础薄弱、禁跳步、独立推导；`answerCheck` 为 `agrees` / `contradicts`；不可解时 `solvable=false` 带限制说明。提示词强调 JSON 中 LaTeX 反斜杠双写（explain-v2）。
+- `explanations.get` / `explanations.generate`：按内容哈希缓存、`force`、并发单飞、失败不缓存；跨 question / quiz_item / import 共享；目标权限校验；`needs_review` / `contradicts` 不自动入库知识点，缓存命中后补齐。
+- 入口：Quiz 逐题、Bank/错题详情、Import 预览「详细解析」按钮 + 共享 `ExplanationModal`（加载/错误/重试/重新生成二次确认；答案冲突或不可解顶部警示；公式用 `MathText`；移动端/a11y；关闭后不取消生成）。
+- 真实结果：Q1 详细解析 4 steps / 5 formulas / 2 verifications / 5 mistakes、`answerCheck=agrees`、`state=ready`；再次 get/generate `cached=true`、0s、AI job 不增加；Q5 修正后 6 steps / 3 formulas / 3 mistakes、`agrees`/`ready`；前面 2 次失败是缺少 JSON 转义提示所致，保留 failed logs；旧 Q5 的 `contradicts` 缓存文档保留历史哈希，但当前 target 不使用。
+
+### 错题知识点自动归类（v0.15.0）
+
+- v12 数据：`explanation_docs`、`question_knowledge_runs`、`nodes.aliases`、`questions.knowledge_mode`、`question_nodes` 新列（space_id / origin / role / confidence / weight / run_id / created_at）回填；旧数据无损。
+- 错误定稿（客观题 code、AI 批改、人工改判、练习）入队 `question_knowledge_runs`；worker（10s timer + backfill kick，CAS/单飞，stale running 回收，兼容 manual/归档/预算）用 AI `classifyWrongKnowledge` 提炼高置信知识点；统一 ingest 节点/别名去重（同 space，NFKC），写 `question_nodes`（`origin=ai`）；高置信 primary 自动建/复用节点并关联；入队时捕获 `scopeTag`（如「数学」）；改判正确取消 queued/running，worker 返回再复查不写；成功后回填 `quiz_items` 空 knowledge 快照并重建 `quiz_reports`（保留 aiAnalysis）；`questions.backfillWrongKnowledge` 可回填。
+- 实际结果：backfill 4 道错题 → 4 runs applied / 4 nodes / 4 links；Q5 改判自动归类后共 5 错题已归类；真实库 `nodes=10`、`question_nodes=10`（Q1 3 links、Q5 4 links、其余各 1）；节点全部 concept / confirmed / tags ["数学"] / `ai_generated=1`；`explanation_docs=3`（2 ready + 1 needs_review 旧 Q5 contradicts）；详细解析的高置信知识点也会入库（Q1/Q5 多节点），与 auto-classify 单主点不同。
+
+### Q5 数据修正与改判（真实操作）
+
+- 真实 Q5 `q_fe380917…`（lim... = 3/2）原 answer/rubric/answerText=0 错误，且学生填 0 被误判对。经 RPC 修正为 answer/rubric=3/2、`answerText=$\frac{3}{2}$`、`answerSource=manual`；同步该测验 `quiz_items` 快照；`quizzes.regrade` 该题 score 0；当前该测验 `report` = 0/5、correct 0 / wrong 5 / accuracy 0、`status=graded`（旧 `aiAnalysis` 已清空）。
+- AI jobs 总计 122（`question.explain` 3 done / 2 failed、`question.knowledge_classify` 5 done），今日 122/500，running 0。
+
+### 验证与边界
+
+- 离线：`tsc --noEmit` exit 0；`node --test` **445/445**；build 成功；`check` 45/45；新增 `ai-explanation-knowledge`（5）、`client-explanation-modal`（15）、`client-navigation-reset`（5）、`v015-explain-knowledge`（13）及回归。独立审查：provider PASS、migration PASS、UI 3 P1、后端 P1/P2、测试复核 2 中风险均已修。
+- 真实库 v12：142 题 / 1 quiz / 5 attempts / 1 report / 10 nodes / 10 question_nodes / 5 条 applied runs / 3 explanation_docs / 122 ai_jobs。
+- 边界：DSH 原生顶栏 blank 会话 `hideChrome` 仍由 DSH 决定；解析生成失败/修复需额外调用、失败不缓存；旧 Q5 contradict 缓存仅保留历史哈希、当前 target 不用；Q5 旧 hash 解释不是当前展示；旧 `aiAnalysis` 因改判清空需重新分析；错题归类依赖 AI 高置信判断；Q5 修正/改判是真实操作（非只读）。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -217,7 +251,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用且 `dailyAiLimit > 0`（默认 30 次/日）；额度用尽或模型不可用时页面会如实提示，不回退本地文本识别，也不会生成假题目。导入启动与重试在额度为 0 时会被拒绝并显示重置时间；单纯代码判分的客观题仍可正常作答。智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.14.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **407/407** 通过（新增 `test/ai-conflict-review.test.mjs`、`test/client-bank-auto-confirm.test.mjs`、`test/v014-auto-confirm.test.mjs` 及 enrichment 回归）。**v0.14.0 真实自动确认（已写入真实库）**：运行前 28 个 needs_review（14 ai_verified + 14 ai_conflict）；第 1 次自动确认 scanned 28 / confirmed 14 / adjudicated 9 / remaining 5 / failed 5（坏 JSON 批保留旧 draft），第 2 次对剩余 5 重试 adjudicated 4 / remaining 1 / failed 0；最终真实库 142 题：`active` 为 ai_adjudicated 13、ai_verified 41、material 13、manual 3、ai_generated 71；`needs_review` 仅 ai_conflict 1（`q_af5cda52…`，保留 draft）；enrichment partial/retryable（answers total55 filled54 conflicts1 unresolved0）；AI jobs 105（done85/failed20/running0，今日105/500）；真实库 `user_version=11`、integrity ok、quizzes 0 / attempts 0。**v0.13.0 的离线/副本验证**（382/382、v10→v11 迁移、142 题快照副本 fake AI）与 **v0.12.0 真实补全**、**v0.10.0 真实 provider 6/6** 保留为历史；v0.14.0 已安装（`application:"applied"`，version 0.14.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.15.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **445/445** 通过（新增 `test/ai-explanation-knowledge.test.mjs`、`test/client-explanation-modal.test.mjs`、`test/client-navigation-reset.test.mjs`、`test/v015-explain-knowledge.test.mjs` 等）。**v0.15.0 真实运行（有真实 AI 调用与写入，非只读）**：真实库已迁至 v12；142 题 / 1 quiz / 5 attempts / 1 report / 10 nodes / 10 question_nodes / 5 applied knowledge runs / 3 explanation_docs / 122 ai_jobs（今日 122/500）；Q1 详细解析 4 steps / 5 formulas / 5 mistakes / agrees / ready（再次 get cached=true、0s、job 不增），Q5 修正后 6 steps / 3 formulas / 3 mistakes / agrees / ready；Q5 原 answer=0 已修为 3/2（answerSource=manual），quizzes.regrade 后该测验 report 0/5、correctCount 0 / wrongCount 5 / accuracy 0 / status graded（旧 aiAnalysis 清空）；4 道错题 backfill + Q5 改判自动归类共 5 条 applied runs；当前真实库只读：142 题全部 active，原题 answer_source ai_verified 41 / ai_adjudicated 14 / material 12 / manual 4（AI 子题 71 ai_generated）。**v0.14.0 真实自动确认**、**v0.13/v0.12/v0.10 历史**保留；v0.15.0 已安装（`application:"applied"`，version 0.15.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 
