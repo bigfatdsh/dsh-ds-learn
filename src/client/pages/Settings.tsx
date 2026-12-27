@@ -4,7 +4,7 @@ import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
 import { Icon, type IconName } from '../icons.tsx'
 import { Badge, Button, Card, EmptyState, Field, InlineNotice, PageHeader, Segmented, Spinner, cx } from '../ui.tsx'
-import { budgetSummary } from './import-state.ts'
+import { formatEstimatedCost } from './import-state.ts'
 import settingsCss from './settings.css'
 
 const MAX_TAGS = 8
@@ -23,7 +23,6 @@ type RhythmKey = keyof RhythmDraft
 type RhythmErrors = Partial<Record<RhythmKey, string>>
 
 interface AiDraft {
-  dailyAiLimit: string
   backgroundModel: string
 }
 
@@ -139,11 +138,11 @@ function rhythmDirty(draft: RhythmDraft, settings: Settings): boolean {
 }
 
 function aiFrom(settings: Settings): AiDraft {
-  return { dailyAiLimit: String(settings.dailyAiLimit), backgroundModel: settings.backgroundModel }
+  return { backgroundModel: settings.backgroundModel }
 }
 
 function aiDirty(draft: AiDraft, settings: Settings): boolean {
-  return draft.dailyAiLimit.trim() !== String(settings.dailyAiLimit) || draft.backgroundModel !== settings.backgroundModel
+  return draft.backgroundModel !== settings.backgroundModel
 }
 
 function spaceFrom(space: Space): SpaceDraft {
@@ -436,7 +435,7 @@ export function SettingsPage() {
       setBudget(next)
     } catch (error) {
       if (seq !== budgetSeqRef.current) return
-      setBudgetError(errorText(error, '读取今日 AI 预算失败。'))
+      setBudgetError(errorText(error, '读取今日 AI 花费失败。'))
     } finally {
       if (seq === budgetSeqRef.current) setBudgetLoading(false)
     }
@@ -454,31 +453,13 @@ export function SettingsPage() {
 
   const modelOk = llm ? Boolean(llm.available) : aiAvailable
   const modelDetail = llm?.reason?.trim() || ''
-  const aiLimitOff = settings.dailyAiLimit <= 0
-  const budgetExhausted = budget !== null && budget.dailyLimit > 0
-    && (budget.remainingToday <= 0 || budget.usedToday >= budget.dailyLimit)
-  const aiStatusText = aiLimitOff
-    ? '后台 AI 已关闭'
-    : budgetExhausted
-      ? '今日额度已用完'
-      : !modelOk
-        ? '不可用'
-        : budgetLoading
-          ? '额度检测中'
-          : budgetError
-            ? '额度未知'
-            : '可用'
-  const aiReason = aiLimitOff
-    ? '每日后台 AI 调用上限为 0，后台 AI 已关闭。'
-    : budgetExhausted
-      ? `今日后台 AI 调用已达上限（${budget.usedToday}/${budget.dailyLimit} 次），今日额度已用完。`
-      : modelOk
-        ? (modelDetail || '后台模型可用。')
-        : (modelDetail || '未检测到可用的后台模型；请检查 DSH 的模型登录与默认模型设置。')
+  const aiStatusText = modelOk ? '可用' : '不可用'
+  const aiReason = modelOk
+    ? (modelDetail || '后台模型可用。')
+    : (modelDetail || '未检测到可用的后台模型；请检查 DSH 的模型登录与默认模型设置。')
 
   // ── AI automation form ────────────────────────────────────────────────────
   const [aiDraft, setAiDraft] = React.useState<AiDraft>(() => aiFrom(settings))
-  const [aiFieldError, setAiFieldError] = React.useState<string | null>(null)
   const [aiError, setAiError] = React.useState<string | null>(null)
   const [aiSaving, setAiSaving] = React.useState(false)
 
@@ -488,24 +469,17 @@ export function SettingsPage() {
 
   const editAi = (patch: Partial<AiDraft>) => {
     setAiDraft(prev => ({ ...prev, ...patch }))
-    if (aiFieldError) setAiFieldError(null)
     if (aiError) setAiError(null)
   }
 
   const saveAi = async (event?: React.FormEvent) => {
     event?.preventDefault()
     if (aiSaving) return
-    const limit = parseIntStrict(aiDraft.dailyAiLimit)
-    if (limit === null || limit < 0 || limit > 500) {
-      setAiFieldError('请输入 0–500 的整数；0 表示关闭后台 AI。')
-      return
-    }
     const backgroundModel = aiDraft.backgroundModel.trim()
-    setAiFieldError(null)
     setAiError(null)
     setAiSaving(true)
     try {
-      await updateSettings({ dailyAiLimit: limit, backgroundModel })
+      await updateSettings({ backgroundModel })
       await Promise.all([loadAiStatus(), loadBudget()])
       toast('AI 设置已保存。', 'success')
     } catch (error) {
@@ -593,8 +567,8 @@ export function SettingsPage() {
       `动效：${settings.motion}（当前：${reducedMotion ? '减少动效' : '完整动效'}）`,
       `高对比：${settings.highContrast ? '开启' : '关闭'}`,
       `AI 状态：${aiStatusText}`,
-      `后台任务上限：${settings.dailyAiLimit} 次 / 天`,
-      ...(budget ? [`今日 AI 预算：${budgetSummary(budget)}`] : []),
+      `后台模型：${settings.backgroundModel || '跟随默认模型'}`,
+      ...(budget ? [`今日 AI 花费：${formatEstimatedCost(budget.estimatedCost)}（今日调用 ${budget.usedToday} 次）`] : []),
     ]
     try {
       if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
@@ -874,29 +848,13 @@ export function SettingsPage() {
             title="AI 自动化"
             description={(
               <>
-                <p>决定哪些学习环节可以调用后台 AI，以及每天最多调用多少次。</p>
+                <p>决定哪些学习环节可以调用后台 AI；每次调用都会计入今日 AI 调用统计与花费。</p>
                 <p className="dsl-settings-intro-hint">只影响之后的会话与后台任务；交互会话的模型与思考等级在输入栏调整。</p>
               </>
             )}
           >
             <div className="dsl-settings-ai-status">
-              {aiLimitOff ? (
-                <InlineNotice
-                  tone="warn"
-                  icon="alert"
-                  action={<Button size="sm" variant="secondary" icon="refresh" loading={llmLoading || budgetLoading} onClick={recheckAi}>重新检测</Button>}
-                >
-                  后台 AI 已关闭：每日后台 AI 调用上限为 0。手动学习与已有题库仍可使用；AI 导入、补题、批改等会提示不可用。
-                </InlineNotice>
-              ) : budgetExhausted ? (
-                <InlineNotice
-                  tone="warn"
-                  icon="alert"
-                  action={<Button size="sm" variant="secondary" icon="refresh" loading={llmLoading || budgetLoading} onClick={recheckAi}>重新检测</Button>}
-                >
-                  今日 AI 额度已用完：已用 {budget?.usedToday ?? 0}/{budget?.dailyLimit ?? settings.dailyAiLimit}，剩余 0。请等待额度重置或调整每日上限。
-                </InlineNotice>
-              ) : llmError ? (
+              {llmError ? (
                 <InlineNotice
                   tone="error"
                   icon="alert"
@@ -910,7 +868,7 @@ export function SettingsPage() {
                   icon="sparkles"
                   action={<Button size="sm" variant="ghost" icon="refresh" loading={llmLoading || budgetLoading} onClick={recheckAi}>重新检测</Button>}
                 >
-                  后台 AI 模型可用{llm?.models?.length ? `，检测到 ${llm.models.length} 个可选模型` : ''}。每日后台调用受下面的上限约束。
+                  后台 AI 模型可用{llm?.models?.length ? `，检测到 ${llm.models.length} 个可选模型` : ''}。AI 调用会按当前模型价格计入今日花费。
                 </InlineNotice>
               ) : (
                 <InlineNotice
@@ -925,12 +883,19 @@ export function SettingsPage() {
 
             <div className="dsl-settings-ai-budget" aria-live="polite" aria-busy={budgetLoading || undefined}>
               <div className="dsl-settings-ai-budget-text">
-                <div className="dsl-settings-control-label">今日 AI 预算</div>
+                <div className="dsl-settings-control-label">今日 AI 花费</div>
                 {budgetError ? (
                   <div className="dsl-settings-ai-budget-error" role="alert">{budgetError}</div>
+                ) : budget ? (
+                  <>
+                    <div className="dsl-settings-ai-cost-value">{formatEstimatedCost(budget.estimatedCost)}</div>
+                    <div className="dsl-settings-control-desc">
+                      今日调用 {budget.usedToday} 次 · 按当前模型价格估算，实际账单以服务商为准。
+                    </div>
+                  </>
                 ) : (
                   <div className="dsl-settings-control-desc">
-                    {budget ? budgetSummary(budget) : budgetLoading ? '正在读取今日 AI 预算…' : '暂无今日 AI 预算信息。'}
+                    {budgetLoading ? '正在读取今日 AI 花费…' : '暂无今日 AI 花费信息。'}
                   </div>
                 )}
               </div>
@@ -958,42 +923,23 @@ export function SettingsPage() {
             />
 
             <form className="dsl-settings-form dsl-settings-ai-form" noValidate onSubmit={event => void saveAi(event)}>
-              <div className="dsl-settings-fields-2">
-                <Field label="每日后台 AI 调用上限" htmlFor="dsl-settings-ai-limit" hint="0–500 次；0 表示关闭所有后台 AI 调用。" error={aiFieldError}>
-                  <div className="dsl-settings-unit-input">
-                    <input
-                      id="dsl-settings-ai-limit"
-                      className="dsl-input"
-                      type="number"
-                      inputMode="numeric"
-                      min={0}
-                      max={500}
-                      step={1}
-                      value={aiDraft.dailyAiLimit}
-                      disabled={aiSaving}
-                      onChange={event => editAi({ dailyAiLimit: event.target.value })}
-                    />
-                    <span className="dsl-settings-unit">次 / 天</span>
-                  </div>
-                </Field>
-                <Field label="后台模型" htmlFor="dsl-settings-ai-model" hint="可留空，使用当前默认模型；格式为 provider/model 或模型名。只影响后台任务，不改交互会话的模型与思考等级。">
-                  <input
-                    id="dsl-settings-ai-model"
-                    className="dsl-input"
-                    type="text"
-                    value={aiDraft.backgroundModel}
-                    maxLength={120}
-                    placeholder="留空 = 当前默认模型"
-                    autoComplete="off"
-                    spellCheck={false}
-                    disabled={aiSaving}
-                    onChange={event => editAi({ backgroundModel: event.target.value })}
-                  />
-                </Field>
-              </div>
+              <Field label="后台模型" htmlFor="dsl-settings-ai-model" hint="可留空，使用当前默认模型；格式为 provider/model 或模型名。只影响后台任务，不改交互会话的模型与思考等级。">
+                <input
+                  id="dsl-settings-ai-model"
+                  className="dsl-input"
+                  type="text"
+                  value={aiDraft.backgroundModel}
+                  maxLength={120}
+                  placeholder="留空 = 当前默认模型"
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={aiSaving}
+                  onChange={event => editAi({ backgroundModel: event.target.value })}
+                />
+              </Field>
               {aiError ? <InlineNotice tone="error">{aiError}</InlineNotice> : null}
               <div className="dsl-settings-form-actions">
-                <span className="dsl-settings-form-hint">开关改动立即保存；上限与后台模型修改后点击保存。任务执行情况见下方列表。</span>
+                <span className="dsl-settings-form-hint">开关改动立即保存；后台模型修改后点击保存。任务执行情况见下方列表。</span>
                 <Button type="submit" variant="primary" icon="check" loading={aiSaving} disabled={aiSaving}>保存 AI 设置</Button>
               </div>
             </form>
@@ -1007,7 +953,7 @@ export function SettingsPage() {
             description={(
               <>
                 <p>当前学习区的后台 AI 任务记录，按创建时间从新到旧。</p>
-                <p className="dsl-settings-intro-hint">AI 变式、批改与分析任务都会留下记录，并计入每日上限。</p>
+                <p className="dsl-settings-intro-hint">AI 变式、批改与分析任务都会留下记录，并计入今日 AI 调用统计与花费。</p>
               </>
             )}
           >
@@ -1031,7 +977,7 @@ export function SettingsPage() {
                 compact
                 icon="sparkles"
                 title="还没有后台任务"
-                description="AI 变式、批改或分析任务会在这里留下记录，并计入每日上限。"
+                description="AI 变式、批改或分析任务会在这里留下记录，并计入今日 AI 调用统计与花费。"
               />
             ) : null}
             {jobs.length > 0 ? (

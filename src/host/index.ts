@@ -6,6 +6,7 @@ import { LearnService, type WorkspaceBridge } from './service.ts'
 import type { Space } from '../shared/types.ts'
 
 export const name = 'ds-learn'
+export { extractImportSourceText } from './import-source-repair.ts'
 export const inject = ['connection']
 
 function expandHome(p: string): string {

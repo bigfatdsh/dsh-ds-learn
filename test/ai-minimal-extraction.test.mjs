@@ -563,7 +563,7 @@ test('JSON repair is a second budgeted request with its own job, and success ret
   }
 })
 
-test('a failed validation cannot start a repair request after the daily budget is consumed', async () => {
+test('a failed validation still starts a repair request even when dailyAiLimit is consumed', async () => {
   const h = makeHarness(function* () {
     yield* stopStream(JSON.stringify({ title: '短讲义', markdown: '太短' }), { inputTokens: 3, outputTokens: 1 })
   }, { dailyAiLimit: 1 })
@@ -575,12 +575,13 @@ test('a failed validation cannot start a repair request after the daily budget i
       caught = error
     }
     assert.ok(caught instanceof LearnError)
-    assert.equal(caught.code, 'AI_BUDGET_EXCEEDED')
-    assert.equal(h.streamCalls.length, 1)
+    assert.equal(caught.code, 'AI_FAILED')
+    assert.equal(h.streamCalls.length, 2)
     const jobs = readJobs(h.store, h.spaceId)
-    assert.equal(jobs.length, 1, 'the blocked repair must not create another job')
+    assert.equal(jobs.length, 2, 'repair is an independent request and is not capped by dailyAiLimit')
     assert.equal(jobs[0].status, 'failed')
-    assert.equal(caught.details.jobId, jobs[0].id)
+    assert.equal(jobs[1].status, 'failed')
+    assert.equal(caught.details.jobId, jobs[1].id)
   } finally {
     h.cleanup()
   }
@@ -632,5 +633,29 @@ test('questions normalizes linear/plain math and bare LaTeX into renderable Mark
     assert.equal(h.streamCalls.length, 1)
   } finally {
     h.cleanup()
+  }
+})
+
+test('callJson ignores the legacy daily limit at dailyAiLimit=0 and around 454/500 historical job counts', async () => {
+  for (const scenario of [{ limit: 0, preload: 0 }, { limit: 500, preload: 454 }]) {
+    const h = makeHarness(function* () {
+      yield* stopStream(questionJson(), { inputTokens: 10, outputTokens: 5, totalTokens: 15 })
+    }, { dailyAiLimit: scenario.limit })
+    try {
+      for (let i = 0; i < scenario.preload; i++) {
+        const job = h.store.createAiJob({ spaceId: h.spaceId, kind: 'legacy.preload', summary: `preload ${i}` })
+        h.store.updateAiJob(job.id, { status: 'done' })
+      }
+      assert.equal(h.store.countAiJobsToday(), scenario.preload)
+      const res = await h.ai.analyzeImport({
+        spaceId: h.spaceId, sourceName: 'no-limit.txt', sourceKind: 'text', text: '1+1=?',
+        stage: 'questions', batchId: `batch-no-limit-${scenario.limit}`, runId: 'run-no-limit',
+      })
+      assert.equal(res.data.questions.length, 1)
+      assert.equal(h.streamCalls.length, 1)
+      assert.equal(h.store.countAiJobsToday(), scenario.preload + 1)
+    } finally {
+      h.cleanup()
+    }
   }
 })

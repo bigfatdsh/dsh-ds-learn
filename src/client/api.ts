@@ -80,6 +80,7 @@ export const api = {
   backfillWrongKnowledge: (spaceId: string, limit?: number) => (
     rpc('questions.backfillWrongKnowledge', { spaceId, ...(limit ? { limit } : {}) })
   ),
+  repairImportSource: (spaceId: string, batchId: string) => rpc('imports.repairSource', { spaceId, batchId }),
   attempt: (spaceId: string, input: AttemptInput) => rpc('questions.attempt', { spaceId, input }),
   createQuiz: (spaceId: string, config: QuizConfig) => rpc('quizzes.create', { spaceId, config }),
   getQuiz: (spaceId: string, id: string) => rpc('quizzes.get', { spaceId, id }),

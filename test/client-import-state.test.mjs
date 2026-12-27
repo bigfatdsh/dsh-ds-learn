@@ -4,6 +4,7 @@ import {
   budgetGuidance, budgetSummary, canApplyBatchAsyncResult, canNormalConfirm, canPartialConfirm, canRetry,
   chunkFailureLocation, clampSimilarPerQuestion, defaultEnrichmentSimilarPerQuestion,
   enrichmentPresentation, enrichmentProgressSummary, enrichmentScopeSummary, enrichmentTrigger,
+  formatEstimatedCost, importSourceRepairAvailable, importSourceRepairSummary,
   effectiveBatchStatus, filterTombstonedImports, hasActiveBatches, importCountsHistoricalChanged,
   importCountsTotal, importDeleteAction, importDeleteImpactNotes, importDeleteModePlan,
   importDeleteResultNotice, importDisplayCounts, importUndoAction, isEffectivePartial, isEnrichmentActive,
@@ -48,12 +49,16 @@ function preview(overrides = {}) {
 
 function budget(overrides = {}) {
   return {
-    dailyLimit: 30,
     usedToday: 7,
-    remainingToday: 23,
     runningToday: 0,
     failedToday: 0,
     resetAt: new Date(2026, 11, 28, 0, 5).toISOString(),
+    inputTokens: 1000,
+    outputTokens: 500,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 1500,
+    estimatedCost: 0.1234,
     ...overrides,
   }
 }
@@ -62,7 +67,7 @@ test('statusMeta exposes honest partial/blocked labels and the old preview_ready
   assert.equal(statusMeta('partial').attention, true)
   assert.match(statusMeta('partial').label, /部分完成.*需处理/)
   assert.equal(statusMeta('blocked').attention, true)
-  assert.match(statusMeta('blocked').label, /阻断.*需处理/)
+  assert.match(statusMeta('blocked').label, /AI 服务异常.*需处理/)
   assert.equal(statusMeta('preview_ready').attention, false)
 
   const oldFailed = batch({ progress: { totalChunks: 6, analyzedChunks: 1, failedChunks: [1, 2, 3, 4, 5] } })
@@ -177,13 +182,12 @@ test('chunkFailures only and preview coverage failure counts stay consistent', (
   assert.equal(orderedChunkFailures(oldPartial).length, 1)
 })
 
-test('canRetry requires server retryable, a non-active batch, and positive today budget', () => {
+test('canRetry depends on server retryable and batch state, never on today AI spend', () => {
   const retryable = batch({ status: 'partial', retryable: true })
   assert.deepEqual(canRetry(retryable, budget()), { allowed: true, reason: '' })
 
-  const exhausted = canRetry(retryable, budget({ usedToday: 30, remainingToday: 0 }))
-  assert.equal(exhausted.allowed, false)
-  assert.match(exhausted.reason, /额度已用完|等待额度重置/)
+  const highSpend = canRetry(retryable, budget({ usedToday: 300, estimatedCost: 99.5 }))
+  assert.deepEqual(highSpend, { allowed: true, reason: '' })
 
   const disabled = canRetry(batch({ status: 'failed', retryable: false, retryReason: '缺少原文，无法重试' }), budget())
   assert.equal(disabled.allowed, false)
@@ -196,20 +200,55 @@ test('canRetry requires server retryable, a non-active batch, and positive today
   assert.equal(active.allowed, false)
   assert.match(active.reason, /正在进行/)
 
-  assert.equal(canRetry(retryable, null).allowed, false)
-  assert.equal(canRetry(retryable, budget({ dailyLimit: 0, usedToday: 0, remainingToday: 0 })).allowed, false)
+  assert.equal(canRetry(retryable, null).allowed, true)
+  assert.equal(canRetry(retryable).allowed, true)
 })
 
-test('budget summary shows used/limit, remaining and local reset time', () => {
+test('pricing helpers show estimated CNY spend and non-blocking price guidance', () => {
+  assert.equal(formatEstimatedCost(0), '￥0.0000')
+  assert.equal(formatEstimatedCost(0.123456), '￥0.1235')
+  assert.equal(formatEstimatedCost(1), '￥1.00')
+  assert.equal(formatEstimatedCost(12.345), '￥12.35')
+  assert.equal(formatEstimatedCost(Number.NaN), '￥0.0000')
   const info = budget()
   const summary = budgetSummary(info)
-  assert.match(summary, /今日 AI 已用 7\/30，剩余 23/)
-  assert.match(summary, /重置时间 12月28日 00:05/)
-  assert.match(summary, /本地时间/)
-  assert.equal(budgetGuidance(info), '')
-  assert.match(budgetGuidance(budget({ remainingToday: 0, usedToday: 30 })), /额度重置.*去设置/)
-  assert.match(budgetGuidance(budget({ dailyLimit: 0, remainingToday: 0, usedToday: 0 })), /设置中关闭.*去设置/)
-  assert.match(budgetSummary(budget({ dailyLimit: 0, remainingToday: 0, usedToday: 0 })), /今日 AI 已关闭/)
+  assert.equal(summary, '￥0.1234 · 今日调用 7 次')
+  assert.doesNotMatch(summary, /今日 AI 花费/)
+  assert.doesNotMatch(summary, /额度|预算|剩余|上限|重置/)
+  assert.equal(budgetGuidance(info), '按当前模型价格估算，实际账单以服务商为准。')
+  assert.doesNotMatch(budgetGuidance(info), /额度|预算|等待|设置/)
+})
+
+test('source repair is offered for committed/partial batches with missing, conflicting or unanswered items', () => {
+  assert.equal(importSourceRepairAvailable(batch({ status: 'committed' })), false)
+  assert.equal(importSourceRepairAvailable(batch({ status: 'failed', progress: { totalChunks: 1, analyzedChunks: 0, failedChunks: [0], unanswered: 2 } })), false)
+  const missingProgress = batch({ status: 'committed', progress: { totalChunks: 2, analyzedChunks: 2, failedChunks: [], unanswered: 2 } })
+  assert.equal(importSourceRepairAvailable(missingProgress), true)
+  const conflictProgress = batch({ status: 'partial', progress: { totalChunks: 2, analyzedChunks: 2, failedChunks: [], conflicts: 1 } })
+  assert.equal(importSourceRepairAvailable(conflictProgress), true)
+  const enrichmentMissing = batch({
+    status: 'committed',
+    enrichment: { state: 'done', answers: { total: 5, filled: 4, conflicts: 0, unresolved: 1 } },
+  })
+  assert.equal(importSourceRepairAvailable(enrichmentMissing), true)
+  const enrichmentFilled = batch({
+    status: 'committed',
+    progress: { totalChunks: 2, analyzedChunks: 2, failedChunks: [], unanswered: 2 },
+    enrichment: { state: 'done', answers: { total: 5, filled: 5, conflicts: 0, unresolved: 0 } },
+  })
+  assert.equal(importSourceRepairAvailable(enrichmentFilled), false)
+  assert.equal(
+    importSourceRepairAvailable({ ...missingProgress, enrichment: { state: 'queued' } }),
+    false,
+  )
+  assert.equal(
+    importSourceRepairAvailable({ ...missingProgress, enrichment: { state: 'running' } }),
+    false,
+  )
+  assert.equal(
+    importSourceRepairSummary({ matched: 4, updated: 3, skipped: 1, remaining: 2, messages: [] }),
+    '从原文匹配 4 题，修复 3 题，仍缺 2 题',
+  )
 })
 
 test('pagination merge helpers dedupe and preserve server order', () => {
@@ -274,7 +313,7 @@ test('chunk failures are ordered by chunk/page and keep legacy fallback indices'
       blockedChunks: [3],
       chunkFailures: [
         { index: 4, code: 'AI_OUTPUT_TRUNCATED', message: '输出被截断' },
-        { index: 1, code: 'AI_BUDGET_EXCEEDED', message: '额度耗尽' },
+        { index: 1, code: 'AI_BUDGET_EXCEEDED', message: '服务调用受限' },
       ],
     },
   })
@@ -443,13 +482,13 @@ test('delete impact notes follow the actual record-only/content/undone-cleanup p
   assert.match(recordOnly, /仅删除导入记录/)
   assert.match(recordOnly, /保留.*答案出处引用/)
   assert.doesNotMatch(recordOnly, /答案出处引用将被清理/)
-  assert.match(recordOnly, /将隐藏 3 个 AI 任务记录；已用额度不退回/)
+  assert.match(recordOnly, /将隐藏 3 个 AI 任务记录；已产生的 AI 花费不会退回/)
   assert.match(recordOnly, /将同时清理原始导入文件/)
 
   const content = importDeleteImpactNotes(committed, impact, 'content').join('\n')
   assert.match(content, /将同时删除本次导入现存内容/)
   assert.match(content, /4 道题的答案出处引用将被清理/)
-  assert.match(content, /将隐藏 3 个 AI 任务记录；已用额度不退回/)
+  assert.match(content, /将隐藏 3 个 AI 任务记录；已产生的 AI 花费不会退回/)
   assert.match(content, /将同时清理原始导入文件/)
 
   const noFile = importDeleteImpactNotes(committed, deleteImpact({ ...impact, fileExists: false }), 'record').join('\n')
@@ -477,7 +516,7 @@ test('delete impact notes follow the actual record-only/content/undone-cleanup p
     status: 'partial', counts: { questions: 0, nodes: 0, edges: 0, documents: 0 }, aiJobs: 0, fileExists: false,
   }), 'record').join('\n')
   assert.match(partialNotes, /仅删除导入记录/)
-  assert.match(partialNotes, /将隐藏 0 个 AI 任务记录；已用额度不退回/)
+  assert.match(partialNotes, /将隐藏 0 个 AI 任务记录；已产生的 AI 花费不会退回/)
 })
 
 test('delete result notice surfaces warnings, missing file removal and cleared answer references', () => {
@@ -582,7 +621,7 @@ test('enrichment progress handles stats and missing fields with stage explanatio
   )
 })
 
-test('enrichment presentation exposes honest labels, budget restriction and retry detail', () => {
+test('enrichment presentation exposes honest labels, service anomaly and retry detail', () => {
   const running = enrichmentPresentation({ state: 'running', stage: 'answers', message: '正在补全答案' })
   assert.equal(running.label, 'AI 补全中')
   assert.equal(running.active, true)
@@ -603,11 +642,12 @@ test('enrichment presentation exposes honest labels, budget restriction and retr
   const partial = enrichmentPresentation({
     state: 'partial',
     budgetBlocked: true,
-    message: '额度已用完',
+    message: '服务调用失败',
     answers: { total: 4, filled: 2, conflicts: 0, unresolved: 2, error: '部分题未补全' },
   })
-  assert.equal(partial.label, 'AI 补全额度受限')
-  assert.match(partial.detail, /额度受限：额度已用完；部分题未补全/)
+  assert.equal(partial.label, 'AI 补全服务异常')
+  assert.equal(partial.detail, 'AI 补全服务异常，请稍后重试 AI 补全。')
+  assert.doesNotMatch(partial.detail, /额度|预算|服务调用失败|部分题未补全/)
   assert.equal(partial.tone, 'warning')
 
   const failed = enrichmentPresentation({ state: 'failed', error: '模型超时' })
@@ -616,12 +656,12 @@ test('enrichment presentation exposes honest labels, budget restriction and retr
   assert.equal(failed.tone, 'error')
 })
 
-test('enrichment trigger defaults are state-specific and gate active, budget and retry lack', () => {
+test('enrichment trigger defaults are state-specific and gate active, unknown and retry state', () => {
   const committed = batch({
     status: 'committed',
     liveCounts: { questions: 3, nodes: 2, edges: 1, documents: 1 },
   })
-  const available = budget({ remainingToday: 5 })
+  const available = budget({ estimatedCost: 0.05 })
   const noEnrichment = enrichmentTrigger(committed, available)
   assert.equal(noEnrichment.visible, true)
   assert.equal(noEnrichment.allowed, true)
@@ -655,22 +695,20 @@ test('enrichment trigger defaults are state-specific and gate active, budget and
   assert.equal(notRetryable.allowed, false)
   assert.equal(notRetryable.reason, '已停止重试')
 
-  const exhausted = enrichmentTrigger(committed, budget({ dailyLimit: 10, usedToday: 10, remainingToday: 0 }))
-  assert.equal(exhausted.visible, true)
-  assert.equal(exhausted.allowed, false)
-  assert.match(exhausted.reason, /额度已用完/)
+  const highSpend = enrichmentTrigger(committed, budget({ usedToday: 100, estimatedCost: 50 }))
+  assert.equal(highSpend.visible, true)
+  assert.equal(highSpend.allowed, true)
 
-  const blockedWithoutBudgetInfo = enrichmentTrigger(batch({
+  const legacyBlocked = batch({
     status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 },
-    enrichment: { state: 'failed', budgetBlocked: true, message: '额度受限' },
-  }), null)
-  assert.equal(blockedWithoutBudgetInfo.allowed, false)
-  assert.match(blockedWithoutBudgetInfo.reason, /额度受限/)
-  const resetBudget = enrichmentTrigger(batch({
-    status: 'committed', liveCounts: { questions: 3, nodes: 0, edges: 0 },
-    enrichment: { state: 'failed', budgetBlocked: true },
-  }), available)
-  assert.equal(resetBudget.allowed, true)
+    enrichment: { state: 'failed', budgetBlocked: true, message: '旧额度已用完', error: '旧预算错误' },
+  })
+  const legacyPresentation = enrichmentPresentation(legacyBlocked.enrichment)
+  assert.equal(legacyPresentation.label, 'AI 补全服务异常')
+  assert.equal(legacyPresentation.detail, 'AI 补全服务异常，请稍后重试 AI 补全。')
+  assert.doesNotMatch(legacyPresentation.label, /额度|预算/)
+  assert.doesNotMatch(legacyPresentation.detail, /额度|预算|服务调用失败/)
+  assert.equal(enrichmentTrigger(legacyBlocked, null).allowed, true)
 })
 
 test('delete is blocked while enrichment is active and allowed after it settles', () => {
@@ -723,7 +761,7 @@ test('busy and preview loading guard both the visible trigger and submit decisio
     liveCounts: { questions: 3, nodes: 0, edges: 0 },
     enrichment: { state: 'done' },
   })
-  const available = budget({ remainingToday: 5 })
+  const available = budget({ estimatedCost: 0.05 })
   const busy = enrichmentTrigger(committed, available, { busy: true })
   assert.equal(busy.visible, true)
   assert.equal(busy.allowed, false)
@@ -756,7 +794,7 @@ test('unknown enrichment state degrades to neutral, stops polling and blocks tri
   assert.equal(presentation.active, false)
   assert.match(presentation.summary, /状态未知/)
 
-  const trigger = enrichmentTrigger(unknownRecord, budget({ remainingToday: 5 }))
+  const trigger = enrichmentTrigger(unknownRecord, budget({ estimatedCost: 0.05 }))
   assert.equal(trigger.visible, true)
   assert.equal(trigger.allowed, false)
   assert.match(trigger.reason, /状态未知/)

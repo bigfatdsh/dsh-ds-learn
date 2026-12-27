@@ -61,8 +61,8 @@ function classifyExplanationError(error: unknown): ExplanationErrorInfo {
   const make = (category: ExplanationErrorCategory, title: string, fallback: string): ExplanationErrorInfo => ({
     category, title, message: rawMessage || fallback,
   })
-  if (/BUDGET|QUOTA|LIMIT|DISABLED/.test(code) || /额度|预算|上限|已关闭|quota|budget/.test(haystack)) {
-    return make('budget', 'AI 预算受限', '今日 AI 预算/额度不足或后台 AI 已关闭，请调整额度或稍后重试。')
+  if (/BUDGET|QUOTA|LIMIT|DISABLED/.test(code) || /已关闭|quota|budget|limit|too many requests/.test(haystack)) {
+    return make('budget', 'AI 服务受限', '当前 AI 服务不可用或调用受限，请稍后重试。')
   }
   if (/TIMEOUT|TIME_OUT/.test(code) || /超时|timed? ?out|timeout/.test(haystack)) {
     return make('timeout', 'AI 请求超时', 'AI 响应超时，请稍后重试。')
@@ -568,7 +568,7 @@ export function ExplanationModal({ spaceId, target, onClose, subject, questionTy
         footer={confirmRegenerate ? (
           <>
             <span className="dsl-explain-confirm-copy" role="alert">
-              重新生成会再次调用 AI 并消耗每日 AI 额度，当前解析将被替换。确定继续？
+              重新生成会再次调用 AI（产生花费），当前解析将被替换。确定继续？
             </span>
             <Button variant="secondary" onClick={() => setConfirmRegenerate(false)} disabled={busy}>取消</Button>
             <Button

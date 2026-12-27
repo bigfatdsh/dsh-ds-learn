@@ -64,8 +64,8 @@ test('auto-confirm summary and warnings use the returned backend fields', () => 
   )
   assert.equal(autoConfirmSummary({ confirmed: 0, adjudicated: 0, remaining: 0 }), '已自动确认 0 题，AI 裁决解决 0 题，仍待确认 0 题')
   assert.deepEqual(
-    autoConfirmWarnings({ failed: 2, messages: ['冲突题复核额度已用完', '冲突题复核额度已用完', '  ', '部分题目保留待确认', '自动确认完成：扫描 28 道，确认 14 道，复核采纳 3 道，仍待确认 11 道。'] }),
-    ['有 2 题处理失败，可稍后重试。', '冲突题复核额度已用完', '部分题目保留待确认'],
+    autoConfirmWarnings({ failed: 2, messages: ['冲突题复核服务异常', '冲突题复核服务异常', '  ', '部分题目保留待确认', '自动确认完成：扫描 28 道，确认 14 道，复核采纳 3 道，仍待确认 11 道。'] }),
+    ['有 2 题处理失败，可稍后重试。', '冲突题复核服务异常', '部分题目保留待确认'],
   )
   assert.deepEqual(autoConfirmWarnings({ failed: 0, messages: [] }), [])
   assert.deepEqual(autoConfirmWarnings({ failed: 1, messages: [] }), ['有 1 题处理失败，可稍后重试。'])
@@ -113,9 +113,9 @@ test('auto-confirm dialog explains both stages, conflict cost and the default-on
   assert.match(bank, /title="AI 一键自动确认"/)
   assert.match(bank, /只处理当前标签下全部待确认题，不受搜索、科目、题型筛选影响。/)
   assert.match(bank, /已通过 AI 双解校验的题/)
-  assert.match(bank, /直接确认并转正，不再额外调用 AI，也不消耗每日 AI 额度/)
+  assert.match(bank, /直接确认并转正，不再额外调用 AI/)
   assert.match(bank, /冲突题（AI 复核裁决）/)
-  assert.match(bank, /AI 复核会消耗每日 AI 额度；只有高置信且通过校验才会写入答案并自动确认，其余继续保留待确认/)
+  assert.match(bank, /AI 复核会再次调用 AI（产生花费）；只有高置信且通过校验才会写入答案并自动确认，其余继续保留待确认/)
   assert.match(bank, /const \[autoConfirmIncludeConflicts, setAutoConfirmIncludeConflicts\] = React\.useState\(true\)/)
   assert.match(bank, /<strong>同时 AI 复核冲突题<\/strong>/)
   assert.match(bank, /checked=\{autoConfirmIncludeConflicts\}/)

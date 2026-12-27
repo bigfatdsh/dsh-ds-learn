@@ -76,7 +76,8 @@ test('explanation error classifier distinguishes budget, unavailable, timeout, t
     assert.ok(info.title.trim())
     assert.ok(info.message.trim())
   }
-  assert.match(classifyExplanationError({ code: 'AI_BUDGET_EXCEEDED', message: '额度用完' }).title, /预算|额度/)
+  assert.match(classifyExplanationError({ code: 'AI_BUDGET_EXCEEDED', message: '旧任务错误' }).title, /服务受限/)
+  assert.doesNotMatch(classifyExplanationError({ code: 'AI_BUDGET_EXCEEDED', message: '旧任务错误' }).title, /额度|预算/)
   assert.match(classifyExplanationError({ code: 'AI_OUTPUT_TRUNCATED', message: '' }).title, /截断/)
 })
 
@@ -197,7 +198,7 @@ test('structured document uses ordered steps, formula cards, final answer, verif
 test('regenerate requires a second confirmation, passes force, and keeps old content on failure', () => {
   assert.match(modalSource, /const \[confirmRegenerate, setConfirmRegenerate\] = React\.useState\(false\)/)
   assert.match(modalSource, /setConfirmRegenerate\(true\)/)
-  assert.match(modalSource, /重新生成会再次调用 AI 并消耗每日 AI 额度，当前解析将被替换。确定继续？/)
+  assert.match(modalSource, /重新生成会再次调用 AI（产生花费），当前解析将被替换。确定继续？/)
   assert.match(modalSource, /id=\{confirmButtonId\}[\s\S]*?data-autofocus[\s\S]*?>\s*确认重新生成\s*<\/Button>/)
   assert.match(modalSource, /onClick=\{regenerate\}/)
   assert.match(modalSource, /const regenerate = \(\) => \{[\s\S]*?void generateDoc\(true\)/)

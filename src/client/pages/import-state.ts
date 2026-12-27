@@ -1,6 +1,6 @@
 import type {
   AiBudgetInfo, ImportBatch, ImportBatchStatus, ImportChunkFailure, ImportDeleteImpact, ImportDeleteResult,
-  ImportEnrichment, ImportEnrichmentState, ImportPreview,
+  ImportEnrichment, ImportEnrichmentState, ImportPreview, ImportSourceRepairResult,
 } from '../../shared/types.ts'
 
 export type StatusTone = 'neutral' | 'info' | 'warning' | 'error' | 'success' | 'ai'
@@ -20,7 +20,7 @@ export const STATUS_META: Record<ImportBatchStatus, StatusPresentation> = {
   answering: { key: 'answering', label: 'AI 补答校验中', tone: 'ai', icon: 'sparkles', attention: false },
   preview_ready: { key: 'preview_ready', label: '预览 · 待确认', tone: 'warning', icon: 'eye', attention: false },
   partial: { key: 'partial', label: '部分完成 · 需处理', tone: 'warning', icon: 'alert', attention: true },
-  blocked: { key: 'blocked', label: '额度阻断 · 需处理', tone: 'error', icon: 'alert', attention: true },
+  blocked: { key: 'blocked', label: 'AI 服务异常 · 需处理', tone: 'error', icon: 'alert', attention: true },
   paused: { key: 'paused', label: '已暂停', tone: 'warning', icon: 'clock', attention: false },
   cancelled: { key: 'cancelled', label: '已取消', tone: 'neutral', icon: 'close', attention: false },
   preview: { key: 'preview', label: '预览 · 待确认', tone: 'warning', icon: 'eye', attention: false },
@@ -206,19 +206,36 @@ export function formatLocalReset(resetAt: string): string {
   return `${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`
 }
 
-export function budgetSummary(info: AiBudgetInfo): string {
-  const limit = Math.max(0, info.dailyLimit)
-  const used = Math.max(0, info.usedToday)
-  const remaining = Math.max(0, info.remainingToday)
-  const reset = formatLocalReset(info.resetAt)
-  if (limit <= 0) return `今日 AI 已关闭（每日上限 0），剩余 0；重置时间 ${reset}（本地时间）`
-  return `今日 AI 已用 ${used}/${limit}，剩余 ${remaining}；重置时间 ${reset}（本地时间）`
+export function formatEstimatedCost(estimatedCost: number): string {
+  const cost = Number.isFinite(estimatedCost) ? Math.max(0, estimatedCost) : 0
+  return cost < 1 ? `￥${cost.toFixed(4)}` : `￥${cost.toFixed(2)}`
 }
 
-export function budgetGuidance(info: AiBudgetInfo): string {
-  if (info.remainingToday > 0 && info.dailyLimit > 0) return ''
-  if (info.dailyLimit <= 0) return '今日 AI 已在设置中关闭，请去设置调整每日 AI 调用上限。'
-  return '今日 AI 额度已用完，请等待额度重置，或去设置调整每日 AI 调用上限。'
+export function budgetSummary(info: AiBudgetInfo): string {
+  return `${formatEstimatedCost(info.estimatedCost)} · 今日调用 ${safeCount(info.usedToday)} 次`
+}
+
+export function budgetGuidance(_info: AiBudgetInfo): string {
+  return '按当前模型价格估算，实际账单以服务商为准。'
+}
+
+export function importSourceRepairAvailable(batch: ImportBatch): boolean {
+  if (isEnrichmentActive(batch.enrichment)) return false
+  const status = effectiveBatchStatus(batch)
+  if (status !== 'committed' && status !== 'partial') return false
+  const answers = batch.enrichment?.answers
+  if (answers) {
+    const total = safeCount(answers.total)
+    const filled = safeCount(answers.filled)
+    if (safeCount(answers.conflicts) + safeCount(answers.unresolved) > 0) return true
+    if (total > 0) return filled < total
+  }
+  const progress = batch.progress
+  return safeCount(progress?.unanswered) + safeCount(progress?.conflicts) > 0
+}
+
+export function importSourceRepairSummary(result: ImportSourceRepairResult): string {
+  return `从原文匹配 ${safeCount(result.matched)} 题，修复 ${safeCount(result.updated)} 题，仍缺 ${safeCount(result.remaining)} 题`
 }
 
 export interface RetryEligibility {
@@ -226,7 +243,7 @@ export interface RetryEligibility {
   reason: string
 }
 
-export function canRetry(batch: ImportBatch, budget: AiBudgetInfo | null): RetryEligibility {
+export function canRetry(batch: ImportBatch, _budget?: AiBudgetInfo | null): RetryEligibility {
   const effective = effectiveBatchStatus(batch)
   if (isActiveImportStatus(effective)) {
     return { allowed: false, reason: '任务正在进行中，请等待完成或先取消任务。' }
@@ -239,10 +256,6 @@ export function canRetry(batch: ImportBatch, budget: AiBudgetInfo | null): Retry
       allowed: false,
       reason: batch.retryReason?.trim() || '当前没有可重试的失败块，或缺少原始内容；请重新导入。',
     }
-  }
-  if (!budget) return { allowed: false, reason: '今日 AI 额度尚未获取，请刷新额度后再试。' }
-  if (budget.dailyLimit <= 0 || budget.remainingToday <= 0) {
-    return { allowed: false, reason: budgetGuidance(budget) || '今日 AI 额度已用完，请等待额度重置或去设置调整。' }
   }
   return { allowed: true, reason: '' }
 }
@@ -542,7 +555,7 @@ export function importDeleteImpactNotes(
     notes.push('仅删除导入记录；未提交的解析结果不会保留到题库、知识树或知识库。')
     if (plan.residualCount > 0) notes.push(`本批次剩余的 ${plan.residualCount} 项内容将随记录一并清理。`)
   }
-  notes.push(`将隐藏 ${impact.aiJobs} 个 AI 任务记录；已用额度不退回。`)
+  notes.push(`将隐藏 ${impact.aiJobs} 个 AI 任务记录；已产生的 AI 花费不会退回。`)
   if (impact.fileExists) notes.push('将同时清理原始导入文件。')
   return notes
 }
@@ -679,12 +692,21 @@ export function enrichmentPresentation(enrichment?: ImportEnrichment | null): En
       icon = 'check'
     }
   } else if (enrichment.state === 'partial') {
-    label = budgetBlocked ? 'AI 补全额度受限' : 'AI 补全部分完成'
+    label = budgetBlocked ? 'AI 补全服务异常' : 'AI 补全部分完成'
     tone = 'warning'
     icon = 'alert'
   } else if (enrichment.state === 'failed') {
-    label = budgetBlocked ? 'AI 补全额度受限' : 'AI 补全失败'
+    label = budgetBlocked ? 'AI 补全服务异常' : 'AI 补全失败'
     tone = 'error'
+    icon = 'alert'
+  }
+  if (budgetBlocked) {
+    label = 'AI 补全服务异常'
+    if (enrichment.state === 'failed') {
+      tone = 'error'
+    } else if (!active) {
+      tone = 'warning'
+    }
     icon = 'alert'
   }
   const issues: string[] = []
@@ -696,9 +718,10 @@ export function enrichmentPresentation(enrichment?: ImportEnrichment | null): En
     if (text && !issues.includes(text)) issues.push(text)
   }
   let detail = ''
-  if (enrichment.state === 'partial' || enrichment.state === 'failed') {
-    if (budgetBlocked) detail = issues.length > 0 ? `额度受限：${issues.join('；')}` : '额度受限，请等待额度重置后再试 AI 补全。'
-    else detail = issues.join('；') || (enrichment.state === 'partial' ? '部分项目未完成，可重试补齐缺项。' : 'AI 补全失败，可稍后重试。')
+  if (budgetBlocked) {
+    detail = 'AI 补全服务异常，请稍后重试 AI 补全。'
+  } else if (enrichment.state === 'partial' || enrichment.state === 'failed') {
+    detail = issues.join('；') || (enrichment.state === 'partial' ? '部分项目未完成，可重试补齐缺项。' : 'AI 补全失败，可稍后重试。')
   } else if (enrichment.state === 'done') {
     const extras: string[] = []
     if (safeCount(enrichment.answers?.conflicts) > 0) extras.push(`答案冲突 ${safeCount(enrichment.answers?.conflicts)} 题`)
@@ -734,7 +757,7 @@ export interface EnrichmentTriggerGuards {
 
 export function enrichmentTrigger(
   batch: ImportBatch,
-  budget?: AiBudgetInfo | null,
+  _budget?: AiBudgetInfo | null,
   guards: EnrichmentTriggerGuards = {},
 ): EnrichmentTrigger {
   const committed = effectiveBatchStatus(batch) === 'committed'
@@ -763,9 +786,6 @@ export function enrichmentTrigger(
   if (isEnrichmentStateUnknown(enrichment)) {
     return { visible: true, allowed: false, label, confirmLabel, reason: 'AI 补全状态未知，请刷新导入列表后再操作。' }
   }
-  if (budget && (budget.dailyLimit <= 0 || budget.remainingToday <= 0)) {
-    return { visible: true, allowed: false, label, confirmLabel, reason: budgetGuidance(budget) }
-  }
   if ((state === 'partial' || state === 'failed') && enrichment?.retryable === false) {
     return {
       visible: true,
@@ -773,15 +793,6 @@ export function enrichmentTrigger(
       label,
       confirmLabel,
       reason: enrichment.message || enrichment.error || '当前暂不能重试 AI 补全。',
-    }
-  }
-  if (enrichment?.budgetBlocked && !budget) {
-    return {
-      visible: true,
-      allowed: false,
-      label,
-      confirmLabel,
-      reason: enrichment.message || enrichment.error || '额度受限，请等待额度重置后再试 AI 补全。',
     }
   }
   return { visible: true, allowed: true, label, confirmLabel, reason: '' }

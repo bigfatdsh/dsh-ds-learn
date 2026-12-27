@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.16.0 — 2026-12-27
+
+原文修复 + 取消每日 AI 次数上限 + 真实 AI 花费估算：修复 page 窗口截断导致“原文有答案但答案丢了”的导入残题；移除所有每日额度阻断；按模型与北京时间峰谷价估算人民币花费（估算非账单）。
+
+### 根因与原文修复
+
+- 根因：page 窗口切在题目中间（例：第 7 页 q2 只有 A/B，C/D 和答案 C 在下一页开头被丢）；后续 AI 对残题重解产生 missing/conflict；官方原文里答案本来完整。
+- 新增 `src/host/import-source-repair.ts`：自包含 DOCX（zip EOCD / central directory + zlib inflate + document.xml；不依赖 mammoth；修打包 `Dynamic require of url`）、PDF（unpdf）、TXT/MD 文本提取与 source parser；解析题号/单选多选判断/计算简答、A–H 选项、正确答案/参考要点答案/课本要点答案/要点答案、多小问 `(1)(2)…` 拆分；截断标记仅匹配明确页截断文字（避免“截断误差”误伤）。
+- `imports.repairSource` RPC；提交前自动从原文修复 preview；manual 答案不覆盖、完整题不改；恢复题干/选项/答案，置 `material`/`ready`/`active`、清 draft；多小问/主观题有处理；enrichment `answerTargetIds` 持久化、重复 repair 幂等、`answers.total` 保持 54；修复后无缺失时 `state=done` / `retryable=false`。
+- UI：Import 批次新增「从原文修复缺题」按钮（有 missing/conflict 且非 enrichment active；loading/防重复/inline 错误/成功 toast「从原文匹配 X 题，修复 Y 题，仍缺 Z 题」/await 刷新列表+花费+preview，保留选择）；旧 `budgetBlocked` 进度不再显示 `callsUsed`/`budgetLimit` 分数；全局 client 不再显示额度/预算文案；ExplanationModal/Bank 文案改“产生花费 / AI 服务受限”。
+- 真实 repair 多次：首次 matched 69 / updated 39 / skipped 31 / remaining 2；解析增强后 matched 26 / updated 26 / remaining 0；统计修复后 matched 24 / updated 24（true_false options 反复问题）；最终幂等 matched 0 / updated 0 / skipped 0 / remaining 0。最终最新批 241 题全 active：`material` 207 / `ai_verified` 32 / `ai_adjudicated` 1 / `manual` 1；全局 `missing=0` / `ai_conflict=0` / `needs_review=0`；enrichment `done`、answers 54/54/0/0、classification 241、similar created 217 / duplicates 11；历史 7 missing + 2 conflict 已恢复。
+- 例子：`q_2f3e6797` 原只有 A/B → 现 A–D + 答案 C；计算题 `q_d312` 从“题干在本页被截断”恢复为完整“（2）甲公司流动资本…年周转价值总额多少万元？”+ 原文要点答案；名词解释 `q_1e7f…` 用 `课本要点答案` 修复。
+- 边界：纯图片/无文本扫描件不保证 source repair（仍回退既有 AI 路径）。
+
+### 取消每日次数上限
+
+- 移除 `ai.ts` / `service` 全部 `dailyAiLimit` / `remainingToday` / `AI_BUDGET_EXCEEDED` 阻断（callJson、导入分析/补齐、自动确认、解析、知识点 worker 等）；`dailyAiLimit=0` 不再关闭 AI；Settings 不显示/不保存该控件；`budgetBlocked` / `budgetLimit` 仅 legacy 兼容、不再阻断、新状态 false；旧 budgetBlocked 文案改“AI 服务异常”。v0.12/v0.14 历史章节的预算阻断描述为当时行为。
+- 取消的是每日调用次数上限，不是无限免费：真实 AI 调用仍计量并估算花费。
+
+### 真实价格花费（估算）
+
+- 新增 `src/shared/ai-pricing.ts`，口径对齐 `~/.dsh/profiles/desktop/tools/day-cost.js`：价格 元/百万 tokens；flash / v4-flash idle {hit 0.02 / miss 1 / out 4}、peak {0.04 / 2 / 8}；v4-pro idle {0.15 / 4.5 / 13.5}、peak {0.3 / 9 / 27}；北京时间工作日 9–12、14–18 为 peak，周末 idle；miss = input + cacheWrite、hit = cacheRead、out = output，除 1e6；provider 前缀/version 后缀按已知模型最长前缀匹配，未知回退 flash。
+- `AiBudgetInfo` 新字段：`usedToday` / `runningToday` / `failedToday` / `resetAt` / `inputTokens` / `outputTokens` / `cacheReadTokens` / `cacheWriteTokens` / `totalTokens` / `estimatedCost`（无 `dailyLimit` / `remainingToday`）。Settings / Import 显示「今日 AI 花费」人民币估算（<1 四位、≥1 两位，如 ￥1.45）+ 今日调用次数 + “按当前模型价格估算，实际账单以服务商为准”；不再显示 token 花费/额度控件；隐藏 token 仅内部估算。
+- 当前真实 `ai.budget` 快照：`usedToday=456`、`estimatedCost=1.446095`（input 521085 / output 229947 / cacheRead 261120 / cacheWrite 0 / total 1012152；今日历史 runs 456；`resetAt=2026-12-27T16:00:00Z`）。**估算非账单。**
+- 当前真实库：questions 600（312 原题 + 288 AI 子题）、quizzes 3、attempts 14、ai_jobs 456（done 429 / failed 27）、pending 0 / missing 0 / conflict 0；answer_source `material` 219 / `ai_verified` 73 / `ai_adjudicated` 15 / `manual` 5 / `ai_generated` 288；最新批 done 54/54。真实修复写入过数据（非只读）；备份 `/tmp/dslearn-v016-pre-repair-20261227-215616.sqlite`。
+
+### 验证
+
+- 已执行：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **467/467** 通过（0 fail/skip/cancel/todo，约 37.9s）；build 成功；check **45/45**。新增 `test/ai-pricing.test.mjs`（3）、`test/client-import-repair.test.mjs`（4）、`test/import-source-repair-bundle.test.mjs`（2）、`test/import-source-repair.test.mjs`（11）及回归。
+- 独立审查：后端 P1（宽泛“截断”误伤）/ P2（模型版本后缀价格）已修；UI P1（旧限额文案 / 修复与 enrichment 竞态 / 刷新时序 / 预算标题重复）已修；测试复核 PASS（低风险：未加 `dailyAiLimit=0` 的 autoConfirm/explain/import enrich 直测，docx 跨页主测试是 txt fixture；真实修复已验证）。
+- 安装：v0.16.0 已构建并重载插件（`application:"applied"`，version 0.16.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+
+### 已知边界
+
+- 纯图片/无文本扫描件不保证 source repair（仍回退既有 AI 路径）；真实修复已验证但未覆盖所有扫描排版。
+- 价格是估算、实际账单以服务商为准；取消每日次数上限不等于免费；`budgetBlocked`/`budgetLimit` 仅 legacy 兼容字段，不再阻断。
+- v0.15 及更早历史边界保留。
+
 ## 0.15.0 — 2026-12-27
 
 详细解析 + 错题知识点自动归类 + Q5 真实数据修正；修复页面切换后滚动未复位导致的顶部导航“消失”。**真实库已迁至 v12，执行了真实 AI 解析/知识点归类与 Q5 修正/改判（非只读）；离线 445/445。**

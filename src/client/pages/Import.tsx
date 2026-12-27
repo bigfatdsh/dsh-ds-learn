@@ -20,6 +20,7 @@ import {
   enrichmentScopeSummary, enrichmentTrigger,
   filterTombstonedImports, importCountsHistoricalChanged, importCountsTotal, importDeleteAction,
   importDeleteImpactNotes, importDeleteModePlan, importDeleteResultNotice, importDisplayCounts,
+  importSourceRepairAvailable, importSourceRepairSummary,
   importUndoAction, isEnrichmentActive, type ImportDeleteMode, type ImportDeleteResultNotice, mergeFirstPageBatches,
   MAX_EMPTY_IMPORT_PAGES, mergeImportBatches, mergeImportPage, nextBatchMutationVersion,
   orderedChunkFailures, partialCoverageSummary, previewCoverageInfo, shouldContinueImportPaging,
@@ -298,7 +299,7 @@ function PreviewBody({ preview, selection, onChange, batch, onExplainQuestion, e
         </p>
         <p className="dsl-import-preview-tip">
           {blockedOrFailed
-            ? '当前批次未完整完成，不能确认导入。请先按页面提示等待额度重置、重试失败块或重新导入。'
+            ? '当前批次未完整完成，不能确认导入。请先重试失败块或重新导入资料。'
             : noAnalyzedChunks
               ? '当前没有已完成的分析块，不能确认导入。请关闭后重试失败块或重新导入资料。'
               : normalConfirm
@@ -311,7 +312,7 @@ function PreviewBody({ preview, selection, onChange, batch, onExplainQuestion, e
 
       {blockedOrFailed ? (
         <InlineNotice tone="error" icon="alert">
-          <strong>{effectiveStatus === 'blocked' ? '导入被额度或预算阻断：' : '解析失败或未完成：'}</strong>
+          <strong>{effectiveStatus === 'blocked' ? 'AI 服务异常：' : '解析失败或未完成：'}</strong>
           {coverage.known ? `已分析 ${coverage.analyzed}/${coverage.total} 块，未完成 ${coverage.failed} 块。` : ''}
           当前结果不能确认导入；请查看最近导入卡片中的失败原因，并重试或重新导入。
         </InlineNotice>
@@ -601,13 +602,18 @@ function EdgePick({ edge, fromTitle, toTitle, checked, onToggle }: {
   )
 }
 
-function BatchRow({ batch, budget, onUndo, onDelete, onEnrich, onOpenReady, onControl, onOpenSettings, controlAction, busy, previewBusy, previewOpenForBatch }: {
+function BatchRow({
+  batch, budget, onUndo, onDelete, onEnrich, onOpenReady, onControl, onRepairSource,
+  repairingSource, repairSourceError, controlAction, busy, previewBusy, previewOpenForBatch,
+}: {
   batch: ImportBatch; budget: AiBudgetInfo | null; onUndo: (batch: ImportBatch) => void
   onDelete: (batch: ImportBatch) => void
   onEnrich: (batch: ImportBatch) => void
   onOpenReady?: (batch: ImportBatch) => void
   onControl?: (batch: ImportBatch, action: BatchControlAction) => void
-  onOpenSettings: () => void
+  onRepairSource?: (batch: ImportBatch) => void
+  repairingSource?: boolean
+  repairSourceError?: string | null
   controlAction?: BatchControlAction | null
   busy: boolean
   previewBusy: boolean
@@ -650,19 +656,21 @@ function BatchRow({ batch, budget, onUndo, onDelete, onEnrich, onOpenReady, onCo
   const isRunning = isActiveImportStatus(effectiveStatus)
   const isPaused = effectiveStatus === 'paused'
   const retry = canRetry(batch, budget)
-  const budgetAtZero = budget !== null && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)
+  const showRepairSource = onRepairSource !== undefined
+    && !isEnrichmentActive(batch.enrichment)
+    && importSourceRepairAvailable(batch)
   const showRetryButton = onControl !== undefined && (isAttention ? batch.retryable === true : isRunning)
   const summaryText = batch.summary?.trim()
   const error = batch.error?.trim()
   const attentionTitle = isFailed
     ? '需要处理：解析失败'
     : isBlocked
-      ? '需要处理：额度或预算阻断'
+      ? '需要处理：AI 服务异常'
       : '需要处理：部分完成'
   const attentionMessage = isFailed
     ? 'AI 未能完成资料分析，当前没有可确认的导入结果。请查看原因后重试可重试的失败块，或重新导入。'
     : isBlocked
-      ? `AI 调用额度或预算不足，分析尚未完成。${progress?.callsUsed != null && progress?.budgetLimit != null ? `本次已调用 ${progress.callsUsed}/${progress.budgetLimit} 次 AI。` : ''}${totalChunks > 0 ? `已分析 ${analyzedChunks}/${totalChunks} 块。` : ''}`
+      ? `AI 服务调用失败或中止，分析尚未完成。${progress?.callsUsed != null ? `本次已调用 ${progress.callsUsed} 次 AI。` : ''}${totalChunks > 0 ? `已分析 ${analyzedChunks}/${totalChunks} 块。` : ''}`
       : totalChunks > 0
         ? Math.max(0, totalChunks - analyzedChunks) > 0
           ? `已分析 ${analyzedChunks}/${totalChunks} 块，仍有 ${Math.max(0, totalChunks - analyzedChunks)} 块未完成。当前仅保留已完成内容，未完成部分不会自动补全。`
@@ -710,8 +718,8 @@ function BatchRow({ batch, budget, onUndo, onDelete, onEnrich, onOpenReady, onCo
             {failures.length > 0 ? (
               <span className={isAttention ? 'dsl-import-batch-progress-failed' : undefined}>未完成 {failures.length} 块</span>
             ) : null}
-            {progress.budgetBlocked && progress.callsUsed != null && progress.budgetLimit != null ? (
-              <span>本次 AI {progress.callsUsed}/{progress.budgetLimit} 次</span>
+            {progress.budgetBlocked && progress.callsUsed != null ? (
+              <span>本次已调用 {progress.callsUsed} 次 AI</span>
             ) : null}
             {progress.retryCount ? <span>已重试 {progress.retryCount} 次</span> : null}
             {progress.matchedFile ? <span>文件答案区匹配 {progress.matchedFile} 题</span> : null}
@@ -783,16 +791,6 @@ function BatchRow({ batch, budget, onUndo, onDelete, onEnrich, onOpenReady, onCo
         {onOpenReady && (effectiveStatus === 'preview_ready' || effectiveStatus === 'preview' || isAttention) ? (
           <Button variant="secondary" size="sm" icon="eye" disabled={controlling} onClick={() => onOpenReady(batch)}>{isAttention ? '查看结果' : '查看预览'}</Button>
         ) : null}
-        {budgetAtZero && isAttention ? (
-          <Button
-            variant={retry.allowed && showRetryButton ? 'secondary' : 'primary'}
-            size="sm"
-            icon="settings"
-            onClick={onOpenSettings}
-          >
-            去设置
-          </Button>
-        ) : null}
         {showRetryButton ? (
           <Button
             variant={retry.allowed ? 'primary' : 'secondary'}
@@ -804,6 +802,19 @@ function BatchRow({ batch, budget, onUndo, onDelete, onEnrich, onOpenReady, onCo
             onClick={() => onControl?.(batch, 'retry')}
           >
             重试失败块
+          </Button>
+        ) : null}
+        {showRepairSource ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            icon="refresh"
+            loading={repairingSource}
+            disabled={repairingSource || controlling}
+            title={repairingSource ? '正在从原文修复缺题…' : undefined}
+            onClick={() => onRepairSource?.(batch)}
+          >
+            从原文修复缺题
           </Button>
         ) : null}
         {effectiveStatus === 'committed' ? (
@@ -845,6 +856,9 @@ function BatchRow({ batch, budget, onUndo, onDelete, onEnrich, onOpenReady, onCo
         ) : null}
         {(isAttention || isRunning) && !retry.allowed ? (
           <p className="dsl-import-batch-reason">{retry.reason}</p>
+        ) : null}
+        {repairSourceError ? (
+          <p className="dsl-import-batch-reason dsl-import-repair-error" role="alert">{repairSourceError}</p>
         ) : null}
         {deleteBlockReason ? (
           <p className="dsl-import-batch-reason dsl-import-batch-delete-hint">{deleteBlockReason}</p>
@@ -923,6 +937,8 @@ export function ImportPage() {
   const [enrichFocusId, setEnrichFocusId] = React.useState<string | null>(null)
 
   const [lastResult, setLastResult] = React.useState<ImportCommitResult | null>(null)
+  const [repairSourceBusy, setRepairSourceBusy] = React.useState<Record<string, boolean>>({})
+  const [repairSourceErrors, setRepairSourceErrors] = React.useState<Record<string, string>>({})
   const uiMutationBusy = busy !== null || Object.keys(batchControlBusy).length > 0
 
   const fileInputRef = React.useRef<HTMLInputElement>(null)
@@ -941,6 +957,7 @@ export function ImportPage() {
   const deleteImpactSeqRef = React.useRef(0)
   const deletedBatchIdsRef = React.useRef<Set<string>>(new Set())
   const enrichSubmitLockRef = React.useRef<string | null>(null)
+  const repairSourceLocksRef = React.useRef<Set<string>>(new Set())
   const batchesRef = React.useRef<ImportBatch[]>(batches)
   const hasMoreBatchesRef = React.useRef(hasMoreBatches)
   const nextCursorRef = React.useRef<string | undefined>(nextCursor)
@@ -966,6 +983,7 @@ export function ImportPage() {
     deleteImpactSeqRef.current += 1
     deletedBatchIdsRef.current.clear()
     enrichSubmitLockRef.current = null
+    repairSourceLocksRef.current.clear()
     setDragOver(false)
     setEntryError(null)
     setEntryNotice(null)
@@ -979,6 +997,8 @@ export function ImportPage() {
     setPreviewBatch(null)
     setPreviewOpen(false)
     setExplanationRequest(null)
+    setRepairSourceBusy({})
+    setRepairSourceErrors({})
     setSelection(emptySelection())
     setAllowPartialImport(false)
     setCommitError(null)
@@ -1030,7 +1050,7 @@ export function ImportPage() {
     } catch (error) {
       if (seq !== budgetSeqRef.current) return
       setBudget(null)
-      setBudgetError(errorText(error, '读取今日 AI 额度失败，请稍后重试。'))
+      setBudgetError(errorText(error, '读取今日 AI 花费失败，请稍后重试。'))
     } finally {
       if (seq === budgetSeqRef.current) setBudgetLoading(false)
     }
@@ -1117,6 +1137,62 @@ export function ImportPage() {
       }
     }
   }, [activeSpace.id])
+
+  const repairImportSource = async (batch: ImportBatch) => {
+    const batchId = batch.id
+    if (repairSourceLocksRef.current.has(batchId)) return
+    const latestBatch = batchesRef.current.find(item => item.id === batchId) ?? batch
+    if (isEnrichmentActive(latestBatch.enrichment)) return
+    repairSourceLocksRef.current.add(batchId)
+    const requestSpaceId = spaceIdRef.current
+    setRepairSourceBusy(prev => ({ ...prev, [batchId]: true }))
+    setRepairSourceErrors(prev => {
+      if (!(batchId in prev)) return prev
+      const next = { ...prev }
+      delete next[batchId]
+      return next
+    })
+    try {
+      const result = await api.repairImportSource(requestSpaceId, batchId)
+      if (spaceIdRef.current !== requestSpaceId) return
+      toast(importSourceRepairSummary(result), 'success')
+      // Keep the owning lock through list/budget and detail refresh so a
+      // stale row cannot submit a second repair while refresh is in flight.
+      await Promise.all([loadBatches('manual'), loadBudget(true)])
+      if (spaceIdRef.current !== requestSpaceId) return
+      // Refresh the currently held preview/detail without resetting selection
+      // or allowPartial state; the list refresh above updates the batch card.
+      try {
+        const state = await api.getImportJob(requestSpaceId, batchId)
+        if (spaceIdRef.current !== requestSpaceId) return
+        if (previewRef.current?.batchId === batchId && state.preview) {
+          setPreview(state.preview)
+          setPreviewBatch(state.job)
+        }
+        setLastResult(prev => prev && prev.batch.id === batchId ? { ...prev, batch: state.job } : prev)
+      } catch (error) {
+        if (spaceIdRef.current !== requestSpaceId) return
+        const message = errorText(error, '刷新修复后的题目详情失败，请重试。')
+        setRepairSourceErrors(prev => ({ ...prev, [batchId]: message }))
+        toast(message, 'error')
+      }
+    } catch (error) {
+      if (spaceIdRef.current !== requestSpaceId) return
+      const message = errorText(error, '从原文修复缺题失败，请重试。')
+      setRepairSourceErrors(prev => ({ ...prev, [batchId]: message }))
+      toast(message, 'error')
+    } finally {
+      if (spaceIdRef.current === requestSpaceId) {
+        repairSourceLocksRef.current.delete(batchId)
+        setRepairSourceBusy(prev => {
+          if (!(batchId in prev)) return prev
+          const next = { ...prev }
+          delete next[batchId]
+          return next
+        })
+      }
+    }
+  }
 
   const refreshTrackedBatches = async (requestSpaceId: string, seq: number): Promise<void> => {
     const targets = batchesRef.current.filter(isTrackedImportBatch)
@@ -1461,7 +1537,7 @@ export function ImportPage() {
       : state.job.status === 'analyzing' ? 'AI 正在分析资料块…'
       : state.job.status === 'answering' ? 'AI 正在处理导入任务…'
       : state.job.status === 'partial' ? '部分资料块未完成分析'
-      : state.job.status === 'blocked' ? 'AI 额度或预算已阻断本次导入'
+      : state.job.status === 'blocked' ? 'AI 服务异常，本次导入已中止'
       : state.job.status === 'failed' ? '导入任务失败'
       : state.job.status === 'queued' ? '正在排队…' : '正在处理导入任务…'
     setBusyLabel(p?.message || fallback)
@@ -1514,10 +1590,6 @@ export function ImportPage() {
   const startFilePreview = async () => {
     if (busy) return
     setJobState(null)
-    if (budget && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)) {
-      setEntryError(budgetGuidance(budget))
-      return
-    }
     if (!file) {
       setEntryError('请先选择要导入的文件。')
       return
@@ -1560,7 +1632,7 @@ export function ImportPage() {
         return
       }
       if (!finished.preview) {
-        throw new Error(finished.job.error || finished.job.retryReason || (finished.job.status === 'blocked' ? '导入被 AI 额度或预算阻断，没有可查看的预览。' : '导入任务没有返回预览结果。'))
+        throw new Error(finished.job.error || finished.job.retryReason || (finished.job.status === 'blocked' ? 'AI 服务异常，没有可查看的预览。' : '导入任务没有返回预览结果。'))
       }
       openPreviewFrom(finished.preview, finished.job)
     } catch (error) {
@@ -1604,7 +1676,7 @@ export function ImportPage() {
         return
       }
       if (!finished.preview) {
-        throw new Error(finished.job.error || finished.job.retryReason || (finished.job.status === 'blocked' ? '导入被 AI 额度或预算阻断，没有可查看的预览。' : '导入任务没有返回预览结果。'))
+        throw new Error(finished.job.error || finished.job.retryReason || (finished.job.status === 'blocked' ? 'AI 服务异常，没有可查看的预览。' : '导入任务没有返回预览结果。'))
       }
       openPreviewFrom(finished.preview, finished.job)
     } catch (error) {
@@ -1625,10 +1697,6 @@ export function ImportPage() {
 
   const startTextPreview = async () => {
     if (busy) return
-    if (budget && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)) {
-      setEntryError(budgetGuidance(budget))
-      return
-    }
     const value = text.trim()
     if (!value) {
       setEntryError('请先粘贴要解析的题目或笔记。')
@@ -1639,10 +1707,6 @@ export function ImportPage() {
 
   const startLinkPreview = async () => {
     if (busy) return
-    if (budget && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)) {
-      setEntryError(budgetGuidance(budget))
-      return
-    }
     const value = link.trim()
     if (!value) {
       setEntryError('请先输入分享链接。')
@@ -2024,8 +2088,6 @@ export function ImportPage() {
     questionKeys: [] as string[], nodeKeys: [] as string[], edgeKeys: [] as string[],
   }
   const selectedTotal = effectiveSelection.questionKeys.length + effectiveSelection.nodeKeys.length + effectiveSelection.edgeKeys.length
-  const budgetHint = budget ? budgetGuidance(budget) : ''
-  const newImportBlocked = budget !== null && (budget.remainingToday <= 0 || budget.dailyLimit <= 0)
   const liveText = busy
     ? busyLabel
     : preview && previewOpen
@@ -2094,27 +2156,28 @@ export function ImportPage() {
         <div className="dsl-import-sr" role="status" aria-live="polite">{liveText}</div>
 
         <div className="dsl-import-content">
-          <div className={cx('dsl-import-budget', budgetHint && 'is-exhausted')} role="status" aria-live="polite">
+          <div className="dsl-import-budget" role="status" aria-live="polite">
             <div className="dsl-import-budget-main">
               <span className="dsl-import-budget-icon" aria-hidden="true"><Icon name="sparkles" size={16} /></span>
               <div className="dsl-import-budget-copy">
-                <strong>今日 AI 额度</strong>
+                <strong>今日 AI 花费</strong>
                 {budget ? (
-                  <span>{budgetSummary(budget)}</span>
+                  <>
+                    <span>{budgetSummary(budget)}</span>
+                    <span className="dsl-import-budget-note">{budgetGuidance(budget)}</span>
+                  </>
                 ) : budgetError ? (
-                  <span>读取失败：{budgetError}（暂不能重试，请刷新额度）</span>
+                  <span>读取失败：{budgetError}</span>
                 ) : (
-                  <span>{budgetLoading ? '正在读取今日 AI 额度…' : '暂无今日 AI 额度信息'}</span>
+                  <span>{budgetLoading ? '正在读取今日 AI 花费…' : '暂无今日 AI 花费信息'}</span>
                 )}
-                {budgetHint ? <span id="dsl-import-budget-guide" className="dsl-import-budget-hint">{budgetHint}</span> : null}
               </div>
             </div>
-            <div className="dsl-import-budget-actions">
-              {budgetError ? (
+            {budgetError ? (
+              <div className="dsl-import-budget-actions">
                 <Button variant="secondary" size="sm" icon="refresh" loading={budgetLoading} onClick={() => void loadBudget()}>重试查询</Button>
-              ) : null}
-              <Button variant="secondary" size="sm" icon="settings" onClick={() => navigate('settings')}>去设置</Button>
-            </div>
+              </div>
+            ) : null}
           </div>
 
           {deleteNotice ? (
@@ -2290,9 +2353,7 @@ export function ImportPage() {
                           variant="primary"
                           icon="eye"
                           loading={busy === 'file'}
-                          disabled={busy !== null || newImportBlocked}
-                          title={newImportBlocked ? budgetHint : undefined}
-                          aria-describedby={newImportBlocked ? 'dsl-import-budget-guide' : undefined}
+                          disabled={busy !== null}
                           onClick={() => void startFilePreview()}
                         >
                           解析并预览
@@ -2328,9 +2389,7 @@ export function ImportPage() {
                       variant="primary"
                       icon="eye"
                       loading={busy === 'text'}
-                      disabled={busy !== null || !text.trim() || newImportBlocked}
-                      title={newImportBlocked ? budgetHint : undefined}
-                      aria-describedby={newImportBlocked ? 'dsl-import-budget-guide' : undefined}
+                      disabled={busy !== null || !text.trim()}
                       onClick={() => void startTextPreview()}
                     >
                       解析文本
@@ -2369,9 +2428,7 @@ export function ImportPage() {
                         variant="primary"
                         icon="eye"
                         loading={busy === 'link'}
-                        disabled={busy !== null || !link.trim() || newImportBlocked}
-                        title={newImportBlocked ? budgetHint : undefined}
-                        aria-describedby={newImportBlocked ? 'dsl-import-budget-guide' : undefined}
+                        disabled={busy !== null || !link.trim()}
                       >
                         分析分享链接
                       </Button>
@@ -2486,7 +2543,9 @@ export function ImportPage() {
                     onEnrich={requestEnrichImport}
                     onOpenReady={batch => void openReadyBatch(batch)}
                     onControl={(b, action) => void controlBatchFromHistory(b, action)}
-                    onOpenSettings={() => navigate('settings')}
+                    onRepairSource={batch => void repairImportSource(batch)}
+                    repairingSource={Boolean(repairSourceBusy[batch.id])}
+                    repairSourceError={repairSourceErrors[batch.id] ?? null}
                     controlAction={batchControlBusy[batch.id] ?? null}
                     busy={uiMutationBusy}
                     previewBusy={openingPreviewIds.size > 0}
@@ -2818,7 +2877,7 @@ export function ImportPage() {
             <div className="dsl-import-enrich">
               <div className="dsl-import-enrich-scope">
                 <p>{enrichmentScopeSummary(enrichSimilar)}</p>
-                <p>补全在后台运行，会消耗每日 AI 额度并计入后台任务；可在导入列表中查看进度。</p>
+                <p>补全在后台运行，会再次调用 AI（产生花费）并计入后台任务；可在导入列表中查看进度。</p>
               </div>
               {enrichTargetTrigger && !enrichTargetTrigger.allowed ? (
                 <InlineNotice tone="warn" icon="alert">{enrichTargetTrigger.reason}</InlineNotice>

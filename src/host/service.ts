@@ -7,8 +7,8 @@ import type {
   KnowledgeNodeInput, QuestionInput, Quiz, QuizConfig, QuizDraftMeta, QuizResultItem, QuizSubmission, Space, TodayPayload,
   QuestionType, Question, SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeImportResult, KnowledgeSearchHit,
   ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
-  ImportBatch, ImportJobState, ImportJobProgress, ImportAnswerKey, AiBudgetInfo,
-  ImportDeleteImpact, ImportDeleteResult, ImportEnrichment, WrongKnowledgeBackfillResult,
+  ImportBatch, ImportJobState, ImportJobProgress, ImportAnswerKey,
+  ImportDeleteImpact, ImportDeleteResult, ImportEnrichment, WrongKnowledgeBackfillResult, ImportSourceRepairResult,
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod, SessionOrganizeResult } from '../shared/rpc.ts'
 import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
@@ -18,6 +18,10 @@ import { LearnError, LearnStore } from './store.ts'
 import { LearnAI } from './ai.ts'
 import { resolveInputText } from './importer.ts'
 import { chunkSourceText, type TextChunk } from './chunking.ts'
+import {
+  extractImportSourceText, matchSourceQuestion, normalizeSourceStem, parseSourceQuestions,
+  sourceHasAnswer, sourceQuestionType, type ParsedSourceQuestion,
+} from './import-source-repair.ts'
 
 export interface WorkspaceBridge {
   ensure(space: Space): Promise<string | null>
@@ -33,7 +37,7 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.15.0'
+export const APP_VERSION = '0.16.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -80,6 +84,18 @@ interface ResolvedExplanationTarget {
   subject: string
   requiresReview: boolean
   snapshot: ExplanationSnapshot
+}
+interface SourceRepairTarget {
+  content?: string
+  type?: QuestionType
+  options?: Array<{ key: string; text: string }>
+  answer?: any
+  answerText?: string
+  explanation?: string
+  answerSource?: string
+  answerStatus?: string
+  status?: string
+  sourceNumber?: string
 }
 function typeLabel(t: QuestionType): string {
   return ({ single: '单选', multiple: '多选', true_false: '判断', fill: '填空', numeric: '数值', short: '简答', calculation: '计算', essay: '论述' } as Record<QuestionType, string>)[t]
@@ -274,19 +290,20 @@ function normalizeSimilarPerQuestion(value: unknown): number {
   return Math.max(0, Math.min(3, Math.trunc(parsed)))
 }
 
-function isAiBudgetStop(error: unknown): boolean {
-  const err = error as any
-  const code = String(err?.code ?? '')
-  if (code === 'AI_BUDGET_EXCEEDED') return true
-  return /\bAI_BUDGET_EXCEEDED\b/.test(String(err?.message ?? ''))
+function hasExplicitTruncationMarker(content: unknown): boolean {
+  const text = String(content ?? '')
+  return /本页被截断|AI\s*最小提取[^\n]{0,80}截断/.test(text)
+}
+
+function isExplicitlyTruncatedQuestion(content: unknown): boolean {
+  return hasExplicitTruncationMarker(content)
 }
 
 function isAiStopError(error: unknown): boolean {
-  if (isAiBudgetStop(error)) return true
   const err = error as any
   const code = String(err?.code ?? '')
-  if (code === 'AI_DISABLED' || code === 'AI_UNAVAILABLE' || code === 'AI_NO_MODEL') return true
-  return /\b(?:AI_DISABLED|AI_UNAVAILABLE|AI_NO_MODEL)\b/.test(String(err?.message ?? ''))
+  if (code === 'AI_UNAVAILABLE' || code === 'AI_NO_MODEL') return true
+  return /\b(?:AI_UNAVAILABLE|AI_NO_MODEL)\b/.test(String(err?.message ?? ''))
 }
 
 export class LearnService {
@@ -651,11 +668,11 @@ export class LearnService {
         enrichment.updatedAt = syncedAt
         enrichment.finishedAt = syncedAt
         enrichment.stage = 'done'
+        enrichment.budgetBlocked = false
         if (remainingTotal === 0) {
           enrichment.state = 'done'
           enrichment.retryable = false
           enrichment.error = undefined
-          enrichment.budgetBlocked = false
           if (enrichment.classification) enrichment.classification.error = undefined
           if (enrichment.answers) enrichment.answers.error = undefined
           if (enrichment.similar) enrichment.similar.error = undefined
@@ -787,8 +804,6 @@ export class LearnService {
     }
     if (ids.length < count && !originalOnly && full.includeAiVariants !== false && this.store.getSettings().autoVariants) {
       try {
-        const settings = this.store.getSettings()
-        if (settings.dailyAiLimit <= 0) throw new LearnError('AI_DISABLED', '后台 AI 已关闭')
         const nodes = this.store.listNodes(spaceId)
         const titleOf = (id: string) => nodes.find(n => n.id === id)?.title
         seeds = picked.slice(0, 6)
@@ -1321,7 +1336,8 @@ export class LearnService {
     checkpoint?: () => void | Promise<void>
   }): Promise<{ filled: number; conflicts: number; unresolved: number; lastError: string; stopped: boolean }> {
     const candidates = input.questions.filter(q =>
-      (q.answerSource === 'missing' || (!q.answerSource && q.status === 'needs_review')) && Boolean(q.type))
+      (q.answerSource === 'missing' || (!q.answerSource && q.status === 'needs_review')) && Boolean(q.type)
+      && !isExplicitlyTruncatedQuestion(q.content))
     let filled = 0
     let conflicts = 0
     let unresolved = 0
@@ -1358,7 +1374,7 @@ export class LearnService {
         }
         lastError = importErrorMessage(error).slice(0, 240)
         unresolved += batch.length
-        if (/BUDGET|AI_DISABLED|AI_UNAVAILABLE|AI_TIMEOUT/i.test(lastError)) aborted = true
+        if (/AI_UNAVAILABLE|AI_TIMEOUT/i.test(lastError)) aborted = true
         return 'continue'
       }
       const mapA = new Map(passA.data.map(a => [a.id, a]))
@@ -1710,16 +1726,12 @@ export class LearnService {
     }
     const warnings: string[] = [...new Set(chunkWarnings)]
     if (input.failed.length > 0) warnings.push(`有 ${input.failed.length}/${input.totalChunks} 块未完成模型分析（第 ${input.failed.map(i => i + 1).join('、')} 块）；未解析部分没有用本地规则替代，可重试失败块。`)
-    if ((input.blocked?.length ?? 0) > 0) warnings.push(`有 ${input.blocked!.length}/${input.totalChunks} 块因调用额度/预算被阻断、尚未完成模型分析；已成功结果已保留，额度恢复后可重试阻断块。`)
+    if ((input.blocked?.length ?? 0) > 0) warnings.push(`有 ${input.blocked!.length}/${input.totalChunks} 块尚未完成模型分析；已成功结果已保留，可重试未完成块。`)
     if (input.done.length === 0) warnings.push('AI 分析未成功：原文已保留，但尚未生成题目或知识点。')
     const summary = input.done.length > 0
       ? `AI 已分析 ${input.done.length}/${input.totalChunks} 块。${summaries.join(' ').slice(0, 700)}`
       : 'AI 尚未完成解析。'
     return { summary, transcript: transcriptParts.join('\n\n---\n\n').slice(0, 500_000), nodes, edges, questions, answerKeys, coverage: { totalChunks: input.totalChunks, analyzedChunks: input.done.length, failedChunks: input.failed }, warnings }
-  }
-
-  private importBudgetMessage(info: AiBudgetInfo): string {
-    return `今日 AI 调用额度已用完（已使用 ${info.usedToday}/${info.dailyLimit} 次），重置时间：${info.resetAt}。请等待额度重置或调整每日额度。`
   }
 
   private importStatusView(job: ImportBatch): ImportBatch {
@@ -1767,16 +1779,264 @@ export class LearnService {
       return based
     }
     const progressIncomplete = progressTotal > 0 && progressDone < progressTotal
-    if (progressFailed > 0 || progressBlocked > 0 || currentProgress?.budgetBlocked || progressIncomplete || chunkIncomplete) {
+    if (progressFailed > 0 || progressBlocked > 0 || progressIncomplete || chunkIncomplete) {
       const done = rows && rows.length > 0 ? chunkDone : progressDone
       const total = Math.max(chunkTotal, progressTotal)
       return {
         ...based,
         status: 'partial',
-        error: job.error || `旧记录状态校正：题目优先模式仅完成 ${done}/${total} 块（失败 ${progressFailed}、额度阻断 ${progressBlocked}），尚未就绪；已完成结果可查看。`,
+        error: job.error || `旧记录状态校正：题目优先模式仅完成 ${done}/${total} 块（失败 ${progressFailed}、未完成 ${progressBlocked}），尚未就绪；已完成结果可查看。`,
       }
     }
     return based
+  }
+
+  private sourceRepairHasAnswer(question: SourceRepairTarget): boolean {
+    return Boolean(String(question.answerText ?? '').trim()) || answerSpecHasContent(question.answer)
+  }
+
+  private sourceRepairBasicProblem(question: SourceRepairTarget): boolean {
+    return question.answerSource === 'missing' || question.answerSource === 'ai_conflict'
+      || question.answerStatus === 'conflict' || question.status === 'needs_review'
+      || question.answerStatus === 'missing' || !this.sourceRepairHasAnswer(question)
+  }
+
+  private sourceRepairNeeded(question: SourceRepairTarget, source: ParsedSourceQuestion | null): boolean {
+    if (this.sourceRepairBasicProblem(question)) return true
+    if (!source) return false
+    const content = String(question.content ?? '')
+    const normalizedContent = normalizeSourceStem(content)
+    const normalizedSource = normalizeSourceStem(source.stem)
+    const truncated = hasExplicitTruncationMarker(content)
+      || (normalizedContent.length >= 6 && normalizedSource.startsWith(normalizedContent) && normalizedSource.length > normalizedContent.length)
+    const currentOptions = Array.isArray(question.options) ? question.options : []
+    const choiceLike = question.type === 'single' || question.type === 'multiple'
+    const optionsShort = choiceLike && source.options.length > currentOptions.length && source.options.length > 0
+    return truncated || optionsShort
+  }
+
+  private buildSourceRepairPatch(question: SourceRepairTarget, source: ParsedSourceQuestion): Partial<QuestionInput> | null {
+    if (!sourceHasAnswer(source)) return null
+    const fallbackType = (question.type ?? 'short') as QuestionType
+    let type = sourceQuestionType(source, fallbackType)
+    const letters = [...new Set(source.answerLetters.map(letter => String(letter).toUpperCase()).filter(Boolean))]
+    if (type === 'single' && letters.length > 1) type = 'multiple'
+    const baseAnswer: any = question.answer && typeof question.answer === 'object' ? question.answer : {}
+    let answer: any
+    let answerText: string
+    if (type === 'single') {
+      if (letters.length === 0) return null
+      answer = { type, choice: letters[0]!, ...(baseAnswer.rubric ? { rubric: baseAnswer.rubric } : {}) }
+      answerText = source.answerText.trim() || letters.join('')
+    } else if (type === 'multiple') {
+      if (letters.length === 0) return null
+      answer = { type, choice: letters, ...(baseAnswer.rubric ? { rubric: baseAnswer.rubric } : {}) }
+      answerText = source.answerText.trim() || letters.join('')
+    } else if (type === 'true_false') {
+      if (!source.trueFalseChoice) return null
+      answer = { type, choice: source.trueFalseChoice, ...(baseAnswer.rubric ? { rubric: baseAnswer.rubric } : {}) }
+      answerText = source.trueFalseChoice === 'true' ? '对' : '错'
+    } else {
+      const reference = source.answerText.trim()
+      if (!reference) return null
+      answer = { type, reference, ...(baseAnswer.rubric ? { rubric: baseAnswer.rubric } : {}) }
+      answerText = reference
+    }
+    const options = source.options.length > 0
+      ? source.options.map(option => ({ key: String(option.key).toUpperCase(), text: String(option.text).trim() }))
+      : (Array.isArray(question.options) ? question.options : [])
+    const patch: Partial<QuestionInput> = {
+      content: source.stem.trim() || String(question.content ?? ''),
+      type,
+      options,
+      answer,
+      answerText,
+      answerSource: 'material',
+      answerStatus: 'ready',
+      answerConfidence: 1,
+      answerVerifiedAt: nowIso(),
+      answerDraft: '',
+      status: 'active',
+    }
+    if (!String(question.explanation ?? '').trim()) {
+      const explanation = source.explanation.trim()
+        || (['short', 'calculation', 'essay'].includes(type) ? source.answerText.trim() : '')
+      if (explanation) patch.explanation = explanation
+    }
+    return patch
+  }
+
+  private async loadSourceRepairQuestions(spaceId: string, batchId: string): Promise<{
+    sources: ParsedSourceQuestion[]; originalFile: string; message?: string
+  }> {
+    const raw = this.store.db.prepare(
+      'SELECT original_file FROM import_batches WHERE id=? AND space_id=?',
+    ).get(batchId, spaceId) as any
+    if (!raw) throw new LearnError('IMPORT_NOT_FOUND', '导入批次不存在。')
+    const originalFile = String(raw.original_file ?? '').trim()
+    if (!originalFile) return { sources: [], originalFile, message: '该批次没有可读取的原始文档路径。' }
+    const text = await extractImportSourceText(originalFile)
+    if (text === null) return { sources: [], originalFile, message: '无法读取原始文档（文件缺失或格式不支持）。' }
+    const sources = parseSourceQuestions(text).filter(source => source.stem.trim())
+    if (sources.length === 0) return { sources: [], originalFile, message: '原始文档中未识别到带编号的题目。' }
+    return { sources, originalFile }
+  }
+
+  private countSourceRepairProblems(questions: SourceRepairTarget[]): number {
+    return questions.filter(question => this.sourceRepairBasicProblem(question)).length
+  }
+
+  private async repairPreviewQuestionsFromSource(spaceId: string, batchId: string, audit = false): Promise<ImportSourceRepairResult> {
+    const preview = this.getImportPreviewIfReady(spaceId, batchId)
+    if (!preview) {
+      return { matched: 0, updated: 0, skipped: 0, remaining: 0, messages: ['该批次没有可修复的导入预览。'] }
+    }
+    const { sources, originalFile, message } = await this.loadSourceRepairQuestions(spaceId, batchId)
+    let matched = 0
+    let updated = 0
+    let skipped = 0
+    const messages: string[] = []
+    if (message) messages.push(message)
+    const changedIds: string[] = []
+    for (const question of preview.questions as SourceRepairTarget[]) {
+      const source = matchSourceQuestion(question, sources)
+      const needs = this.sourceRepairNeeded(question, source)
+      if (question.answerSource === 'manual') {
+        if (needs) skipped += 1
+        continue
+      }
+      if (!needs) continue
+      if (!source) { skipped += 1; continue }
+      matched += 1
+      const patch = this.buildSourceRepairPatch(question, source)
+      if (!patch) { skipped += 1; continue }
+      Object.assign(question, patch)
+      updated += 1
+      changedIds.push(String((question as any).key ?? ''))
+    }
+    const remaining = this.countSourceRepairProblems(preview.questions as SourceRepairTarget[])
+    if (updated > 0) {
+      this.store.withTransaction(() => {
+        this.store.updateImportJob(spaceId, batchId, { proposal: preview })
+        if (audit) {
+          this.store.recordAudit(spaceId, 'import.source_repair',
+            `从原始文档修复导入预览 ${updated} 道题`, {
+              batchId, originalFile, matched, updated, skipped, remaining, changedIds,
+            }, 'import', batchId)
+        }
+      })
+      messages.push(`从原始文档修复 ${updated} 道题。`)
+    } else if (audit) {
+      this.store.recordAudit(spaceId, 'import.source_repair', '尝试从原始文档修复导入预览', {
+        batchId, originalFile, matched, updated, skipped, remaining, messages,
+      }, 'import', batchId)
+    }
+    return { matched, updated, skipped, remaining, messages }
+  }
+
+  private async repairCommittedQuestionsFromSource(spaceId: string, batchId: string): Promise<ImportSourceRepairResult> {
+    const batch = this.store.getImportBatch(spaceId, batchId)
+    const { sources, originalFile, message } = await this.loadSourceRepairQuestions(spaceId, batchId)
+    const before = this.store.listImportOwnedQuestions(spaceId, batchId).filter(question => question.status !== 'archived')
+    const previousAnswerTotal = batch.enrichment?.answers?.total
+    let matched = 0
+    let updated = 0
+    let skipped = 0
+    const messages: string[] = []
+    if (message) messages.push(message)
+    const changedIds: string[] = []
+    this.store.withTransaction(() => {
+      for (const original of before) {
+        let question: Question
+        try { question = this.store.getQuestion(spaceId, original.id) } catch { skipped += 1; continue }
+        if (question.status === 'archived') continue
+        const source = matchSourceQuestion(question, sources)
+        const needs = this.sourceRepairNeeded(question, source)
+        if (question.answerSource === 'manual') {
+          if (needs) skipped += 1
+          continue
+        }
+        if (!needs) continue
+        if (!source) { skipped += 1; continue }
+        matched += 1
+        if (!sourceHasAnswer(source)) { skipped += 1; continue }
+        const patch = this.buildSourceRepairPatch(question, source)
+        if (!patch) { skipped += 1; continue }
+        try {
+          this.store.updateQuestion(spaceId, question.id, patch)
+          updated += 1
+          changedIds.push(question.id)
+        } catch (error: any) {
+          skipped += 1
+          messages.push(`题目 ${question.id} 修复失败：${String(error?.message ?? error).slice(0, 120)}`)
+        }
+      }
+      if (batch.enrichment) {
+        const afterTargets = this.store.listImportOwnedQuestions(spaceId, batchId).filter(question => question.status !== 'archived')
+        const targetIds = new Set<string>()
+        const storedTargets = new Set(batch.enrichment.answerTargetIds ?? [])
+        for (const question of afterTargets) if (storedTargets.has(question.id)) targetIds.add(question.id)
+        const targetTotal = previousAnswerTotal !== undefined && previousAnswerTotal > 0
+          ? previousAnswerTotal : Math.max(targetIds.size, 1)
+        const addUntilTotal = (question: Question): void => {
+          if (targetIds.size < targetTotal) targetIds.add(question.id)
+        }
+        // These answer states were the original enrichment targets and must always count.
+        for (const question of afterTargets) {
+          if (['missing', 'ai_conflict', 'ai_verified', 'ai_adjudicated'].includes(String(question.answerSource ?? ''))) {
+            targetIds.add(question.id)
+          }
+        }
+        // Previously source-repaired material questions are identified by the verification timestamp
+        // written by this repair path; only add them up to the original answers.total capacity.
+        for (const question of afterTargets) {
+          if (question.answerSource === 'material' && question.answerVerifiedAt) addUntilTotal(question)
+        }
+        for (const question of afterTargets) {
+          if (question.answerSource === 'manual') addUntilTotal(question)
+        }
+        const recomputed = this.recomputeImportEnrichmentStats(spaceId, batchId, batch.enrichment, {
+          ids: targetIds, total: targetTotal,
+        })
+        const next = recomputed.enrichment
+        next.answerTargetIds = [...targetIds]
+        const remainingTotal = recomputed.remainingClassification + recomputed.remainingAnswers + recomputed.remainingSimilar
+        const at = nowIso()
+        next.stage = 'done'
+        next.updatedAt = at
+        next.finishedAt = at
+        next.budgetBlocked = false
+        next.error = undefined
+        if (remainingTotal === 0) {
+          next.state = 'done'
+          next.retryable = false
+          if (next.classification) next.classification.error = undefined
+          if (next.answers) next.answers.error = undefined
+          if (next.similar) next.similar.error = undefined
+          next.message = '原始文档修复后补全项已完成。'
+        } else {
+          next.state = 'partial'
+          next.retryable = true
+          next.message = `原始文档修复后仍有 ${remainingTotal} 项待补全（分类 ${recomputed.remainingClassification}、答案 ${recomputed.remainingAnswers}、冲突 ${next.answers?.conflicts ?? 0}、相似题 ${recomputed.remainingSimilar}）。`
+        }
+        this.store.setImportEnrichment(spaceId, batchId, next)
+      }
+      const after = this.store.listImportOwnedQuestions(spaceId, batchId).filter(question => question.status !== 'archived')
+      const remaining = this.countSourceRepairProblems(after as SourceRepairTarget[])
+      this.store.recordAudit(spaceId, 'import.source_repair',
+        `从原始文档修复导入批次 ${updated} 道题`, {
+          batchId, originalFile, matched, updated, skipped, remaining, changedIds, messages,
+        }, 'import', batchId)
+    })
+    if (updated > 0) messages.push(`从原始文档修复 ${updated} 道题。`)
+    const after = this.store.listImportOwnedQuestions(spaceId, batchId).filter(question => question.status !== 'archived')
+    return { matched, updated, skipped, remaining: this.countSourceRepairProblems(after as SourceRepairTarget[]), messages }
+  }
+
+  private async repairImportSource(spaceId: string, batchId: string): Promise<ImportSourceRepairResult> {
+    const batch = this.store.getImportBatch(spaceId, batchId)
+    if (batch.status === 'committed') return this.repairCommittedQuestionsFromSource(spaceId, batchId)
+    return this.repairPreviewQuestionsFromSource(spaceId, batchId, true)
   }
 
   private importProgressSnapshot(batchId: string, job: ImportBatch, patch: Partial<ImportJobProgress> = {}): ImportJobProgress {
@@ -1794,20 +2054,20 @@ export class LearnService {
       failedChunks: failedRows.map(c => c.index),
       blockedChunks: blockedRows.map(c => c.index),
       chunkFailures: [...failedRows, ...blockedRows].map(c => {
-        const message = String(c.error ?? '').trim() || (c.status === 'blocked' ? '额度阻断，尚未完成模型分析。' : '模型分析失败（无错误信息）。')
+        const message = String(c.error ?? '').trim() || (c.status === 'blocked' ? '尚未完成模型分析。' : '模型分析失败（无错误信息）。')
         const match = message.match(/^([A-Z][A-Z0-9_]+):\s*/)
         return { index: c.index, ...(match ? { code: match[1] } : {}), message }
       }),
       budgetLimit,
       callsUsed: Math.max(this.store.countAiJobsByBatch(batchId), Number(old?.callsUsed) || 0),
       retryCount: Number.isFinite(retryCount) && retryCount >= 0 ? retryCount : 0,
-      budgetBlocked: Boolean(old?.budgetBlocked),
+      budgetBlocked: false,
       ...patch,
     }
   }
 
   private importRetryBlocker(spaceId: string, job: ImportBatch): {
-    code: 'IMPORT_BUSY' | 'IMPORT_NOT_RETRYABLE' | 'AI_BUDGET_EXCEEDED' | 'AI_DISABLED'; message: string
+    code: 'IMPORT_BUSY' | 'IMPORT_NOT_RETRYABLE'; message: string
   } | null {
     if (['committed', 'undone', 'preview'].includes(job.status)) return { code: 'IMPORT_NOT_RETRYABLE', message: '该批次已完成或已撤销，不能重试。' }
     if (job.status === 'paused' || job.paused) return { code: 'IMPORT_NOT_RETRYABLE', message: '任务已暂停，请继续任务。' }
@@ -1838,32 +2098,6 @@ export class LearnService {
     if (textRows.length > 0 && !String(source?.source_text ?? '').trim()) {
       return { code: 'IMPORT_NOT_RETRYABLE', message: '缺少原文，无法继续重试；请重新导入资料。' }
     }
-    const settings = this.store.getSettings()
-    if (settings.dailyAiLimit <= 0) return { code: 'AI_DISABLED', message: 'AI 后台任务已在设置中关闭（每日上限为 0）。' }
-    const budget = this.store.getAiBudgetInfo(settings.dailyAiLimit)
-    if (budget.remainingToday <= 0) return { code: 'AI_BUDGET_EXCEEDED', message: this.importBudgetMessage(budget) }
-    const retryCount = Math.max(0, Math.trunc(Number(job.progress?.retryCount) || 0))
-    const used = Math.max(this.store.countAiJobsByBatch(job.id), Number(job.progress?.callsUsed) || 0)
-    const storedLimit = Number(job.progress?.budgetLimit)
-    const budgetLimit = Number.isFinite(storedLimit) && storedLimit > 0 ? storedLimit : Math.max(3, rows.length * 3)
-    if (used >= budgetLimit) {
-      const strategyNote = retryCount >= 2 && !job.progress?.budgetBlocked
-        ? '，且已用完三档重试策略（16000/24000/32000 tokens）'
-        : ''
-      return {
-        code: 'IMPORT_NOT_RETRYABLE',
-        message: `本批 AI 调用已达上限（已用 ${used}/${budgetLimit} 次）${strategyNote}，不能在同一批次继续重试；请拆分或重新导入资料。`,
-      }
-    }
-    if (retryCount >= 2) {
-      const budgetInterrupted = Boolean(job.progress?.budgetBlocked)
-        && rows.some(c => c.status === 'blocked' || c.status === 'pending')
-      if (budgetInterrupted && used < budgetLimit) return null
-      return {
-        code: 'IMPORT_NOT_RETRYABLE',
-        message: '本批已用完三档重试策略（16000/24000/32000 tokens），不能继续重试；请拆分或重新导入资料。',
-      }
-    }
     return null
   }
 
@@ -1886,10 +2120,6 @@ export class LearnService {
 
   /** Start a background import job: decode → save full source/chunks → 题目优先逐块提取 → preview. */
   private async startImportJob(spaceId: string, p: any): Promise<ImportJobState> {
-    const settings = this.store.getSettings()
-    if (settings.dailyAiLimit <= 0) throw new LearnError('AI_DISABLED', 'AI 后台任务已在设置中关闭（每日上限为 0）。')
-    const budget = this.store.getAiBudgetInfo(settings.dailyAiLimit)
-    if (budget.remainingToday <= 0) throw new LearnError('AI_BUDGET_EXCEEDED', this.importBudgetMessage(budget))
     const batchId = `imp_${randomUUID()}`
     const activeTag = this.store.getActiveTag()
     const tags = [...new Set([...normalizeTags(Array.isArray(p.tags) ? p.tags : []), ...(activeTag ? [activeTag] : [])])]
@@ -2035,7 +2265,7 @@ export class LearnService {
           progress: this.importProgressSnapshot(jobId, current, {
             stage: status === 'partial' ? 'partial' : status === 'blocked' ? 'blocked' : 'analyzing',
             message: status === 'partial' ? '导入任务异常终止，已完成块已保留，可重试未完成块。' : '导入任务失败',
-            budgetBlocked: Boolean(current.progress?.budgetBlocked) || status === 'blocked',
+            budgetBlocked: false,
           }),
         })
       } catch { /* ignore */ }
@@ -2154,26 +2384,8 @@ export class LearnService {
         })
         return this.getImportJob(spaceId, jobId)
       }
-      const budget = this.store.getAiBudgetInfo(this.store.getSettings().dailyAiLimit)
-      if (budget.remainingToday <= 0) {
-        const message = this.importBudgetMessage(budget)
-        this.markPendingChunksBlocked(jobId, message)
-        const fresh = this.store.getImportBatch(spaceId, jobId)
-        const rows = this.store.listImportChunks(jobId)
-        const done = rows.filter(c => c.status === 'done').length
-        this.store.updateImportJob(spaceId, jobId, {
-          status: 'blocked', stage: 'blocked', paused: false,
-          error: `${message} 已完成 ${done}/${rows.length} 块并保留，等待额度恢复后可重试未完成块。`,
-          progress: this.importProgressSnapshot(jobId, fresh, {
-            budgetBlocked: true,
-            stage: 'blocked',
-            message: '今日 AI 调用额度已用完，未完成分块已标记为额度阻断。',
-          }),
-        })
-        return this.getImportJob(spaceId, jobId)
-      }
       if (handle) handle.pauseRequested = false
-      if (job.status === 'blocked' || job.progress?.budgetBlocked) this.store.resetFailedImportChunks(jobId)
+      if (job.status === 'blocked') this.store.resetFailedImportChunks(jobId)
       const fresh = this.store.getImportBatch(spaceId, jobId)
       this.store.updateImportJob(spaceId, jobId, {
         paused: false, error: null, status: 'analyzing', stage: 'analyzing',
@@ -2315,7 +2527,7 @@ export class LearnService {
     // 2) model verification for leftovers (select an existing key only)
     const ask = (this.ai as any).matchAnswerKeys
     if (typeof ask !== 'function') return { matched, warnings, stopped: false }
-    const remaining = input.questions.filter(q => q.answerSource === 'missing')
+    const remaining = input.questions.filter(q => q.answerSource === 'missing' && !isExplicitlyTruncatedQuestion(q.content))
     const availableEntries = entries.filter(({ index }) => !usedKeys.has(index))
     if (remaining.length === 0 || availableEntries.length === 0) return { matched, warnings, stopped: false }
     for (let offset = 0; offset < remaining.length; offset += 30) {
@@ -2385,7 +2597,7 @@ export class LearnService {
     let matched = 0
     const ask = (this.ai as any).matchKnowledgeAnswers
     if (typeof ask !== 'function') return { matched, warnings, stopped: false }
-    const missing = input.questions.filter(q => q.answerSource === 'missing')
+    const missing = input.questions.filter(q => q.answerSource === 'missing' && !isExplicitlyTruncatedQuestion(q.content))
     if (missing.length === 0) return { matched, warnings, stopped: false }
     const corpus = this.store.knowledgeChunks(input.spaceId, '').flatMap(({ doc, chunks }) => chunks.map(c => ({
       docId: doc.id, docTitle: doc.title, ordinal: c.ordinal,
@@ -2463,12 +2675,7 @@ export class LearnService {
     const totalChunks = chunkRows0.length
     const textByChunk = new Map(chunkRows0.map(c => [c.index, sourceText.slice(c.start, c.end)]))
     const retryCount = Number(job.progress?.retryCount ?? 0) || 0
-    const storedLimit = Number(job.progress?.budgetLimit)
-    const budgetLimit = Number.isFinite(storedLimit) && storedLimit > 0 ? storedLimit : Math.max(3, totalChunks * 3)
-    const settings = this.store.getSettings()
     const maxTokens = retryCount <= 0 ? 16000 : retryCount === 1 ? 24000 : 32000
-    let budgetBlocked = Boolean(job.progress?.budgetBlocked)
-    let budgetMessage = ''
     let callsObserved = Math.max(this.store.countAiJobsByBatch(batchId), Number(job.progress?.callsUsed) || 0)
     const currentCallsUsed = (): number => Math.max(this.store.countAiJobsByBatch(batchId), callsObserved)
 
@@ -2482,7 +2689,7 @@ export class LearnService {
       const done = rows.filter(c => c.status === 'done').length
       if (rows.length > 0 && done === rows.length) return 'preview_ready'
       if (done > 0) return 'partial'
-      if (rows.some(c => c.status === 'blocked') || budgetBlocked) return 'blocked'
+      if (rows.some(c => c.status === 'blocked')) return 'blocked'
       return 'failed'
     }
     const saveSnapshot = (
@@ -2509,7 +2716,7 @@ export class LearnService {
       const baselineWarnings = (initialPreview.warnings ?? []).filter(warning => !isTransientImportWarning(warning))
       const warnings = [...new Set([...baselineWarnings, ...merged.warnings])]
       if (done.length < rows.length) {
-        warnings.push(`题目优先模式仅完成 ${done.length}/${rows.length} 块（失败 ${failed.length}、额度阻断 ${blocked.length}、待处理 ${pending}）；已完成结果已保留，可重试未完成块。`)
+        warnings.push(`题目优先模式仅完成 ${done.length}/${rows.length} 块（失败 ${failed.length}、未完成 ${blocked.length}、待处理 ${pending}）；已完成结果已保留，可重试未完成块。`)
       }
       if (done.length > 0 && merged.questions.length === 0) {
         warnings.push(`已完成 ${done.length}/${rows.length} 块的题目优先分析，但提取到 0 道题${transcript ? '' : '；将保存逐块无题说明索引（非全文转写）'}，不代表资料没有内容。`)
@@ -2537,13 +2744,13 @@ export class LearnService {
       const progressStage: ImportJobProgress['stage'] = status === 'preview_ready' ? 'ready' : status === 'partial' ? 'partial' : status === 'blocked' ? 'blocked' : 'analyzing'
       this.store.updateImportJob(spaceId, batchId, {
         status, stage, paused: status === 'paused', error, proposal: preview, summary,
-        progress: this.importProgressSnapshot(batchId, job, { stage: progressStage, message, budgetBlocked, callsUsed: currentCallsUsed() }),
+        progress: this.importProgressSnapshot(batchId, job, { stage: progressStage, message, budgetBlocked: false, callsUsed: currentCallsUsed() }),
       })
       return preview
     }
     const saveProgress = (message: string): void => {
       this.store.updateImportJob(spaceId, batchId, {
-        progress: this.importProgressSnapshot(batchId, job, { stage: 'analyzing', message, budgetBlocked, callsUsed: currentCallsUsed() }),
+        progress: this.importProgressSnapshot(batchId, job, { stage: 'analyzing', message, budgetBlocked: false, callsUsed: currentCallsUsed() }),
       })
     }
     const stopCheck = (): boolean => {
@@ -2563,21 +2770,6 @@ export class LearnService {
       }
       return false
     }
-    const finishBudgetBlocked = (message: string): void => {
-      budgetBlocked = true
-      budgetMessage = message
-      this.markPendingChunksBlocked(batchId, message)
-      const rows = this.store.listImportChunks(batchId)
-      const outcome = deriveOutcome(rows)
-      const done = rows.filter(c => c.status === 'done').length
-      const failure = outcome === 'blocked'
-        ? message
-        : `${message} 仅完成 ${done}/${rows.length} 块，尚未就绪；已完成结果已保留，可重试未完成块。`
-      saveSnapshot(rows, outcome, outcome, failure, outcome === 'blocked'
-        ? '额度受限，尚未完成任何分块；额度恢复后可重试未完成块。'
-        : '额度受限，部分块未完成；已完成结果已保留。')
-    }
-
     if (totalChunks === 0) {
       saveSnapshot(chunkRows0, 'failed', 'failed', '没有可分析的分块，无法继续导入。', '题目优先提取失败：没有分块。')
       return
@@ -2590,29 +2782,15 @@ export class LearnService {
       status: 'analyzing', stage: 'analyzing', paused: false, error: null,
       progress: this.importProgressSnapshot(batchId, job, {
         stage: 'analyzing', message: retryCount > 0 ? '题目优先重试：仅提取未完成分块，并提高输出上限。' : '题目优先模式：逐块提取题目与资料已有答案…',
-        budgetBlocked, callsUsed: currentCallsUsed(),
+        budgetBlocked: false, callsUsed: currentCallsUsed(),
       }),
     })
     if (stopCheck()) return
-    const firstBudget = this.store.getAiBudgetInfo(settings.dailyAiLimit)
-    if (firstBudget.remainingToday <= 0) { finishBudgetBlocked(this.importBudgetMessage(firstBudget)); return }
-    const firstUsed = currentCallsUsed()
-    if (firstUsed >= budgetLimit) {
-      finishBudgetBlocked(`本批 AI 调用已达上限（已用 ${firstUsed}/${budgetLimit} 次），未完成分块已标记为额度阻断。`)
-      return
-    }
 
     for (const chunkRow of chunkRows0) {
       if (stopCheck()) return
       const fresh = this.store.listImportChunks(batchId).find(c => c.index === chunkRow.index)
       if (!fresh || fresh.status === 'done') continue
-      const usedBefore = currentCallsUsed()
-      if (usedBefore >= budgetLimit) {
-        finishBudgetBlocked(`本批 AI 调用已达上限（已用 ${usedBefore}/${budgetLimit} 次），未完成分块已标记为额度阻断。`)
-        return
-      }
-      const remaining = this.store.getAiBudgetInfo(settings.dailyAiLimit)
-      if (remaining.remainingToday <= 0) { finishBudgetBlocked(this.importBudgetMessage(remaining)); return }
       const pageChunk = pageMode || fresh.kind === 'pages'
       try {
         let pages: Array<{ data: Buffer; mediaType: string; name: string; pageNumber: number }> | undefined
@@ -2647,13 +2825,6 @@ export class LearnService {
         this.store.updateImportChunk(batchId, fresh.index, { status: 'done', analysis: JSON.stringify(data), error: null })
         saveProgress(`题目优先模式：已完成 ${fresh.index + 1}/${totalChunks} 块。`)
       } catch (error: any) {
-        const currentBudget = this.store.getAiBudgetInfo(settings.dailyAiLimit)
-        if (String(error?.code ?? '') === 'AI_BUDGET_EXCEEDED' || currentBudget.remainingToday <= 0) {
-          const message = currentBudget.remainingToday <= 0 ? this.importBudgetMessage(currentBudget) : importErrorMessage(error)
-          this.store.updateImportChunk(batchId, fresh.index, { status: 'blocked', error: message })
-          finishBudgetBlocked(message)
-          return
-        }
         this.store.updateImportChunk(batchId, fresh.index, { status: 'failed', analysis: null, error: importErrorMessage(error) })
         saveProgress(`题目优先模式：第 ${fresh.index + 1}/${totalChunks} 块未完成，继续处理其他分块。`)
       }
@@ -2669,11 +2840,11 @@ export class LearnService {
     let error: string | null = null
     let message = '题目优先模式完成，可预览确认。'
     if (outcome === 'partial') {
-      error = `${budgetBlocked ? '额度受限：' : ''}题目优先模式仅完成 ${done}/${rows.length} 块（失败 ${failedRows.length}、额度阻断 ${blocked}、待处理 ${pending}），尚未就绪；已完成结果已保留，可重试未完成块。`
+      error = `题目优先模式仅完成 ${done}/${rows.length} 块（失败 ${failedRows.length}、未完成 ${blocked}、待处理 ${pending}），尚未就绪；已完成结果已保留，可重试未完成块。`
       message = '题目优先模式部分完成，未完成块可重试。'
     } else if (outcome === 'blocked') {
-      error = budgetMessage || `题目优先模式 0/${rows.length} 块成功（额度阻断 ${blocked}、失败 ${failedRows.length}）；额度恢复后可重试未完成块。`
-      message = '额度受限，未完成模型分析。'
+      error = `题目优先模式 0/${rows.length} 块成功（未完成 ${blocked}、失败 ${failedRows.length}）；可重试未完成块。`
+      message = '未完成模型分析，可重试。'
     } else if (outcome === 'failed') {
       const firstError = String(failedRows[0]?.error ?? '').slice(0, 240)
       error = `题目优先模式 0/${rows.length} 块成功（失败 ${failedRows.length} 块）${firstError ? `；首个错误：${firstError}` : ''}。资料原文/页面已保留，可重试。`
@@ -3047,9 +3218,16 @@ export class LearnService {
     return doc
   }
 
-  private commitImportJob(
+  private async commitImportJob(
     spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }, allowPartial = false,
-  ): ImportCommitResult {
+  ): Promise<ImportCommitResult> {
+    try {
+      await this.repairPreviewQuestionsFromSource(spaceId, batchId, true)
+    } catch (error: any) {
+      this.noteAiWarning(spaceId, 'import.source_repair', `提交前原始文档修复失败，继续使用当前预览：${importErrorMessage(error).slice(0, 160)}`, {
+        batchId,
+      }, 'import', batchId)
+    }
     const job = this.store.getImportBatch(spaceId, batchId)
     const preview = this.getImportPreviewIfReady(spaceId, batchId)
     if (preview) {
@@ -3115,7 +3293,7 @@ export class LearnService {
     if (originals.length === 0 && !batch.enrichment) return batch
     const previous = batch.enrichment
     const existingSimilar = this.store.countSimilarChildren(spaceId, originals.map(q => q.id))
-    const missingAnswers = originals.filter(q => q.answerSource === 'missing')
+    const missingAnswers = originals.filter(q => q.answerSource === 'missing' && !isExplicitlyTruncatedQuestion(q.content))
     const classificationCandidates = originals.filter(q => !String(q.subject ?? '').trim() || !String(q.explanation ?? '').trim()).length
     let requestedSimilar = 0
     for (const q of originals) requestedSimilar += Math.max(0, per - (Number(existingSimilar.get(q.id)) || 0))
@@ -3238,7 +3416,10 @@ export class LearnService {
     return this.store.getImportBatch(spaceId, batchId)
   }
 
-  private recomputeImportEnrichmentStats(spaceId: string, batchId: string, state: ImportEnrichment): {
+  private recomputeImportEnrichmentStats(
+    spaceId: string, batchId: string, state: ImportEnrichment,
+    answerTarget?: { ids: Set<string>; total?: number },
+  ): {
     enrichment: ImportEnrichment
     remainingClassification: number
     remainingAnswers: number
@@ -3256,12 +3437,42 @@ export class LearnService {
       skipped: 0,
     }
     if (classification.failed === 0) classification.error = undefined
-    const filled = fresh.filter(q => q.answerSource === 'ai_verified' || q.answerSource === 'ai_adjudicated').length
-    const conflicts = fresh.filter(q => q.answerSource === 'ai_conflict').length
-    const unresolved = fresh.filter(q => q.answerSource === 'missing').length
+    let filled: number
+    let conflicts: number
+    let unresolved: number
+    let answerTotal: number
+    if (answerTarget) {
+      const targeted = fresh.filter(q => answerTarget.ids.has(q.id))
+      const batchAllAnswered = fresh.length > 0 && fresh.every(q =>
+        q.status === 'active'
+        && q.answerSource !== 'missing' && q.answerSource !== 'ai_conflict'
+        && q.answerStatus !== 'conflict' && this.sourceRepairHasAnswer(q))
+      const requestedTotal = Math.max(0, Math.trunc(Number(answerTarget.total) || 0))
+      answerTotal = requestedTotal || targeted.length
+      if (batchAllAnswered) {
+        filled = answerTotal
+        conflicts = 0
+        unresolved = 0
+      } else {
+        const targetFilled = targeted.filter(q => ['material', 'manual', 'ai_verified', 'ai_adjudicated'].includes(String(q.answerSource ?? ''))).length
+        filled = Math.min(targetFilled, answerTotal)
+        conflicts = Math.min(targeted.filter(q => q.answerSource === 'ai_conflict').length, Math.max(0, answerTotal - filled))
+        unresolved = Math.min(targeted.filter(q => q.answerSource === 'missing').length, Math.max(0, answerTotal - filled - conflicts))
+      }
+    } else {
+      const aiFilled = fresh.filter(q => q.answerSource === 'ai_verified' || q.answerSource === 'ai_adjudicated').length
+      conflicts = fresh.filter(q => q.answerSource === 'ai_conflict').length
+      unresolved = fresh.filter(q => q.answerSource === 'missing' && !isExplicitlyTruncatedQuestion(q.content)).length
+      const previousTotal = Math.max(0, Math.trunc(Number(state.answers?.total) || 0))
+      const baseTotal = aiFilled + conflicts + unresolved
+      const materialFilled = fresh.filter(q => q.answerSource === 'material').length
+      const materialAdded = Math.min(materialFilled, Math.max(0, previousTotal - baseTotal))
+      answerTotal = baseTotal + materialAdded
+      filled = aiFilled + materialAdded
+    }
     const answers = {
       ...(state.answers ?? { total: 0, filled: 0, conflicts: 0, unresolved: 0 }),
-      total: filled + conflicts + unresolved,
+      total: answerTotal,
       filled,
       conflicts,
       unresolved,
@@ -3286,7 +3497,7 @@ export class LearnService {
       failed: Math.max(0, requested - created - duplicates),
     }
     return {
-      enrichment: { ...state, classification, answers, similar },
+      enrichment: { ...state, budgetBlocked: false, classification, answers, similar },
       remainingClassification: classification.failed,
       remainingAnswers: unresolved,
       remainingSimilar,
@@ -3365,7 +3576,6 @@ export class LearnService {
         const message = importErrorMessage(error).slice(0, 240)
         if (!bucket.error) bucket.error = message
         if (!state!.error) state!.error = message
-        if (isAiBudgetStop(error)) state!.budgetBlocked = true
         if (isAiStopError(error)) stopped = true
       }
       persist()
@@ -3373,7 +3583,7 @@ export class LearnService {
       let originals = this.store.listImportOwnedQuestions(spaceId, batchId).filter(q => q.status !== 'archived')
       const classificationCandidates = originals.filter(q => !String(q.subject ?? '').trim() || !String(q.explanation ?? '').trim())
       for (let offset = 0; offset < classificationCandidates.length; offset += 10) {
-        if (state.budgetBlocked || stopped) break
+        if (stopped) break
         const batchQuestions = classificationCandidates.slice(offset, offset + 10)
         const items = batchQuestions.map(q => ({
           id: q.id, content: q.content, type: q.type, options: q.options,
@@ -3441,20 +3651,20 @@ export class LearnService {
       state.classification!.skipped = Math.max(0, state.classification!.total - state.classification!.updated - state.classification!.failed)
       persist()
 
-      if (!state.budgetBlocked && !stopped) {
+      if (!stopped) {
         state.stage = 'answers'
         persist()
         originals = this.store.listImportOwnedQuestions(spaceId, batchId).filter(q => q.status !== 'archived')
-        const answerCandidates = originals.filter(q => q.answerSource === 'missing')
+        const answerCandidates = originals.filter(q => q.answerSource === 'missing' && !isExplicitlyTruncatedQuestion(q.content))
         state.answers!.total = answerCandidates.length
         await this.runImportEnrichmentAnswerBatches({
           spaceId, batchId, sourceName, answerContext, pageMode, readChunkPages, state: state!,
           candidates: answerCandidates, candidateSource: 'missing', addCalls, recordError, persist,
-          isStopped: () => state!.budgetBlocked || stopped,
+          isStopped: () => stopped,
         })
       }
 
-      if (!state.budgetBlocked && !stopped) {
+      if (!stopped) {
         state.stage = 'similar'
         persist()
         originals = this.store.listImportOwnedQuestions(spaceId, batchId).filter(q => q.status !== 'archived')
@@ -3467,7 +3677,7 @@ export class LearnService {
         }
         const seedCandidates = originals.filter(q => needs.has(q.id))
         for (let offset = 0; offset < seedCandidates.length; offset += 4) {
-          if (state.budgetBlocked || stopped) break
+          if (stopped) break
           const seeds = seedCandidates.slice(offset, offset + 4)
           const batchNeeds = new Map(seeds.map(seed => [seed.id, needs.get(seed.id) ?? 0]))
           const seedSnapshots = new Map(seeds.map(seed => [seed.id, seed]))
@@ -3525,7 +3735,7 @@ export class LearnService {
       const remainingClassification = recomputed.remainingClassification
       const remainingAnswers = recomputed.remainingAnswers
       const remainingSimilar = recomputed.remainingSimilar
-      const hasBlockingIssue = Boolean(state.budgetBlocked) || stopped
+      const hasBlockingIssue = stopped
       const needsRetry = (remainingClassification + remainingAnswers + remainingSimilar) > 0
       const finishedAt = nowIso()
       const finalState = hasBlockingIssue || needsRetry ? 'partial' : 'done'
@@ -3599,7 +3809,6 @@ export class LearnService {
         const message = importErrorMessage(error).slice(0, 240)
         if (!bucket.error) bucket.error = message
         if (!state!.error) state!.error = message
-        if (isAiBudgetStop(error)) state!.budgetBlocked = true
         if (isAiStopError(error)) stopped = true
       }
       persist()
@@ -3609,13 +3818,13 @@ export class LearnService {
       await this.runImportEnrichmentAnswerBatches({
         spaceId, batchId, sourceName, answerContext, pageMode, readChunkPages, state: state!,
         candidates, candidateSource: 'ai_conflict', addCalls, recordError, persist,
-        isStopped: () => state!.budgetBlocked || stopped,
+        isStopped: () => stopped,
       })
       const recomputed = this.recomputeImportEnrichmentStats(spaceId, batchId, state!)
       state = recomputed.enrichment
       const fresh = this.store.listImportOwnedQuestions(spaceId, batchId).filter(q => q.status !== 'archived')
       const remainingTargets = fresh.filter(q => targetSet.has(q.id) && q.answerSource === 'ai_conflict').length
-      const hasBlockingIssue = Boolean(state.budgetBlocked) || stopped
+      const hasBlockingIssue = stopped
       const hasError = Boolean(state.error)
       const needsRetry = recomputed.remainingClassification + recomputed.remainingAnswers + recomputed.remainingSimilar > 0
         || remainingTargets > 0 || hasBlockingIssue || hasError
@@ -3639,7 +3848,7 @@ export class LearnService {
           {
             batchId, questionIds: targetIds, state: state.state,
             resolved: Math.max(0, targetIds.length - remainingTargets), remainingTargets,
-            budgetBlocked: Boolean(state.budgetBlocked), callsUsed: state.callsUsed ?? 0,
+            budgetBlocked: false, callsUsed: state.callsUsed ?? 0,
           },
           'import', batchId,
         )
@@ -3701,7 +3910,7 @@ export class LearnService {
       }
     }
     for (const { chunkIndex, batchQuestions } of batches) {
-      if (state.budgetBlocked || input.isStopped()) break
+      if (input.isStopped()) break
       const items = batchQuestions.map(q => ({
         id: q.id, content: q.content, type: q.type as QuestionType,
         options: (q.options ?? []).map(o => ({ key: o.key, text: o.text })), subject: q.subject || undefined,
@@ -3726,7 +3935,7 @@ export class LearnService {
       const mapB = new Map((passB?.data ?? []).map((item: any) => [String(item.id), item]))
       let stopAnswers = false
       for (const q of batchQuestions) {
-        if (state.budgetBlocked || input.isStopped()) { stopAnswers = true; break }
+        if (input.isStopped()) { stopAnswers = true; break }
         const first: any = mapA.get(q.id)
         const second: any = mapB.get(q.id)
         if (!first?.solvable || !second?.solvable || !first.answer || !second.answer) continue
@@ -3791,7 +4000,7 @@ export class LearnService {
       }
       state.answers!.unresolved = Math.max(0, state.answers!.total - state.answers!.filled - state.answers!.conflicts)
       input.persist()
-      if (stopAnswers || state.budgetBlocked || input.isStopped()) break
+      if (stopAnswers || input.isStopped()) break
     }
     state.answers!.unresolved = Math.max(0, state.answers!.total - state.answers!.filled - state.answers!.conflicts)
     input.persist()
@@ -4100,7 +4309,7 @@ export class LearnService {
       case 'imports.commit': {
         const spaceId = this.getSpaceId(p)
         const batchId = String(p.batchId ?? '')
-        const result = this.commitImportJob(spaceId, batchId, p.selected, Boolean(p.allowPartial))
+        const result = await this.commitImportJob(spaceId, batchId, p.selected, Boolean(p.allowPartial))
         if (result.batch.status === 'committed') {
           try {
             result.batch = this.maybeStartImportEnrichment(spaceId, batchId, 1, false)
@@ -4109,6 +4318,11 @@ export class LearnService {
           }
         }
         return result
+      }
+      case 'imports.repairSource': {
+        const spaceId = this.getSpaceId(p)
+        const batchId = String(p.batchId ?? '')
+        return this.repairImportSource(spaceId, batchId)
       }
       case 'imports.enrich': {
         const spaceId = this.getSpaceId(p)
@@ -4143,7 +4357,7 @@ export class LearnService {
       case 'files.upload': return this.uploadFile(p.spaceId, p)
 
       case 'ai.status': return this.ai.status()
-      case 'ai.budget': return this.store.getAiBudgetInfo(this.store.getSettings().dailyAiLimit)
+      case 'ai.budget': return this.store.getAiBudgetInfo()
       case 'ai.jobs': return this.store.listAiJobs(this.getSpaceId(p))
       case 'backup.export': return this.backup(this.getSpaceId(p))
       default:

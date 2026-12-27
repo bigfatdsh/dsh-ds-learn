@@ -361,7 +361,7 @@ test('judge failure counts as unresolved and leaves the question missing with a 
   }
 })
 
-test('budget failure stops further enrichment stages, keeps committed content, and a later run fills only missing items', async () => {
+test('provider-unavailable failure stops further enrichment stages without budget blocking, and a later run fills only missing items', async () => {
   const h = makeHarness()
   try {
     const batchId = 'imp_enrich_budget'
@@ -372,7 +372,7 @@ test('budget failure stops further enrichment stages, keeps committed content, a
     let budgetLimited = true
     const fake = makeFakeAI({
       answer: (input) => {
-        if (budgetLimited) throw new LearnError('AI_BUDGET_EXCEEDED', '模拟额度耗尽')
+        if (budgetLimited) throw new LearnError('AI_UNAVAILABLE', '模拟模型不可用')
         return defaultAnswers(input)
       },
     })
@@ -381,8 +381,8 @@ test('budget failure stops further enrichment stages, keeps committed content, a
     const partial = await waitEnrichment(h, batchId)
     assert.equal(partial.status, 'committed')
     assert.equal(partial.enrichment.state, 'partial')
-    assert.equal(partial.enrichment.budgetBlocked, true)
-    assert.match(String(partial.enrichment.error), /AI_BUDGET_EXCEEDED/)
+    assert.equal(partial.enrichment.budgetBlocked, false)
+    assert.match(String(partial.enrichment.error), /AI_UNAVAILABLE/)
     assert.equal(partial.enrichment.callsUsed, 1)
     assert.deepEqual(partial.enrichment.answers, { total: 2, filled: 0, conflicts: 0, unresolved: 2, error: partial.enrichment.answers.error })
     assert.equal(partial.enrichment.retryable, true)
@@ -1050,7 +1050,7 @@ test('similar generation skips a changed parent and preserves the user edit', as
   }
 })
 
-test('a no-op rerun recomputes real cumulative stats after a partial enrichment is completed externally', async () => {
+test('a no-op rerun recomputes cumulative stats after a provider-failed partial enrichment is completed externally', async () => {
   const h = makeHarness()
   try {
     const batchId = 'imp_enrich_preserve_partial'
@@ -1059,7 +1059,7 @@ test('a no-op rerun recomputes real cumulative stats after a partial enrichment 
     })], { batchId })
     const original = ownedByContent(h, batchId).get('历史统计题')
     const fake = makeFakeAI({
-      answer: () => { throw new LearnError('AI_BUDGET_EXCEEDED', '模拟额度耗尽') },
+      answer: () => { throw new LearnError('AI_UNAVAILABLE', '模拟模型不可用') },
     })
     h.service.ai = fake.ai
     await h.service.dispatch('imports.enrich', { spaceId: h.space.id, batchId, similarPerQuestion: 0 })
@@ -1067,7 +1067,7 @@ test('a no-op rerun recomputes real cumulative stats after a partial enrichment 
     assert.equal(partial.enrichment.state, 'partial')
     assert.equal(partial.enrichment.callsUsed, 1)
     assert.equal(partial.enrichment.answers.unresolved, 1)
-    assert.equal(partial.enrichment.budgetBlocked, true)
+    assert.equal(partial.enrichment.budgetBlocked, false)
     await sleep(5)
     h.store.updateQuestion(h.space.id, original.id, {
       answer: { choice: 'A' }, answerText: 'A', answerSource: 'manual', answerStatus: 'ready', status: 'active',

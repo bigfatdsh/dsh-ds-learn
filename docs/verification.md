@@ -1,6 +1,37 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-27，v0.15.0）**：当前版本是「详细解析 + 错题知识点自动归类 + Q5 数据修正」（`package.json` / `APP_VERSION` = 0.15.0），离线 **445/445** 通过；真实库已迁至 v12（142 题 / 1 quiz / 5 attempts / 1 report / 10 nodes / 10 question_nodes / 5 applied runs / 3 explanation_docs / 122 ai_jobs、今日 122/500）；**本轮真实库发生写入**（Q5 修正/改判、详细解析、错题归类；非只读）。最终 142 题全部 active，原题 answer_source `ai_verified` 41 / `ai_adjudicated` 14 / `material` 12 / `manual` 4（AI 子题 71 `ai_generated`）。v0.15.0 已安装（`application:"applied"`，version 0.15.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效；本文件旧章节保留。
+> **当前状态指引（2026-12-27，v0.16.0）**：当前版本是「原文修复 + 取消每日 AI 次数上限 + 真实 AI 花费估算」（`package.json` / `APP_VERSION` = 0.16.0），离线 **467/467** 通过；真实库 v12：questions 600 / quizzes 3 / attempts 14 / ai_jobs 456 / pending 0 / missing 0 / conflict 0；最新批 241 题全部 active、enrichment done 54/54；**本轮在真实库多次执行 `imports.repairSource` 并写入数据（非只读）**。每日次数上限已移除（不再有 `AI_BUDGET_EXCEEDED` 阻断；`dailyAiLimit=0` 不再关闭 AI）；`ai.budget` 现为 usedToday 456 + estimatedCost 1.446095（估算非账单，resetAt 2026-12-27T16:00:00Z）。v0.16.0 已重载插件（`application:"applied"`，version 0.16.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效；本文件旧章节保留。
+
+## v0.16.0 — 2026-12-27（原文修复 + 取消每日 AI 次数上限 + 真实 AI 花费估算；`package.json` / `APP_VERSION` = 0.16.0）
+
+**结论先行**：离线 **467/467** 通过；真实库 v12，**本轮多次运行 `imports.repairSource` 并写入真实数据（非只读）**：最新批 241 题全部 active（material 207 / ai_verified 32 / ai_adjudicated 1 / manual 1），全局 missing 0 / ai_conflict 0 / needs_review 0；enrichment `done`、answers 54/54/0/0。每日次数上限已移除；AI 花费为人民币估算（当前 usedToday 456 / estimatedCost 1.446095，**估算非账单**）。
+
+### 已执行离线证据（2026-12-27 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **467/467** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 37.9s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 467 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，**0 次真实 provider 调用**）。新增 `test/ai-pricing.test.mjs`（3）、`test/client-import-repair.test.mjs`（4）、`test/import-source-repair-bundle.test.mjs`（2）、`test/import-source-repair.test.mjs`（11）及回归。
+- 覆盖：价格峰谷/模型/缓存价/未知回退、budget info 新字段、source repair（自包含 docx zip / pdf / txt / md、题号/选项 A–H/答案标签、多小问拆分、明确截断标记不误伤）、`imports.repairSource`/提交前自动修复、幂等/`answerTargetIds`/`answers.total`、UI 修复按钮/toast/刷新/无额度文案等。
+- 独立审查：后端 P1（宽泛“截断”误伤）/ P2（模型版本后缀价格）已修；UI P1（旧限额文案 / 修复与 enrichment 竞态 / 刷新时序 / 预算标题重复）已修；测试复核 PASS（低风险：`dailyAiLimit=0` 对 autoConfirm/explain/import enrich 无直测，docx 跨页主测试是 txt fixture；真实修复已验证）。
+
+### 真实运行（2026-12-27，真实修复写入，非只读）
+
+- 备份：`/tmp/dslearn-v016-pre-repair-20261227-215616.sqlite`。
+- 根因：page 窗口切在题目中间（例：第 7 页 q2 只有 A/B；C/D 和答案 C 在下一页开头被丢）→ AI 对残题重解出现 missing/conflict；原文里答案其实完整。
+- 真实 repair 多次：第一次 matched 69 / updated 39 / skipped 31 / remaining 2；解析增强后 matched 26 / updated 26 / remaining 0；统计修复后 matched 24 / updated 24（true_false options 反复问题）；最终幂等 matched 0 / updated 0 / skipped 0 / remaining 0。
+- 最终最新批 241 题全部 active：`material` 207 / `ai_verified` 32 / `ai_adjudicated` 1 / `manual` 1；全局 questions 600 / quizzes 3 / attempts 14 / ai_jobs 456 / pending 0 / missing 0 / conflict 0；enrichment `done`、answers 54/54/0/0、classification 241、similar created 217 / duplicates 11；历史 7 missing + 2 conflict 已恢复。例子：`q_2f3e6797` 从 A/B 恢复 A–D + 答案 C；`q_d312` 从截断恢复完整题干；`q_1e7f…` 用 `课本要点答案` 修复。
+- 真实库只读核对：answer_source `material` 219 / `ai_verified` 73 / `ai_adjudicated` 15 / `manual` 5 / `ai_generated` 288（共 600 题）；ai_jobs done 429 / failed 27（总 456），今日 456；旧 settings 仍有 `dailyAiLimit=500` 字段但不再阻断、Settings 不再显示/保存。`ai.budget` 快照：usedToday 456、estimatedCost 1.446095、input 521085 / output 229947 / cacheRead 261120 / cacheWrite 0 / total 1012152、resetAt 2026-12-27T16:00:00Z。
+- 边界：纯图片/无文本扫描件不保证 source repair（仍回退既有 AI 路径）；真实修复已验证但未覆盖所有扫描排版；取消每日次数上限不等于免费；价格是估算、以服务商账单为准；v0.12/v0.14 的预算阻断描述为历史。
+
+### 安装与当前状态
+
+- v0.16.0 已构建并重载插件：`application:"applied"`，version 0.16.0；profile `node_modules/dsh-ds-learn` 指向当前仓库；`list_plugins` 中 `include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`；页面刷新后生效。
+- 当前版本为 v0.16.0；v0.15 及更早章节保留为历史记录。
 
 ## v0.15.0 — 2026-12-27（详细解析 + 错题知识点自动归类 + Q5 数据修正；`package.json` / `APP_VERSION` = 0.15.0）
 

@@ -14,6 +14,7 @@ import type {
 import { coerceSettings, SETTINGS_KEYS } from '../shared/defaults.ts'
 import { deriveWrongState, gradeObjective, isAutoGradable, normalizeAnswerText, normalizeChoice, parseBoolean } from '../shared/grading.ts'
 import { buildMasteryEvidence, computeMastery, wrongStatesByQuestion } from '../shared/mastery.ts'
+import { calculateAiCost, roundAiCost } from '../shared/ai-pricing.ts'
 import {
   clamp, dayKey, fingerprint, normalizeQuestionType, normalizeStemAndOptions,
   normalizeTags, nowIso, pickSubjectColor, shortDate,
@@ -3829,9 +3830,7 @@ export class LearnStore {
     return Number(this.one<{ n: number }>("SELECT COUNT(*) AS n FROM ai_jobs WHERE created_at >= ? AND kind != 'status'", start.toISOString())?.n ?? 0)
   }
 
-  getAiBudgetInfo(dailyLimit: number): AiBudgetInfo {
-    const requestedLimit = nonNegativeNumber(dailyLimit)
-    const limit = requestedLimit === undefined ? 0 : Math.trunc(requestedLimit)
+  getAiBudgetInfo(): AiBudgetInfo {
     const start = new Date(); start.setHours(0, 0, 0, 0)
     const reset = new Date(start); reset.setDate(reset.getDate() + 1)
     const today = this.one<{ running?: number | null; failed?: number | null }>(
@@ -3841,13 +3840,43 @@ export class LearnStore {
       start.toISOString(),
     )
     const usedToday = this.countAiJobsToday()
+    const rows = this.all<Row>(
+      "SELECT model, created_at, result FROM ai_jobs WHERE created_at >= ? AND kind != 'status'",
+      start.toISOString(),
+    )
+    let inputTokens = 0
+    let outputTokens = 0
+    let cacheReadTokens = 0
+    let cacheWriteTokens = 0
+    let totalTokens = 0
+    let rawCost = 0
+    for (const row of rows) {
+      const result = json<Record<string, any>>(row.result, {})
+      const usage = result && result.usage && typeof result.usage === 'object' ? result.usage : undefined
+      const input = nonNegativeNumber(usage?.inputTokens) ?? 0
+      const output = nonNegativeNumber(usage?.outputTokens) ?? 0
+      const cacheRead = nonNegativeNumber(usage?.cacheReadTokens) ?? 0
+      const cacheWrite = nonNegativeNumber(usage?.cacheWriteTokens) ?? 0
+      const total = nonNegativeNumber(usage?.totalTokens) ?? (input + output)
+      inputTokens += input
+      outputTokens += output
+      cacheReadTokens += cacheRead
+      cacheWriteTokens += cacheWrite
+      totalTokens += total
+      const model = String(row.model || result?.model || '').trim()
+      rawCost += calculateAiCost(model, row.created_at, usage)
+    }
     return {
-      dailyLimit: limit,
       usedToday,
-      remainingToday: Math.max(0, limit - usedToday),
       runningToday: Number(today?.running ?? 0),
       failedToday: Number(today?.failed ?? 0),
       resetAt: reset.toISOString(),
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      totalTokens,
+      estimatedCost: roundAiCost(rawCost, 6),
     }
   }
 

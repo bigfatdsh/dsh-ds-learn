@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
 import { LearnError } from './store.ts'
+import { extractDocxText } from './import-source-repair.ts'
 
 export function stripHtml(html: string): { title: string; text: string } {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
@@ -89,10 +90,7 @@ export async function textFromBuffer(name: string, mime: string, buffer: Buffer)
   }
   if (ext === '.docx' || mime.includes('wordprocessingml')) {
     try {
-      // @ts-ignore optional dependency resolved at build time
-      const mammoth: any = await import('mammoth')
-      const result = await mammoth.extractRawText({ buffer })
-      return { text: String(result.value ?? ''), warnings: result.messages?.length ? [`Word 解析提示：${result.messages.length} 条`] : [] }
+      return { text: extractDocxText(buffer), warnings }
     } catch (error: any) {
       throw new LearnError('DOCX_PARSE_FAILED', `Word 文档解析失败：${error?.message ?? '未知错误'}`)
     }

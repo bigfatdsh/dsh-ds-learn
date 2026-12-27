@@ -518,7 +518,7 @@ test('retryConflicts replaces the draft on another conflict and marks the batch 
   }
 })
 
-test('retryConflicts keeps the old draft on AI budget failure and leaves a retryable partial state', async () => {
+test('retryConflicts keeps the old draft on a legacy budget-coded provider failure without setting budgetBlocked', async () => {
   const h = makeHarness()
   try {
     const batchId = 'imp_v013_retry_budget'
@@ -535,7 +535,7 @@ test('retryConflicts keeps the old draft on AI budget failure and leaves a retry
     const finalBatch = await waitEnrichment(h, batchId)
     const state = finalBatch.enrichment
     assert.equal(state.state, 'partial')
-    assert.equal(state.budgetBlocked, true)
+    assert.equal(state.budgetBlocked, false)
     assert.equal(state.retryable, true)
     assert.match(String(state.error), /AI_BUDGET_EXCEEDED/)
     assert.equal(state.callsUsed, 2)

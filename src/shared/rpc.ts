@@ -5,7 +5,7 @@ import type {
   ReportPayload, Settings, Space, TodayPayload, SessionMeta, KnowledgeDoc, KnowledgeDocSummary,
   KnowledgeImportResult, KnowledgeSearchHit, ImportJobState, ImportDeleteImpact, ImportDeleteResult,
   QuestionDeleteImpact, QuestionDeleteResult, KnowledgeDeleteImpact, KnowledgeDeleteResult, AutoConfirmResult,
-  ExplanationTarget, ExplanationResult, WrongKnowledgeBackfillResult,
+  ExplanationTarget, ExplanationResult, WrongKnowledgeBackfillResult, ImportSourceRepairResult,
   GraphNodeDeleteImpact, GraphEdgeDeleteImpact,
 } from './types.ts'
 
@@ -59,6 +59,7 @@ export interface LearnRpc {
   'explanations.get': { params: { spaceId: string; target: ExplanationTarget }; result: ExplanationResult }
   'explanations.generate': { params: { spaceId: string; target: ExplanationTarget; force?: boolean }; result: ExplanationResult }
   'questions.backfillWrongKnowledge': { params: { spaceId: string; limit?: number }; result: WrongKnowledgeBackfillResult }
+  'imports.repairSource': { params: { spaceId: string; batchId: string }; result: ImportSourceRepairResult }
   'questions.attempt': { params: { spaceId: string; input: AttemptInput }; result: Attempt }
   'quizzes.create': { params: { spaceId: string; config: QuizConfig }; result: Quiz }
   'quizzes.get': { params: { spaceId: string; id: string }; result: Quiz }

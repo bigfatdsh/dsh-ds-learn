@@ -85,35 +85,27 @@ async function waitStoredJob(store, spaceId, jobId, pred, timeoutMs = 8000) {
   throw new Error('stored job wait timeout: ' + JSON.stringify(last?.progress))
 }
 
-test('startImportJob distinguishes disabled AI and exhausted budget before creating a batch or rendering', async () => {
+test('dailyAiLimit=0 does not block import start or AI analysis', async () => {
   const h = makeHarness(0)
   try {
-    await assert.rejects(
-      () => h.service.dispatch('imports.start', {
-        spaceId: h.space.id, fileName: 'never-rendered.exe',
-        base64: Buffer.from('not really a file').toString('base64'),
-      }),
-      (error) => error.code === 'AI_DISABLED' && /每日上限为 0/.test(error.message),
-    )
-    assert.equal(h.store.listImportBatches(h.space.id).length, 0)
-    h.store.updateSettings({ dailyAiLimit: 1 })
-    const used = h.store.createAiJob({ spaceId: h.space.id, kind: 'import.analyze', summary: 'already used' })
-    h.store.updateAiJob(used.id, { status: 'done' })
-    await assert.rejects(
-      () => h.service.dispatch('imports.start', {
-        spaceId: h.space.id, fileName: 'never-rendered.exe',
-        base64: Buffer.from('not really a file').toString('base64'),
-      }),
-      (error) => error.code === 'AI_BUDGET_EXCEEDED' && /已使用 1\/1/.test(error.message) && /重置时间/.test(error.message),
-    )
-    assert.equal(h.store.listImportBatches(h.space.id).length, 0)
+    const fake = makeFakeAI(h)
+    h.service.ai = fake.ai
+    const started = await h.service.dispatch('imports.start', {
+      spaceId: h.space.id, text: 'A'.repeat(300), fileName: 'zero-limit.txt',
+    })
+    assert.equal(started.job.status, 'analyzing')
+    const ready = await waitJob(h.service, h.space.id, started.job.id, s => s.job.status === 'preview_ready')
+    assert.equal(ready.job.status, 'preview_ready')
+    assert.ok(fake.calls.length >= 1)
+    assert.ok(ready.job.progress.analyzedChunks >= 1)
     const budget = await h.service.dispatch('ai.budget', {})
-    assert.equal(budget.remainingToday, 0)
+    assert.ok(budget.usedToday >= fake.calls.length)
+    assert.equal(Object.hasOwn(budget, 'dailyLimit'), false)
+    assert.equal(Object.hasOwn(budget, 'remainingToday'), false)
   } finally {
     h.cleanup()
   }
 })
-
 test('minimal extraction keeps successful chunks, reports partial, and retry changes only unfinished work', async () => {
   const h = makeHarness(30)
   try {
@@ -185,114 +177,64 @@ test('minimal extraction keeps successful chunks, reports partial, and retry cha
   }
 })
 
-test('daily budget exhaustion blocks remaining chunks, preserves results, and retry resumes them with 24000 tokens', async () => {
-  const h = makeHarness(3)
+test('dailyAiLimit=1 no longer stops later chunks or transitions to blocked', async () => {
+  const h = makeHarness(1)
   try {
     const fake = makeFakeAI(h)
     h.service.ai = fake.ai
     const started = await h.service.dispatch('imports.start', {
-      spaceId: h.space.id, text: 'A'.repeat(12000), fileName: 'budget.txt',
+      spaceId: h.space.id, text: 'A'.repeat(12000), fileName: 'over-old-limit.txt',
     })
-    const jobId = started.job.id
-    const partial = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'partial')
-    assert.equal(fake.calls.length, 3)
-    assert.equal(partial.job.progress.analyzedChunks, 3)
-    assert.deepEqual(partial.job.progress.blockedChunks, [3, 4, 5])
-    assert.equal(partial.job.progress.budgetBlocked, true)
-    assert.equal(partial.job.progress.callsUsed, 3)
-    assert.match(partial.job.error, /已使用 3\/3/)
-    assert.match(partial.job.error, /重置时间/)
-    assert.equal(partial.preview.questions.length, 3)
-    assert.equal(partial.job.retryable, false)
-    assert.match(partial.job.retryReason, /今日 AI 调用额度已用完/)
-    await assert.rejects(
-      () => h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' }),
-      (error) => error.code === 'AI_BUDGET_EXCEEDED' && /已使用 3\/3/.test(error.message),
-    )
-
-    h.store.updateSettings({ dailyAiLimit: 30 })
-    await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
-    const ready = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'preview_ready')
-    assert.equal(ready.job.progress.analyzedChunks, 6)
-    assert.deepEqual(ready.job.progress.blockedChunks, [])
-    assert.equal(fake.calls.length, 6)
-    assert.ok(fake.calls.slice(3).every(c => c.maxTokens === 24000))
-    assert.equal(ready.preview.questions.length, 6)
+    const ready = await waitJob(h.service, h.space.id, started.job.id, s => s.job.status === 'preview_ready')
+    assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks)
+    assert.equal(fake.calls.length, ready.job.progress.totalChunks)
+    assert.equal(ready.job.progress.budgetBlocked, false)
+    assert.ok(fake.calls.length > 1)
   } finally {
-    await sleep(20)
     h.cleanup()
   }
 })
-
-test('the per-batch call cap stops before the next chunk and blocks it', async () => {
-  const h = makeHarness(30)
+test('the former per-batch call cap no longer stops chunks even with hundreds of legacy calls', async () => {
+  const h = makeHarness(0)
   try {
-    const fake = makeFakeAI(h, { jobsFor: (n) => n === 1 ? 6 : 1 })
+    const fake = makeFakeAI(h, { jobsFor: () => 4 })
     h.service.ai = fake.ai
     const started = await h.service.dispatch('imports.start', {
-      spaceId: h.space.id, text: 'A'.repeat(3000), fileName: 'batch-cap.txt',
+      spaceId: h.space.id, text: 'A'.repeat(12000), fileName: 'many-old-calls.txt',
     })
-    const jobId = started.job.id
-    assert.equal(started.job.progress.totalChunks, 2)
-    assert.equal(started.job.progress.budgetLimit, 6)
-    const partial = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'partial')
-    assert.equal(fake.calls.length, 1)
-    assert.equal(partial.job.progress.analyzedChunks, 1)
-    assert.deepEqual(partial.job.progress.blockedChunks, [1])
-    assert.equal(partial.job.progress.callsUsed, 6)
-    assert.equal(partial.job.progress.budgetBlocked, true)
-    assert.match(partial.job.error, /本批 AI 调用已达上限（已用 6\/6 次）/)
-    assert.equal(partial.preview.questions.length, 1)
-    assert.equal(partial.job.retryable, false)
-    assert.match(partial.job.retryReason, /本批 AI 调用已达上限/)
-    await assert.rejects(
-      () => h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' }),
-      (error) => error.code === 'IMPORT_NOT_RETRYABLE' && /本批 AI 调用已达上限（已用 6\/6 次）/.test(error.message),
-    )
-    assert.equal(fake.calls.length, 1)
+    const ready = await waitJob(h.service, h.space.id, started.job.id, s => s.job.status === 'preview_ready')
+    assert.equal(fake.calls.length, ready.job.progress.totalChunks)
+    assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks)
+    assert.equal(ready.job.progress.budgetBlocked, false)
+    assert.ok((ready.job.progress.callsUsed ?? 0) > fake.calls.length)
   } finally {
-    await sleep(20)
     h.cleanup()
   }
 })
-
-test('all-failed batches are failed; retry is rejected on exhausted budget or missing source without resetting chunks', async () => {
-  const h = makeHarness(30)
+test('an all-failed batch can still be retried after the old daily/per-batch limits would have rejected it', async () => {
+  const h = makeHarness(0)
   try {
-    const fake = makeFakeAI(h, { failWhen: () => true })
-    h.service.ai = fake.ai
+    const failing = makeFakeAI(h, { failWhen: () => true })
+    h.service.ai = failing.ai
     const started = await h.service.dispatch('imports.start', {
-      spaceId: h.space.id, text: 'A'.repeat(3000), fileName: 'all-fail.txt',
+      spaceId: h.space.id, text: 'A'.repeat(3000), fileName: 'all-failed-retry.txt',
     })
     const jobId = started.job.id
-    const failed = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'failed')
+    const failed = await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'failed')
     assert.equal(failed.job.progress.analyzedChunks, 0)
-    assert.deepEqual(failed.job.progress.failedChunks, [0, 1])
-    assert.match(failed.job.error, /0\/2 块成功/)
-    assert.match(failed.job.error, /模拟分块失败/)
-    assert.ok(failed.preview)
-    assert.deepEqual(failed.preview.coverage, { totalChunks: 2, analyzedChunks: 0, failedChunks: [0, 1] })
-
-    h.store.updateSettings({ dailyAiLimit: 0 })
-    await assert.rejects(
-      () => h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' }),
-      (error) => error.code === 'AI_DISABLED' && /每日上限为 0/.test(error.message),
-    )
-    assert.deepEqual(h.store.listImportChunks(jobId).map(c => c.status), ['failed', 'failed'])
-
-    h.store.updateSettings({ dailyAiLimit: 30 })
-    h.store.db.prepare("UPDATE import_batches SET source_text='' WHERE id=?").run(jobId)
-    await assert.rejects(
-      () => h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' }),
-      (error) => error.code === 'IMPORT_NOT_RETRYABLE' && /缺少原文/.test(error.message),
-    )
-    assert.deepEqual(h.store.listImportChunks(jobId).map(c => c.status), ['failed', 'failed'])
+    const retryable = h.store.getImportBatch(h.space.id, jobId).retryable
+    assert.equal(retryable, true)
+    const succeeding = makeFakeAI(h)
+    h.service.ai = succeeding.ai
+    const retrying = await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
+    assert.equal(retrying.job.status, 'analyzing')
+    const ready = await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'preview_ready')
+    assert.ok(ready.job.progress.analyzedChunks >= 1)
+    assert.ok(succeeding.calls.length >= 1)
   } finally {
-    await sleep(20)
     h.cleanup()
   }
 })
-
 test('retry reports IMPORT_BUSY while the handle is alive and IMPORT_NOT_RETRYABLE when complete', async () => {
   const h = makeHarness(30)
   try {
@@ -378,35 +320,28 @@ test('page images go straight to the questions stage without transcribe or trans
   }
 })
 
-test('resume with zero daily budget marks pending chunks blocked without issuing another AI call', async () => {
-  const h = makeHarness(30)
+test('resuming a paused import with dailyAiLimit=0 continues pending chunks without blocking them', async () => {
+  const h = makeHarness(0)
   try {
-    const fake = makeFakeAI(h, { delayMs: 150, failWhen: (_input, n) => n === 1 })
+    const fake = makeFakeAI(h, { delayMs: 150 })
     h.service.ai = fake.ai
     const started = await h.service.dispatch('imports.start', {
-      spaceId: h.space.id, text: 'A'.repeat(3000), fileName: 'resume-blocked.txt',
+      spaceId: h.space.id, text: 'A'.repeat(6000), fileName: 'resume-zero.txt',
     })
     const jobId = started.job.id
     await sleep(20)
     await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'pause' })
-    const paused = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'paused')
-    assert.equal(paused.job.progress.analyzedChunks, 0)
-    assert.deepEqual(paused.job.progress.failedChunks, [0])
-    assert.equal(fake.calls.length, 1)
-    h.store.updateSettings({ dailyAiLimit: 0 })
-    const resumed = await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'resume' })
-    assert.equal(resumed.job.status, 'blocked')
-    assert.match(resumed.job.error, /已使用 1\/0/)
-    assert.deepEqual(resumed.job.progress.blockedChunks, [1])
-    assert.equal(resumed.job.progress.budgetBlocked, true)
-    assert.equal(fake.calls.length, 1)
-    assert.deepEqual(h.store.listImportChunks(jobId).map(c => c.status), ['failed', 'blocked'])
+    const paused = await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'paused')
+    assert.equal(paused.job.status, 'paused')
+    await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'resume' })
+    const ready = await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'preview_ready')
+    assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks)
+    assert.equal(ready.job.progress.budgetBlocked, false)
+    assert.ok(fake.calls.length >= ready.job.progress.totalChunks)
   } finally {
-    await sleep(20)
     h.cleanup()
   }
 })
-
 test('cancel keeps completed chunks, exposes a commit-capable partial view, and requires explicit allowPartial', async () => {
   const h = makeHarness(30)
   try {
@@ -475,42 +410,32 @@ test('scope tags are inherited by preview questions and persisted chunk analysis
   }
 })
 
-test('retry strategy walks 16000 -> 24000 -> 32000 and then refuses to spend another attempt', async () => {
-  const h = makeHarness(30)
+test('retryCount above the legacy three-tier limit no longer blocks another retry', async () => {
+  const h = makeHarness(0)
   try {
-    const fake = makeFakeAI(h, { failWhen: (input) => input.chunk?.index === 1 })
-    h.service.ai = fake.ai
+    const failing = makeFakeAI(h, { failWhen: () => true })
+    h.service.ai = failing.ai
     const started = await h.service.dispatch('imports.start', {
-      spaceId: h.space.id, text: 'A'.repeat(3000), fileName: 'strategy-ladder.txt',
+      spaceId: h.space.id, text: 'A'.repeat(300), fileName: 'retry-tier.txt',
     })
     const jobId = started.job.id
-    const first = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'partial')
-    assert.equal(first.job.progress.retryCount, 0)
-    assert.equal(first.job.retryable, true)
-    assert.equal(fake.calls[0].maxTokens, 16000)
-
-    await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
-    const second = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'partial' && s.job.progress.retryCount === 1)
-    assert.equal(second.job.progress.retryCount, 1)
-    assert.equal(fake.calls[2].maxTokens, 24000)
-
-    await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
-    const third = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'partial' && s.job.progress.retryCount === 2)
-    assert.equal(third.job.progress.retryCount, 2)
-    assert.equal(fake.calls[3].maxTokens, 32000)
-    assert.equal(third.job.retryable, false)
-    assert.match(third.job.retryReason, /三档重试策略/)
-    await assert.rejects(
-      () => h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' }),
-      (error) => error.code === 'IMPORT_NOT_RETRYABLE' && /16000\/24000\/32000/.test(error.message),
-    )
-    assert.equal(fake.calls.length, 4)
+    await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'failed')
+    const current = h.store.getImportBatch(h.space.id, jobId)
+    h.store.updateImportJob(h.space.id, jobId, {
+      progress: { ...(current.progress ?? { totalChunks: 1, analyzedChunks: 0, failedChunks: [0] }), retryCount: 2, budgetLimit: 3, callsUsed: 99 },
+    })
+    const succeeding = makeFakeAI(h)
+    h.service.ai = succeeding.ai
+    const retrying = await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
+    assert.equal(retrying.job.status, 'analyzing')
+    const ready = await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'preview_ready')
+    assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks)
+    assert.ok((ready.job.progress.retryCount ?? 0) >= 3)
+    assert.ok(succeeding.calls.length >= 1)
   } finally {
-    await sleep(20)
     h.cleanup()
   }
 })
-
 test('active paused view is normalized and resuming an all-done paused batch restores preview_ready even at zero budget', async () => {
   const h = makeHarness(30)
   try {
@@ -573,38 +498,31 @@ test('legacy preview_ready is narrowed by actual pending chunk rows and can be r
   }
 })
 
-test('batch cap also honors progress.callsUsed when fake or legacy AI leaves no ai_jobs rows', async () => {
-  const h = makeHarness(30)
+test('legacy progress.callsUsed/budgetLimit no longer block retrying unfinished chunks', async () => {
+  const h = makeHarness(0)
   try {
-    const fake = makeFakeAI(h, { jobsFor: () => 0, failWhen: () => true })
-    h.service.ai = fake.ai
+    const failing = makeFakeAI(h, { failWhen: () => true })
+    h.service.ai = failing.ai
     const started = await h.service.dispatch('imports.start', {
-      spaceId: h.space.id, text: 'A'.repeat(3000), fileName: 'cap-without-ai-jobs.txt',
+      spaceId: h.space.id, text: 'A'.repeat(600), fileName: 'legacy-calls-used.txt',
     })
     const jobId = started.job.id
-    const first = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'failed')
-    assert.equal(first.job.progress.callsUsed, 2)
-    assert.equal(h.store.countAiJobsByBatch(jobId), 0)
-    await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
-    const second = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'failed' && s.job.progress.retryCount === 1)
-    assert.equal(second.job.progress.callsUsed, 4)
-    await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
-    const capped = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'failed' && s.job.progress.retryCount === 2)
-    assert.equal(capped.job.progress.callsUsed, 6)
-    assert.equal(capped.job.progress.budgetLimit, 6)
-    assert.equal(capped.job.retryable, false)
-    assert.match(capped.job.retryReason, /本批 AI 调用已达上限（已用 6\/6 次）/)
-    await assert.rejects(
-      () => h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' }),
-      (error) => error.code === 'IMPORT_NOT_RETRYABLE' && /本批 AI 调用已达上限（已用 6\/6 次）/.test(error.message),
-    )
-    assert.equal(fake.calls.length, 6)
+    await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'failed')
+    const current = h.store.getImportBatch(h.space.id, jobId)
+    h.store.updateImportJob(h.space.id, jobId, {
+      progress: { ...(current.progress ?? { totalChunks: 1, analyzedChunks: 0, failedChunks: [0] }), retryCount: 2, budgetLimit: 1, callsUsed: 999 },
+    })
+    const succeeding = makeFakeAI(h)
+    h.service.ai = succeeding.ai
+    const retrying = await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
+    assert.equal(retrying.job.status, 'analyzing')
+    const ready = await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'preview_ready')
+    assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks)
+    assert.equal(ready.job.progress.budgetBlocked, false)
   } finally {
-    await sleep(20)
     h.cleanup()
   }
 })
-
 test('a terminal job with a not-yet-finally-cleared handle is retryable immediately and retry awaits it', async () => {
   const h = makeHarness(30)
   try {
@@ -766,54 +684,32 @@ test('commit refuses an empty preview_ready batch with no selection and no docum
   }
 })
 
-test('a third-tier import interrupted by budget can continue with the same 32000 tier and finishes within cap', async () => {
-  const h = makeHarness(5)
+test('legacy budgetBlocked and third-tier metadata do not block retry; final state clears budgetBlocked', async () => {
+  const h = makeHarness(0)
   try {
-    const fake = makeFakeAI(h, { failWhen: (_input, n) => n <= 4 })
-    h.service.ai = fake.ai
+    const failing = makeFakeAI(h, { failWhen: () => true })
+    h.service.ai = failing.ai
     const started = await h.service.dispatch('imports.start', {
-      spaceId: h.space.id, text: 'A'.repeat(3000), fileName: 'budget-interrupted-third-tier.txt',
+      spaceId: h.space.id, text: 'A'.repeat(3000), fileName: 'legacy-budget-flag.txt',
     })
     const jobId = started.job.id
-    assert.equal(started.job.progress.totalChunks, 2)
-    assert.equal(started.job.progress.budgetLimit, 6)
-
-    const initial = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'failed')
-    assert.equal(initial.job.progress.retryCount, 0)
-    await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
-    const firstRetry = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'failed' && s.job.progress.retryCount === 1)
-    assert.equal(firstRetry.job.progress.callsUsed, 4)
-    await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
-    const interrupted = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'partial' && s.job.progress.retryCount === 2)
-
-    assert.equal(interrupted.job.progress.analyzedChunks, 1)
-    assert.deepEqual(interrupted.job.progress.blockedChunks, [1])
-    assert.equal(interrupted.job.progress.callsUsed, 5)
-    assert.equal(interrupted.job.progress.budgetLimit, 6)
-    assert.equal(interrupted.job.progress.budgetBlocked, true)
-    assert.equal(fake.calls.length, 5)
-    assert.equal(fake.calls[4].maxTokens, 32000)
-    assert.equal(interrupted.job.retryable, false)
-    assert.match(interrupted.job.retryReason, /额度已用完/)
-
-    h.store.updateSettings({ dailyAiLimit: 30 })
-    const afterRestore = await h.service.dispatch('imports.job', { spaceId: h.space.id, jobId })
-    assert.equal(afterRestore.job.retryable, true)
-    await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
-    const ready = await waitJob(h.service, h.space.id, jobId, (s) => s.job.status === 'preview_ready')
-    assert.equal(fake.calls.length, 6)
-    assert.equal(fake.calls[5].maxTokens, 32000)
-    assert.equal(ready.job.progress.analyzedChunks, 2)
-    assert.equal(ready.job.progress.callsUsed, 6)
-    assert.equal(ready.job.progress.budgetLimit, 6)
+    await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'failed')
+    const current = h.store.getImportBatch(h.space.id, jobId)
+    h.store.updateImportJob(h.space.id, jobId, {
+      progress: { ...(current.progress ?? { totalChunks: 1, analyzedChunks: 0, failedChunks: [0] }), retryCount: 2, budgetBlocked: true, budgetLimit: 3, callsUsed: 99 },
+    })
+    const succeeding = makeFakeAI(h)
+    h.service.ai = succeeding.ai
+    const retrying = await h.service.dispatch('imports.control', { spaceId: h.space.id, jobId, action: 'retry' })
+    assert.equal(retrying.job.status, 'analyzing')
+    const ready = await waitJob(h.service, h.space.id, jobId, s => s.job.status === 'preview_ready')
+    assert.equal(ready.job.progress.analyzedChunks, ready.job.progress.totalChunks)
     assert.equal(ready.job.progress.budgetBlocked, false)
-    assert.equal(ready.preview.questions.length, 2)
+    assert.ok(succeeding.calls.some(call => call.maxTokens === 32000))
   } finally {
-    await sleep(20)
     h.cleanup()
   }
 })
-
 test('bootstrap auto-resumes only the newest orphan and pauses older active orphans for manual resume', async () => {
   const h = makeHarness(30)
   try {

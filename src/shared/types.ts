@@ -689,6 +689,8 @@ export interface ImportEnrichment {
   classification?: ImportEnrichmentClassificationStats
   answers?: ImportEnrichmentAnswerStats
   similar?: ImportEnrichmentSimilarStats
+  /** Original answer-enrichment targets; keeps material source repairs out of unrelated batch totals. */
+  answerTargetIds?: string[]
   callsUsed?: number
   budgetBlocked?: boolean
   retryable?: boolean
@@ -996,12 +998,25 @@ export interface AiTokenUsage {
 }
 
 export interface AiBudgetInfo {
-  dailyLimit: number
   usedToday: number
-  remainingToday: number
   runningToday: number
   failedToday: number
   resetAt: ISODate
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  totalTokens: number
+  /** Estimated CNY cost for today's AI jobs using the model price table. */
+  estimatedCost: number
+}
+
+export interface ImportSourceRepairResult {
+  matched: number
+  updated: number
+  skipped: number
+  remaining: number
+  messages: string[]
 }
 
 /** Maximum single uploaded material size (42 MiB) for Import Center and legacy knowledge import. */

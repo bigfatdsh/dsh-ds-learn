@@ -313,14 +313,6 @@ export class LearnAI {
     }
   }
 
-  private assertBudget(): void {
-    const settings = this.store.getSettings()
-    if (settings.dailyAiLimit <= 0) throw new LearnError('AI_DISABLED', 'AI 后台任务已在设置中关闭（每日上限为 0）。')
-    if (this.store.countAiJobsToday() >= settings.dailyAiLimit) {
-      throw new LearnError('AI_BUDGET_EXCEEDED', `今天的 AI 后台任务已达上限（${settings.dailyAiLimit} 次）。可在设置里调整上限，或明天继续。`)
-    }
-  }
-
   private async attachmentsFor(images: string[] | undefined, inlineImages: Array<{ data: Uint8Array | Buffer; mediaType: string; name?: string }> | undefined, signal: AbortSignal, spaceId?: string): Promise<any[]> {
     if (!images?.length && !inlineImages?.length) return []
     const att = this.service('attachments')
@@ -386,7 +378,6 @@ export class LearnAI {
   }): Promise<AiJobResult<T>> {
     const llm = this.service('llm')
     if (!llm?.stream) throw new LearnError('AI_UNAVAILABLE', '当前 DSH 没有可用的模型服务。')
-    this.assertBudget()
     const timeoutMs = opts.timeoutMs ?? DEFAULT_AI_TIMEOUT_MS
     // Attempt 0's deadline also covers setup; the repair attempt creates its own fresh deadline.
     let attemptSignal = createTimeoutSignal(opts.signal, timeoutMs)
@@ -446,18 +437,6 @@ export class LearnAI {
         result: { ok: false, code, ...observation, ...extra },
       })
     }
-    const assertAttemptBudget = (): void => {
-      try {
-        this.assertBudget()
-      } catch (error: any) {
-        if (lastJobId && error instanceof LearnError) {
-          const details = error.details && typeof error.details === 'object' ? error.details as Record<string, any> : {}
-          throw new LearnError(error.code, error.message, { ...details, jobId: lastJobId })
-        }
-        throw error
-      }
-    }
-
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (attempt > 0) {
         // A repair attempt is an independent model request: fresh deadline, fresh budget
@@ -472,7 +451,6 @@ export class LearnAI {
         })
         messages.push({ role: 'user', content: [{ type: 'text', text: `上面的输出不合格：${String(lastError?.message ?? lastError)}。请只输出修复后的完整 JSON 对象。` }] })
       }
-      assertAttemptBudget()
       const options: any = { ...cfg, provider: route.provider, model: route.model, system, messages, signal: attemptSignal.signal }
       if (opts.maxTokens !== undefined) {
         const cfgMaxTokens = cfg?.maxTokens
@@ -814,7 +792,7 @@ export class LearnAI {
       } catch (error: any) {
         if (!firstError) firstError = error
         warnings.push(`第 ${batchIndex + 1} 批变式生成失败（还需 ${remaining} 道）：${String(error?.message ?? error).slice(0, 180)}`)
-        if (['AI_DISABLED', 'AI_BUDGET_EXCEEDED', 'AI_UNAVAILABLE', 'AI_NO_MODEL', 'AI_TIMEOUT', 'AI_OUTPUT_TRUNCATED', 'AI_IMAGE_UNAVAILABLE'].includes(String(error?.code))) break
+        if (['AI_UNAVAILABLE', 'AI_NO_MODEL', 'AI_TIMEOUT', 'AI_OUTPUT_TRUNCATED', 'AI_IMAGE_UNAVAILABLE'].includes(String(error?.code))) break
       }
     }
     if (variants.length === 0) {
@@ -1845,7 +1823,7 @@ export class LearnAI {
         // Budget/availability errors stop the batch immediately and stay visible to the caller.
         // Other failures (e.g. malformed model JSON) leave only this item pending for a later retry.
         await notifyFailure(item, error)
-        if (['AI_DISABLED', 'AI_BUDGET_EXCEEDED', 'AI_UNAVAILABLE', 'AI_NO_MODEL', 'AI_TIMEOUT', 'AI_OUTPUT_TRUNCATED', 'AI_IMAGE_UNAVAILABLE'].includes(String(error?.code))) throw error
+        if (['AI_UNAVAILABLE', 'AI_NO_MODEL', 'AI_TIMEOUT', 'AI_OUTPUT_TRUNCATED', 'AI_IMAGE_UNAVAILABLE'].includes(String(error?.code))) throw error
         continue
       }
       grades[item.questionId] = grade

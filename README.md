@@ -3,7 +3,7 @@
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
 - **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.15.0（详细解析、错题知识点自动归类与 Q5 真实修正；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认）
+- **当前版本**：0.16.0（原文修复、取消每日次数上限、真实 AI 花费；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -21,11 +21,12 @@
 | 掌握度 | 贝叶斯式证据累加：答对/答错、题目难度、提示次数、作答信心、时间衰减；错题未清红色标记；颜色随证据由红→橙→黄绿→绿连续变化；讲解/作答可追溯。 |
 | 今日学习 | 今日主行动、到期知识、薄弱知识、错题、最近测验、关键统计；从「孩子该练什么」直接进入题单；v0.13.0 起修正到期/预填/真实 quizCount/strongest 等口径。 |
 | 学习报告 | 正确率/独立正确率/延迟保持率、掌握度分布、14 天趋势、薄弱知识、错因分布与下一步建议；v0.13.0 起平均掌握度仅已评估 confirmed（无则空态）、分布排除 pending、独立正确率带样本数/可为 null；归档不丢历史统计。 |
-| 导入中心 | **唯一导入入口**：文件（DOCX / PDF / XLSX / CSV / Markdown / TXT，≤42MB；host RPC body 80MB 容纳 base64）、粘贴文本、DeepSeek 分享链接；旧 `knowledge.import` / `knowledge.generateQuestions` 已禁用。v0.10.0 起关键路径为**题目优先**：PDF / 图片 / Word / Excel 经页面渲染后由 AI 逐页/逐块只提取题目与材料已有答案；预览前不自动执行全文转写、文档分类、知识点/关系抽取、答案区/知识库匹配；缺答案双解验证与相似题在 v0.12.0 提交后由后台 AI 补全（见「AI 补全与来源（v0.12.0）」）。预览显示已分析 x/y 块、失败/阻断块与逐块错误；`partial` 必须显式二次确认（`allowPartial`）才能导入；历史支持真实总数、游标分页与加载更多。v0.10.1 起数学公式经规范化后用 KaTeX 渲染（历史批次无需迁移）。v0.11.0 起导入记录可永久删除（仅删记录保留内容 / 同时删内容，遵守引用阻断与文件清理警告）。详见下方「导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）」与「删除与归档（v0.11.0）」。 |
+| 导入中心 | **唯一导入入口**：文件（DOCX / PDF / XLSX / CSV / Markdown / TXT，≤42MB；host RPC body 80MB 容纳 base64）、粘贴文本、DeepSeek 分享链接；旧 `knowledge.import` / `knowledge.generateQuestions` 已禁用。v0.10.0 起关键路径为**题目优先**：PDF / 图片 / Word / Excel 经页面渲染后由 AI 逐页/逐块只提取题目与材料已有答案；预览前不自动执行全文转写、文档分类、知识点/关系抽取、答案区/知识库匹配；缺答案双解验证与相似题在 v0.12.0 提交后由后台 AI 补全（见「AI 补全与来源（v0.12.0）」）。预览显示已分析 x/y 块、失败/阻断块与逐块错误；`partial` 必须显式二次确认（`allowPartial`）才能导入；历史支持真实总数、游标分页与加载更多。v0.10.1 起数学公式经规范化后用 KaTeX 渲染（历史批次无需迁移）。v0.11.0 起导入记录可永久删除（仅删记录保留内容 / 同时删内容，遵守引用阻断与文件清理警告）。v0.16.0 起可从上传原文修复缺题/残题（`imports.repairSource`、提交前自动探测；纯图片/无文本扫描件不保证）。详见下方「导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）」与「删除与归档（v0.11.0）」。 |
 | AI 补全（v0.12.0） | 提交后自动在后台做三阶段补全（不阻塞提交）：题目分类字段（subject / 题型复核 / difficulty / tags / explanation）→ 缺答案双解与验证（一致 `ai_verified`、冲突 `ai_conflict`+draft、`unresolved`）→ 按原题生成相似子题（相似题数量 0–3、默认 1）。可手动 `imports.enrich` 重跑；进度、汇总与失败重试见「AI 补全与来源（v0.12.0）」。 |
 | 知识库 | **已导入资料的浏览/检索/讲义/删除页**，不再提供独立导入入口；所有资料通过导入中心导入并一次保存资料正文+分块+标签+导入批次 id，作为模型参考资料（文本导入正文为完整原文；页面导入为明确标注的题目索引文本，非完整原文）。导师工具 `learn_search_knowledge` 按会话标签检索带出处的片段；支持永久删除资料（清理可确定答案出处引用，不影响题目/知识树/作答）；v0.13.0 起支持 Markdown 正文编辑回写（re-chunk/audit/清 answerRef）、字段级截断提示与 indexOnly 检索标记。 |
-| 生成讲义 | 知识库中的「一键生成讲义」按当前标签汇总资料、知识树知识点和例题，生成带来源引用、可编辑下载 Markdown 的讲义，并保存回知识库；素材覆盖不完整或正文被截断时会明确提示；受每日 AI 上限与后台任务记录约束；v0.13.0 起同范围并发生成共享一次 AI 调用（单飞）、显式 tag、来源引用后验与节点范围约束；顺序重新生成仍可新建。 |
-| 设置 | 外观（主题/动效/晨雾/高对比）、学习节奏、AI 自动化与每日上限、后台模型、任务记录、JSON 备份导出；v0.13.0 起移除 autoCapture 开关、显示今日预算与刷新 ai.status、中文 job kind、版本从 bootstrap 读取；备份仅导出（无恢复，UI 明示不含恢复/附件）。 |
+| 生成讲义 | 知识库中的「一键生成讲义」按当前标签汇总资料、知识树知识点和例题，生成带来源引用、可编辑下载 Markdown 的讲义，并保存回知识库；素材覆盖不完整或正文被截断时会明确提示；受后台任务记录约束，AI 调用仍计量（v0.16.0 起无每日次数上限）；v0.13.0 起同范围并发生成共享一次 AI 调用（单飞）、显式 tag、来源引用后验与节点范围约束；顺序重新生成仍可新建。 |
+| 设置 | 外观（主题/动效/晨雾/高对比）、学习节奏、AI 自动化、后台模型、任务记录、JSON 备份导出；v0.13.0 起移除 autoCapture 开关、中文 job kind、版本从 bootstrap 读取；v0.16.0 起**移除每日 AI 次数上限控件（不显示/不保存 dailyAiLimit）**，改为显示「今日 AI 花费」人民币估算 + 今日调用次数 + 价格口径说明与刷新 ai.status；备份仅导出（无恢复，UI 明示不含恢复/附件）。 |
+| AI 花费（v0.16.0） | 移除每日 AI 次数上限与 `AI_BUDGET_EXCEEDED` 阻断（`dailyAiLimit=0` 不再关闭 AI；`budgetBlocked`/`budgetLimit` 仅 legacy 兼容、不再阻断）；`ai.budget` 返回今日调用次数 + 今日 token 用量 + `estimatedCost`（人民币估算，按模型/北京时间峰谷价，隐藏 token 仅内部估算用）。“今日 AI 花费”显示 `￥` 估算与调用次数，并标注“按当前模型价格估算，实际账单以服务商为准”。 |
 | AI 导师 | 独立 `ds-learn-tutor` 预设：复制标准预设完整工具组合（含 todo、web、文档、子代理、工作流等）并加入 `learn_*` 工具；Computer Use 沿用 DSH CUA 默认机制（macOS/Windows 的 `cua_run_code`）。Learn 内不提供预设切换入口；v0.13.0 起 `learn_record_answer` 对不可自动判分题拒绝假成功、`learn_search_bank` 返回选项/状态/冲突/父题等并优先会话标签、`learn_add_knowledge` 正确 update、`learn_search_knowledge` 标注 indexOnly/inputMode。 |
 
 ## 安装
@@ -47,20 +48,20 @@ dsh plugin add /绝对路径/dsh-ds-learn
 3. **建题**：进入题库 → 新建题目；单选题、判断题、填空题、数值题可自动判分；简答/计算/论述需要智能批改或自评。
 4. **做测验**：进入测验 → 在当前标签范围里为八种题型分别填数量（基础模式仅单选/多选/判断/填空/数值可用；简答/计算/论述需智能模式）→ 选限时 → 基础做题或智能做题。智能模式不够某题型时，AI 会按该题型生成相似变式补齐，仍不足会明确提示缺少的题型。交卷后生成报告，错答自动进错题库并更新知识点；AI 后台上限用尽时基础做题仍完全可用。
 5. **看知识树**：进入知识树；点击节点查看掌握度、证据、笔记、附知识点与关联题目；可添加知识点/关系；导入统一跳转导入中心（v0.10.0 导入关键路径不再自动抽取知识点/关系，旧批次或手动添加的节点仍可查看与确认）。AI 整理的待确认节点会以虚线显示，确认后才进入正式掌握度统计。
-6. **导入资料**：进入导入中心；拖入文件/粘贴文本/粘贴分享链接 → 后台题目优先任务（逐页/逐块只提取题目与材料已有答案）→ 预览（已分析 x/y 块、失败/阻断块与逐块错误）→ 选择要入库的题目 → 完整时确认；`partial` 需勾选「仅导入已完成部分」二次确认。可在进度面板或导入历史暂停/继续/取消/重试未完成块（重试只补未完成块）；历史支持加载更多，进行中与需处理的记录排在前面。可在「最近导入」撤销未产生作答数据的批次。AI 不可用/额度不足时不会生成假题目，原文/页面保留可恢复后重试。全文转写、知识点/关系、答案区/知识库匹配不在预览关键路径自动执行；确认提交后 v0.12.0 会自动启动后台 AI 补全（题目字段分类、缺答案双解验证与相似题），详见下方「AI 补全与来源（v0.12.0）」。
+6. **导入资料**：进入导入中心；拖入文件/粘贴文本/粘贴分享链接 → 后台题目优先任务（逐页/逐块只提取题目与材料已有答案）→ 预览（已分析 x/y 块、失败/阻断块与逐块错误）→ 选择要入库的题目 → 完整时确认；`partial` 需勾选「仅导入已完成部分」二次确认。可在进度面板或导入历史暂停/继续/取消/重试未完成块（重试只补未完成块），缺题/残题可从上传原文修复（见「原文修复（v0.16.0）」）；历史支持加载更多，进行中与需处理的记录排在前面。可在「最近导入」撤销未产生作答数据的批次。AI 不可用/服务异常时不会生成假题目，原文/页面保留可恢复后重试。全文转写、知识点/关系、答案区/知识库匹配不在预览关键路径自动执行；确认提交后 v0.12.0 会自动启动后台 AI 补全（题目字段分类、缺答案双解验证与相似题），详见下方「AI 补全与来源（v0.12.0）」。
 7. **知识库与讲义**：知识库只管理已导入资料；要导入新材料请到导入中心（知识库页的「去导入中心」会跳转）。导入中心确认时同时保存知识库资料与所选题目（旧预览如含知识点/关系可一并保存）；文本导入的资料正文是原始文本，PDF/图片/Office 因无全文转写，正文为明确标注的「题目优先索引文本」（非完整原文）。之后可在知识库查看资料/标签/导入批次、下载文档，或点「一键生成讲义」汇总当前标签下的资料、知识树与例题生成讲义。
 8. **返回 DSH**：顶栏的「返回 DSH」按钮调用 DSH 的原生面板切换；会话页本身就是 DSH 原生会话，原生侧栏始终可见。想再进学习工作台，点原生侧栏置顶的 DS Learn。
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源（真实批 `imp_c33da686…` 已补全至 done）；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 新增逐题详细解析、错题知识点自动归类，并真实修正 Q5 错误答案/误判（真实库已迁至 v12，见「详细解析、错题知识点与数据修正（v0.15.0）」）。v0.15.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 安装（`application:"applied"`，version 0.15.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 新增原文修复、取消每日次数上限与真实 AI 花费估算（真实库已为 v12，142+241 原题等最终数据见「原文修复、取消限额与真实花费（v0.16.0）」）。v0.16.0 已通过 `plugin_manager` `remove_bundle` + `install_bundle` 重载（`application:"applied"`，version 0.16.0；`include:ds-learn` 与 `include:preset-ds-learn-tutor` 均 `enabled=true / fiberPhase=active`），页面刷新后生效。
 
 ### 关键路径（已启用）
 
 - **PDF / 图片 / Word / Excel**：只做格式转换的页面渲染（PDFKit / DSH LibreOffice / sips；不做本地文字提取/OCR），页面图片直接交给支持视觉的 AI。每页 1 个窗口、每块 1 次 `analyzeImport({ stage: 'questions', reasoningEffort: 'off' })`；只返回题目（题干、题型、选项、材料已有答案、题号），单块不自动二分，也不追加修复调用。输出档位：首轮 `maxTokens` 16000，重试第 1 轮 24000、第 2 轮 32000（正常最多 2 次 retry，`retryCount ≥ 2` 拒绝；实际请求值按路由 `cfg.maxTokens` 夹取）。reasoning 请求 `off`，路由不支持时按 `off → low → 不显式指定` 降级（只解析调用配置，不额外发模型请求）。**TXT/MD/CSV/JSON** 原文分块后逐块同样只走 `stage: 'questions'`。
 - 空题约束：`questions` 为空时必须带 1–200 字的 `noQuestionsReason` 且模型原始数组就是空，才算合法无题页/块；空数组无理由、或模型返回了题但全部未通过校验，都记块失败 `AI_EMPTY_QUESTIONS`，不伪装成功。
 - 完成块立即写入 `import_chunks`；某块失败只标该块 `failed`，其他块继续，已成功页/块的结果保留（不会因为其他块失败而整批丢弃）。
-- 状态：全部块 `done` 才 `preview_ready`；有成功也有失败/阻断/未完成是 `partial`；全部未成功且被额度/预算阻断是 `blocked`，否则 `failed`。块级失败带 code/message（`chunkFailures`），进度带已分析/失败/阻断块索引与每块错误。
+- 状态：全部块 `done` 才 `preview_ready`；有成功也有失败/阻断/未完成是 `partial`；全部未成功且历史 `budgetBlocked` 标记为 `blocked`（v0.16.0 起不再产生新的额度阻断），否则 `failed`。块级失败带 code/message（`chunkFailures`），进度带已分析/失败/阻断块索引与每块错误。
 
 ### 数学公式（v0.10.1）
 
@@ -81,10 +82,10 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ### 预算、上限、重试与历史
 
-- 每日 AI 上限默认 30 次（可在设置调整）；所有后台 AI 请求（成功/失败/运行中，`kind='status'` 探测除外）都计入。每个请求一行 `ai_jobs`，带 batch/run/stage、finishKind、maxTokens、reasoningEffort 与 usage（输入/输出/总/缓存/reasoning tokens）。界面「今日 AI 额度」条与 `ai.budget` 显示已用/上限/重置时间。
-- **每批调用硬上限 = `max(3, 块数 × 3)`**（页面模式即 `页数 × 3`，覆盖首轮与重试）；达到后把尚未处理的块标 `blocked` 并停止。启动前与重试前都校验当日剩余额度；额度为 0 时以 `AI_BUDGET_EXCEEDED` 拒绝并给出重置时间，不创建新任务、不消耗。额度/预算中断会把未处理块标 `blocked`（`budgetBlocked=true`）并保留已完成块；额度恢复后可通过 `resume`/`retry` 续跑未完成块（仍受每批 cap 与重试次数约束）。
-- 页面/图片模式**没有单独的页数或像素硬上限**（旧本地文本路径的 PDF 1000 页限制不适用于页面模式）；实际受 42MB 单文件上限、每日额度与每批调用上限约束。
-- `pause` 在块间生效；`resume` 继续未完成块（额度阻断恢复后也走此路径）；`retry` 只把 `failed`/`blocked` 重置为 `pending`，`done` 不重跑；正常最多重试 2 轮（第 1 轮 24000、第 2 轮 32000 tokens），之后拒绝；额度中断的 `blocked` 在额度恢复后可续跑。运行中、暂停中、无原文/页面、无额度、已提交/撤销/取消等会被拒绝并给原因。`cancel` 在块间生效并保留已完成结果；已有 `done` 块的取消批次读取层按 `partial` 展示、可打开预览，但提交必须显式 `allowPartial`。刷新/重启后会尝试恢复当前学习区未暂停的 `queued`/`analyzing` 任务（best-effort）。
+- **v0.16.0 起不再有每日 AI 次数上限**，`dailyAiLimit` 不生效、`dailyAiLimit=0` 不再关闭 AI；所有后台 AI 请求（成功/失败/运行中，`kind='status'` 探测除外）仍逐条写入 `ai_jobs`，带 batch/run/stage、finishKind、maxTokens、reasoningEffort 与 usage。界面「今日 AI 花费」条与 `ai.budget` 显示今日调用次数/估算人民币花费/重置时间（估算非账单）。
+- 旧的每批调用 `budgetLimit` 与 `budgetBlocked` 仅保留 legacy 兼容，不再阻断新任务；旧的 `blocked` 状态仍可读取/重试，但不会再因额度/预算产生新阻断。`AI_BUDGET_EXCEEDED` 阻断与额度启动/重试校验已移除。
+- 页面/图片模式**没有单独的页数或像素硬上限**（旧本地文本路径的 PDF 1000 页限制不适用于页面模式）；实际受 42MB 单文件上限约束。
+- `pause` 在块间生效；`resume` 继续未完成块；`retry` 只把 `failed`/`blocked` 重置为 `pending`，`done` 不重跑；正常最多重试 2 轮（第 1 轮 24000、第 2 轮 32000 tokens），之后拒绝。运行中、暂停中、无原文/页面、已提交/撤销/取消等会被拒绝并给原因（不再检查每日额度）。`cancel` 在块间生效并保留已完成结果；已有 `done` 块的取消批次读取层按 `partial` 展示、可打开预览，但提交必须显式 `allowPartial`。刷新/重启后会尝试恢复当前学习区未暂停的 `queued`/`analyzing` 任务（best-effort）。
 - 历史用 `imports.listPage` 的 `limit` + 不透明 `cursor`（seen-set）分页（默认 30、最大 100），返回真实 `total`、`hasMore`、`nextCursor`；游标携带已返回的 seen 集合，跨页期间状态变化不重复返回已见项，未读项按最新排序继续返回。排序：进行中（`queued`/`analyzing`/`answering`）优先 → `failed`/`partial`/`blocked`（及已有 `done` 块的 `cancelled`、旧 `preview_ready` 带失败/阻断/额度标记）→ `preview_ready` → 其他，再按 `created_at DESC`、`id DESC`。界面用真实 `total` 显示「已显示 x / 共 y 条」并支持「加载更多」；活跃任务与失败加载会自动轮询。
 
 ### 同步/后台边界（不是「立即返回」）
@@ -230,6 +231,37 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - 真实库 v12：142 题 / 1 quiz / 5 attempts / 1 report / 10 nodes / 10 question_nodes / 5 条 applied runs / 3 explanation_docs / 122 ai_jobs。
 - 边界：DSH 原生顶栏 blank 会话 `hideChrome` 仍由 DSH 决定；解析生成失败/修复需额外调用、失败不缓存；旧 Q5 contradict 缓存仅保留历史哈希、当前 target 不用；Q5 旧 hash 解释不是当前展示；旧 `aiAnalysis` 因改判清空需重新分析；错题归类依赖 AI 高置信判断；Q5 修正/改判是真实操作（非只读）。
 
+## 原文修复、取消限额与真实花费（v0.16.0）
+
+> v0.16.0 已在真实库上多次运行原文修复并写入数据（非只读）：真实库 v12，最新批 241 题全 active，全局 pending 0 / missing 0 / conflict 0。操作前备份 `/tmp/dslearn-v016-pre-repair-20261227-215616.sqlite`。详见 [docs/verification.md](docs/verification.md)。
+
+### 根因与原文修复（`imports.repairSource`）
+
+- 根因：page 窗口切在题目中间（例：第 7 页 q2 只有 A/B，C/D/答案 C 在下一页开头被丢）；后续 AI 对残题重解产生 missing/conflict。官方原文完整，是 importer 丢了内容。
+- 新增 `src/host/import-source-repair.ts`：自包含 DOCX（zip EOCD / central directory + zlib inflate + document.xml；不依赖 mammoth，修打包 `Dynamic require of url`）、PDF（unpdf）、TXT/MD 文本提取与 source parser；解析题号、单选/多选/判断/计算/简答、A–H 选项、正确答案/参考要点答案/课本要点答案/要点答案、多小问 `(1)(2)…` 拆分；截断标记仅匹配明确页截断文字（避免“截断误差”误伤）。
+- `imports.repairSource` RPC；提交前自动从原文修复 preview；manual 答案不覆盖、完整题不改；恢复题干/选项/答案，置 `material`/`ready`/`active`、清 draft；多小问/主观题有处理；enrichment 统计持久化 `answerTargetIds`、重复 repair 幂等、`answers.total` 保持 54；修复后无缺失时 `state=done`/`retryable=false`。
+- UI：Import 批次新增「从原文修复缺题」按钮（有 missing/conflict 且非 enrichment active；loading/防重复/inline 错误/成功 toast「从原文匹配 X 题，修复 Y 题，仍缺 Z 题」/await 刷新列表+花费+preview，保留选择）；旧 `budgetBlocked` 进度不再显示 `callsUsed/budgetLimit` 分数；全局 client 已无额度/预算可见文案；ExplanationModal/Bank 文案改“产生花费 / AI 服务受限”。
+- 真实 repair 多次：首次 matched69/updated39/skipped31/remaining2；解析增强后 matched26/updated26/remaining0；统计修复后 matched24/updated24（true_false options 反复问题）；最终幂等 matched0/updated0/skipped0/remaining0。最终最新批次 241 题全 active：material 207 / ai_verified 32 / ai_adjudicated 1 / manual 1；全局 missing 0 / ai_conflict 0 / needs_review 0；enrichment done、answers 54/54/0/0、classification 241、similar created217/duplicates11。历史 7 missing + 2 conflict 已恢复。
+- 例子：`q_2f3e6797` 原只有 A/B → 现 A–D + 答案 C；计算题 `q_d312` 从“题干在本页被截断”恢复为完整“（2）甲公司流动资本…年周转价值总额多少万元？”+ 原文要点答案；名词解释 `q_1e7f…` 用 `课本要点答案` 修复。
+- 边界：纯图片/无文本扫描件不保证 source repair（仍回退既有 AI 路径）。
+
+### 取消每日次数上限
+
+- 移除 `ai.ts` / `service` 全部 `dailyAiLimit` / `remainingToday` / `AI_BUDGET_EXCEEDED` 阻断（callJson、导入分析/补齐、自动确认、解析、知识点 worker 等）；`dailyAiLimit=0` 不再关闭 AI；Settings 不显示/不保存该控件；`budgetBlocked` / `budgetLimit` 仅 legacy 兼容、不再阻断、新状态 false；旧 budgetBlocked 文案改“AI 服务异常”。v0.12/v0.14 历史章节中的预算阻断描述为当时行为。
+- **取消的是每日调用次数上限，不是无限免费**：真实 AI 调用仍会计量并估算花费。
+
+### 真实价格花费（估算）
+
+- 新增 `src/shared/ai-pricing.ts`，口径对齐 `~/.dsh/profiles/desktop/tools/day-cost.js`：价格 元/百万 tokens；flash / v4-flash idle {hit 0.02 / miss 1 / out 4}、peak {0.04 / 2 / 8}；v4-pro idle {0.15 / 4.5 / 13.5}、peak {0.3 / 9 / 27}；北京时间工作日 9–12、14–18 为 peak，周末 idle；miss = input + cacheWrite、hit = cacheRead、out = output，除 1e6；provider 前缀/version 后缀按已知模型最长前缀匹配，未知回退 flash。
+- `AiBudgetInfo` 新字段：`usedToday` / `runningToday` / `failedToday` / `resetAt` / `inputTokens` / `outputTokens` / `cacheReadTokens` / `cacheWriteTokens` / `totalTokens` / `estimatedCost`（无 `dailyLimit` / `remainingToday`）。Settings / Import 显示「今日 AI 花费」人民币估算（<1 四位、≥1 两位，如 ￥1.45）+ 今日调用次数 + “按当前模型价格估算，实际账单以服务商为准”；不再显示 token 花费/额度控件；隐藏 token 只用于内部估算。
+- 当前真实 `ai.budget` 快照：`usedToday=456`、`estimatedCost=1.446095`（input 521085 / output 229947 / cacheRead 261120 / cacheWrite 0 / total 1012152；今日历史 runs 456；`resetAt=2026-12-27T16:00:00Z`）。**估算非账单。**
+- 真实库最终只读核对：questions 600（312 原题 + 288 AI 子题）、quizzes 3、attempts 14、ai_jobs 456（done 429 / failed 27）、pending 0 / missing 0 / conflict 0；answer_source：material 219、ai_verified 73、ai_adjudicated 15、manual 5、ai_generated 288；最新批 done 54/54。
+
+### 验证与边界
+
+- 离线：`tsc --noEmit` exit 0；`node --test` **467/467**；build 成功；`check` 45/45。新增 `ai-pricing`（3）、`client-import-repair`（4）、`import-source-repair-bundle`（2）、`import-source-repair`（11）及回归；独立审查：后端 P1（宽泛“截断”误伤）/P2（版本后缀价格）已修；UI P1（旧限额文案/竞态/刷新时序/重复标题）已修；测试复核 PASS（低风险：`dailyAiLimit=0` 对 autoConfirm/explain/import enrich 无直测；docx 跨页主测试是 txt fixture；真实修复已验证）。
+- 边界：纯图片/无文本扫描件不保证 source repair；真实修复已验证但未覆盖所有扫描排版；真实价格是估算、以服务商账单为准；真实 repair 写入了真实库（非只读）。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -248,10 +280,10 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **原生主区域壳层**：早期版本的全屏 overlay + 自绘侧栏已废弃。Learn 页面现在注册在 DSH 的 `main` 槽位（key `ds-learn`），用页内顶栏切换学习区/科目和页面；不再覆盖 DSH 原生侧栏、不再测量或改动原生布局，也不注册 `shell.overlay`。DSH 原生侧栏的折叠按钮正常生效（缩成 DSH 自己的 rail），DSH 原生审批/追问/设置模态天然显示在 Learn 页面之上。AI 导师打开的是 DSH 原生 conversation；从 Learn 页面点「AI 导师」或「新对话」会切换到该会话，再点原生侧栏的 DS Learn 回到上次的学习页面。
 - **工作区可见性**：Learn 内学习区的题库、错题、知识树、测验、导入、搜索按学习区 ID 严格隔离；DSH 原生侧栏保持可见，因此也会列出所有底层 DSH 工作区和会话（包括学习区工作区；这是 DSH 原生会话管理的入口）。DSH 没有工作区可见性开关，不把它当作安全边界。
 - **预设切换**：当当前会话属于 DS Learn 导师会话（从 Learn 创建/打开，或由投影/本地记录确认是 `ds-learn-tutor`）时，会把原生空白会话 hero 的预设选择位替换为固定的「DS Learn Tutor · 预设已固定」标识；选中非导师会话时恢复原生选择器。DS Learn 的新会话总是显式指定 `ds-learn-tutor`；首个 turn 之后 DSH 自身锁定预设。Host 层没有额外的防篡改校验（DSH 未暴露 pre-select hook），因此这是界面级固定，不是安全边界。
-- **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用且 `dailyAiLimit > 0`（默认 30 次/日）；额度用尽或模型不可用时页面会如实提示，不回退本地文本识别，也不会生成假题目。导入启动与重试在额度为 0 时会被拒绝并显示重置时间；单纯代码判分的客观题仍可正常作答。智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
+- **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用；v0.16.0 起不再有每日 AI 次数上限，`dailyAiLimit`（含 0）不再关闭/限额 AI；模型不可用时页面如实提示，不回退本地文本识别、不生成假题目。`ai.budget`/设置「今日 AI 花费」只提供今日调用次数与估算人民币花费（按当前模型价格估算，实际账单以服务商为准）。单纯代码判分的客观题仍可正常作答；智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.15.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **445/445** 通过（新增 `test/ai-explanation-knowledge.test.mjs`、`test/client-explanation-modal.test.mjs`、`test/client-navigation-reset.test.mjs`、`test/v015-explain-knowledge.test.mjs` 等）。**v0.15.0 真实运行（有真实 AI 调用与写入，非只读）**：真实库已迁至 v12；142 题 / 1 quiz / 5 attempts / 1 report / 10 nodes / 10 question_nodes / 5 applied knowledge runs / 3 explanation_docs / 122 ai_jobs（今日 122/500）；Q1 详细解析 4 steps / 5 formulas / 5 mistakes / agrees / ready（再次 get cached=true、0s、job 不增），Q5 修正后 6 steps / 3 formulas / 3 mistakes / agrees / ready；Q5 原 answer=0 已修为 3/2（answerSource=manual），quizzes.regrade 后该测验 report 0/5、correctCount 0 / wrongCount 5 / accuracy 0 / status graded（旧 aiAnalysis 清空）；4 道错题 backfill + Q5 改判自动归类共 5 条 applied runs；当前真实库只读：142 题全部 active，原题 answer_source ai_verified 41 / ai_adjudicated 14 / material 12 / manual 4（AI 子题 71 ai_generated）。**v0.14.0 真实自动确认**、**v0.13/v0.12/v0.10 历史**保留；v0.15.0 已安装（`application:"applied"`，version 0.15.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.16.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **467/467** 通过（新增 `test/ai-pricing.test.mjs`、`test/client-import-repair.test.mjs`、`test/import-source-repair-bundle.test.mjs`、`test/import-source-repair.test.mjs` 及回归）。**v0.16.0 真实原文修复（已写入真实库，非只读）**：真实库 v12；最新批 241 题全 active（material 207 / ai_verified 32 / ai_adjudicated 1 / manual 1），全局 missing 0 / ai_conflict 0 / needs_review 0；enrichment done、answers 54/54/0/0、classification 241、similar created217/duplicates11；真实 repair 首次 69 matched / 39 updated / 31 skipped / 2 remaining，解析增强后 26/26/0，统计修复后 24/24，最终幂等 0/0/0/0；全局 questions 600、quizzes 3、attempts 14、ai_jobs 456（done 429 / failed 27）；`ai.budget` 当前 usedToday 456、estimatedCost 1.446095（input 521085 / output 229947 / cacheRead 261120 / cacheWrite 0 / total 1012152；resetAt 2026-12-27T16:00:00Z）。**v0.15.0 详细解析/Q5 修正与 v0.14/v0.13/v0.12/v0.10 历史**保留；v0.16.0 已重载插件（`application:"applied"`，version 0.16.0；两个 include 均 `enabled=true / fiberPhase=active`），页面刷新后生效。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

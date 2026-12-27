@@ -2649,11 +2649,11 @@ function BankWorkspace({ spaceId, wrongMode }: { spaceId: string; wrongMode: boo
           <div className="dsl-bank-auto-body">
             <div className="dsl-bank-auto-stage">
               <h3>已通过 AI 双解校验的题</h3>
-              <p>直接确认并转正，不再额外调用 AI，也不消耗每日 AI 额度。</p>
+              <p>直接确认并转正，不再额外调用 AI。</p>
             </div>
             <div className={cx('dsl-bank-auto-stage', !autoConfirmIncludeConflicts && 'is-skipped')}>
               <h3>冲突题（AI 复核裁决）</h3>
-              <p>AI 复核会消耗每日 AI 额度；只有高置信且通过校验才会写入答案并自动确认，其余继续保留待确认。</p>
+              <p>AI 复核会再次调用 AI（产生花费）；只有高置信且通过校验才会写入答案并自动确认，其余继续保留待确认。</p>
             </div>
             <label className={cx('dsl-bank-auto-option', autoConfirmBusy && 'is-disabled')}>
               <input
