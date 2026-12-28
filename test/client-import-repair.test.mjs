@@ -88,3 +88,13 @@ test('client source has no visible quota/budget wording or old daily-limit contr
   assert.match(settings, /今日调用 \{budget\.usedToday\} 次/)
   assert.match(settings, /按当前模型价格估算|budgetGuidance\(budget\)/)
 })
+
+test('import delete modal allows content deletion with learning history and explains irreversible history removal', () => {
+  assert.match(importSource, /<strong>删除记录与内容<\/strong>/)
+  assert.match(importSource, /删除记录与内容（同时删除这些题相关的作答记录和测验题目条目）；删除后不可恢复，错题不保留。/)
+  assert.doesNotMatch(importSource, /若内容被作答、测验或其他内容引用占用，此选项会被禁用并列出原因/)
+  assert.match(importSource, /disabled=\{deleting \|\| !deleteContentPlan \|\| deleteContentPlan\.disabled\}/)
+  assert.match(importSource, /\(!deleteImpact\.canDeleteRecord \|\| !deleteImpact\.canDeleteContent\) && deleteImpact\.blockers\.length > 0/)
+  assert.match(importSource, /\{deleteNotes\.map\(\(note, index\) => <li key=\{index\}>\{note\}<\/li>\)\}/)
+  assert.match(importState, /将隐藏 \$\{impact\.aiJobs\} 个 AI 任务记录/)
+})

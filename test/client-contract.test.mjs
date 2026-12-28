@@ -66,14 +66,14 @@ test('question bank labels every question as 原题 or AI 生成, and the tutor 
   assert.match(tools, /parentQuestionId/)
 })
 
-test('return button is shown only for Learn tutor sessions, in the header and in the blank-session hero', () => {
-  assert.match(src, /conversation\.session\.header\.actions/)
-  assert.match(src, /id: 'ds-learn\.back'/)
-  assert.match(src, /conversation\.hero\.options/)
-  assert.match(src, /id: 'ds-learn\.hero-back'/)
-  assert.match(src, /LearnSessionBackButton/)
-  assert.match(src, /if \(preset !== 'ds-learn-tutor' && !known\) return null/)
-  assert.match(src, /useSessions\(\(state: any\) => state\?\.byId\?\.\[sessionId \?\? ''\]\?\.projectionValues\?\.agentPreset\)/)
+test('a single persistent leading return button replaces the legacy conditional return slots', () => {
+  assert.doesNotMatch(src, /conversation\.session\.header\.actions/)
+  assert.doesNotMatch(src, /conversation\.hero\.options/)
+  assert.doesNotMatch(src, /id: 'ds-learn\.back'/)
+  assert.doesNotMatch(src, /id: 'ds-learn\.hero-back'/)
+  assert.match(src, /conversation\.header\.leading/)
+  assert.match(src, /id: 'ds-learn\.leading-back'/)
+  assert.match(src, /LearnWorkspaceLeadingButton/)
   assert.match(src, /selectPanel\?\.\('ds-learn'\)/)
 })
 

@@ -549,6 +549,7 @@ button.dsl-tag:hover { color: var(--dsl-accent); border-color: var(--dsl-accent-
 /* Native conversation header action: return to Learn. Uses DSH tokens (outside .dsl-root). */
 .dsl-session-back { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.35)); border-radius: 8px; background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.10)); color: var(--dsw-alias-label-primary, inherit); font: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer; }
 .dsl-session-back:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.18)); }
+.dsl-session-leading-back { flex: none; padding: 0 8px; }
 
 /* Session ↔ tag manager in the Learn shell. */
 .dsl-session-manager { display: flex; flex-direction: column; gap: 9px; max-height: min(58vh, 540px); overflow: auto; overscroll-behavior: contain; padding-right: 2px; }

@@ -6,7 +6,7 @@ import {
   enrichmentPresentation, enrichmentProgressSummary, enrichmentScopeSummary, enrichmentTrigger,
   formatEstimatedCost, importSourceRepairAvailable, importSourceRepairSummary,
   effectiveBatchStatus, filterTombstonedImports, hasActiveBatches, importCountsHistoricalChanged,
-  importCountsTotal, importDeleteAction, importDeleteImpactNotes, importDeleteModePlan,
+  importCountsTotal, importDeleteAction, importDeleteHistoryNote, importDeleteImpactNotes, importDeleteModePlan,
   importDeleteResultNotice, importDisplayCounts, importUndoAction, isEffectivePartial, isEnrichmentActive,
   isEnrichmentStateUnknown, isTrackedImportBatch,
   MAX_EMPTY_IMPORT_PAGES, mergeFirstPageBatches, mergeImportBatches, mergeImportPage, orderedChunkFailures,
@@ -358,6 +358,7 @@ function deleteImpact(overrides = {}) {
     canUndo: false,
     blockers: [],
     messages: [],
+    history: { attempts: 0, wrongAttempts: 0, quizItems: 0, quizzes: 0 },
     ...overrides,
   }
 }
@@ -419,14 +420,35 @@ test('committed delete offers record-only by default and disables content remova
 
   const blocked = deleteImpact({
     canDeleteContent: false,
-    blockers: [{ kind: 'question', entityId: 'q1', label: '第 1 题', count: 1, message: '该题已有作答记录' }],
+    blockers: [{ kind: 'node', entityId: 'n1', label: '共享知识点', count: 1, message: '共享知识点仍被其他内容引用' }],
   })
   const blockedRecord = importDeleteModePlan(committed, blocked, 'record')
   assert.equal(blockedRecord.disabled, false)
   const blockedContent = importDeleteModePlan(committed, blocked, 'content')
   assert.equal(blockedContent.disabled, true)
-  assert.match(blockedContent.reason, /已有作答记录/)
+  assert.match(blockedContent.reason, /共享知识点/)
   assert.equal(importDeleteModePlan(committed, deleteImpact({ canDeleteRecord: false }), 'record').disabled, true)
+})
+
+test('content deletion stays available with learning history and explains exactly what is removed', () => {
+  const committed = batch({ status: 'committed' })
+  const history = { attempts: 5, wrongAttempts: 3, quizItems: 2, quizzes: 2 }
+  const impact = deleteImpact({
+    history,
+    blockers: [{ kind: 'question', entityId: 'q1', label: '第 1 题', count: 1, message: '旧引用提示' }],
+  })
+  const plan = importDeleteModePlan(committed, impact, 'content')
+  assert.equal(plan.disabled, false)
+  assert.equal(plan.removeContent, true)
+  const notes = importDeleteImpactNotes(committed, impact, 'content').join('\n')
+  assert.match(notes, /将删除 5 条作答记录（其中 3 条答错）、2 个测验题目条目；受影响的 2 场测验会重新计算，没有剩余题目的测验会被删除。/)
+  assert.match(notes, /删除后不可恢复；作答记录与错题不会保留。/)
+  const keepNotes = importDeleteImpactNotes(committed, impact, 'record').join('\n')
+  assert.doesNotMatch(keepNotes, /将删除 5 条作答记录|作答记录与错题不会保留/)
+  assert.equal(
+    importDeleteHistoryNote({ attempts: 0, wrongAttempts: 0, quizItems: 0, quizzes: 0 }),
+    '不会删除作答记录或测验题目条目。',
+  )
 })
 
 test('non-committed records only delete the record and undone residual cleanup follows canDeleteContent', () => {
@@ -449,13 +471,13 @@ test('non-committed records only delete the record and undone residual cleanup f
     status: 'undone',
     counts: { questions: 2, nodes: 0, edges: 0, documents: 0 },
     canDeleteContent: false,
-    blockers: [{ kind: 'question', entityId: 'q1', label: '第 1 题', count: 1, message: '该题已有作答记录' }],
+    blockers: [{ kind: 'node', entityId: 'n1', label: '共享知识点', count: 1, message: '共享知识点仍被其他内容引用' }],
   })
   const blockedCleanup = importDeleteModePlan(undone, blockedResidual, 'record')
   assert.equal(blockedCleanup.cleanupResidual, true)
   assert.equal(blockedCleanup.removeContent, false)
   assert.equal(blockedCleanup.disabled, true)
-  assert.match(blockedCleanup.reason, /已有作答记录/)
+  assert.match(blockedCleanup.reason, /共享知识点/)
 
   const noResidual = importDeleteModePlan(undone, deleteImpact({
     status: 'undone', counts: { questions: 0, nodes: 0, edges: 0, documents: 0 },

@@ -61310,31 +61310,6 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     const ownedQuestions = new Set(owned.questions);
     const ownedNodes = new Set(owned.nodes);
     const ownedEdges = new Set(owned.edges);
-    for (const questionId of owned.questions) {
-      const question = this.one("SELECT content FROM questions WHERE id=? AND space_id=?", questionId, spaceId);
-      if (!question) continue;
-      const label = compactLabel(question.content) || questionId;
-      const attempts = Number(this.one("SELECT COUNT(*) AS n FROM attempts WHERE question_id=?", questionId)?.n ?? 0);
-      if (attempts > 0) {
-        blockers.push({
-          kind: "question",
-          entityId: questionId,
-          label,
-          count: attempts,
-          message: `\u9898\u76EE\u300C${label}\u300D\u5DF2\u6709 ${attempts} \u6761\u4F5C\u7B54\u8BB0\u5F55\uFF0C\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002`
-        });
-      }
-      const quizItems = Number(this.one("SELECT COUNT(*) AS n FROM quiz_items WHERE question_id=?", questionId)?.n ?? 0);
-      if (quizItems > 0) {
-        blockers.push({
-          kind: "question",
-          entityId: questionId,
-          label,
-          count: quizItems,
-          message: `\u9898\u76EE\u300C${label}\u300D\u5DF2\u88AB ${quizItems} \u4E2A\u6D4B\u9A8C\u5F15\u7528\uFF0C\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002`
-        });
-      }
-    }
     for (const nodeId of owned.nodes) {
       const node = this.one("SELECT title FROM nodes WHERE id=? AND space_id=?", nodeId, spaceId);
       if (!node) continue;
@@ -61390,6 +61365,25 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     };
     const answerRefs = this.questionIdsReferencingDocs(spaceId, owned.documents).length;
     const aiJobs = Number(this.one("SELECT COUNT(*) AS n FROM ai_jobs WHERE batch_id=?", batchId)?.n ?? 0);
+    const history = { attempts: 0, wrongAttempts: 0, quizItems: 0, quizzes: 0 };
+    if (owned.questions.length > 0) {
+      const placeholders = owned.questions.map(() => "?").join(", ");
+      const attemptRow = this.one(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN score < 0.5 AND graded_by NOT IN ('pending', 'unanswered') THEN 1 ELSE 0 END), 0) AS wrong
+         FROM attempts WHERE question_id IN (${placeholders})`,
+        ...owned.questions
+      );
+      const quizRow = this.one(
+        `SELECT COUNT(*) AS items, COUNT(DISTINCT quiz_id) AS quizzes
+         FROM quiz_items WHERE question_id IN (${placeholders})`,
+        ...owned.questions
+      );
+      history.attempts = Number(attemptRow?.total ?? 0);
+      history.wrongAttempts = Number(attemptRow?.wrong ?? 0);
+      history.quizItems = Number(quizRow?.items ?? 0);
+      history.quizzes = Number(quizRow?.quizzes ?? 0);
+    }
     const blockers = this.importContentBlockers(spaceId, owned);
     const active = IMPORT_ACTIVE_STATUSES.has(status);
     const canDeleteContent = !active && blockers.length === 0;
@@ -61399,9 +61393,12 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
     const contentTotal = counts.questions + counts.nodes + counts.edges + counts.documents;
     messages.push(contentTotal > 0 ? `\u5C06\u6E05\u7406\u672C\u6279\u6B21\u521B\u5EFA\u4E14\u4ECD\u5B58\u5728\u7684\u5185\u5BB9\uFF1A${counts.questions} \u9053\u9898\u3001${counts.nodes} \u4E2A\u77E5\u8BC6\u70B9\u3001${counts.edges} \u6761\u77E5\u8BC6\u5173\u7CFB\u3001${counts.documents} \u4EFD\u8D44\u6599\u3002` : "\u672C\u6279\u6B21\u5F53\u524D\u6CA1\u6709\u4ECD\u5B58\u5728\u7684\u5DF2\u5BFC\u5165\u5185\u5BB9\u3002");
     if (answerRefs > 0) messages.push(`\u5C06\u6E05\u7406 ${answerRefs} \u6761\u7B54\u6848\u51FA\u5904\u5F15\u7528\uFF08\u9898\u76EE\u548C\u7B54\u6848\u6B63\u6587\u4FDD\u7559\uFF09\u3002`);
+    if (history.attempts > 0 || history.quizItems > 0 || history.quizzes > 0) {
+      messages.push(`\u5C06\u5220\u9664 ${history.attempts} \u6761\u4F5C\u7B54\u8BB0\u5F55\uFF08\u5176\u4E2D ${history.wrongAttempts} \u6761\u9519\u9898\uFF09\u3001${history.quizItems} \u4E2A\u6D4B\u9A8C\u9898\u76EE\u6761\u76EE\uFF1B\u53D7\u5F71\u54CD\u7684 ${history.quizzes} \u573A\u6D4B\u9A8C\u5C06\u91CD\u7B97\uFF0C\u82E5\u6CA1\u6709\u5269\u4F59\u9898\u76EE\u4F1A\u5220\u9664\u8BE5\u6D4B\u9A8C\u3002`);
+    }
     if (aiJobs > 0) messages.push(`\u5C06\u9690\u85CF ${aiJobs} \u6761 AI \u5206\u6790\u4EFB\u52A1\u8BB0\u5F55\u5E76\u8131\u654F\uFF1B\u5F53\u65E5\u8C03\u7528\u989D\u5EA6\u4FDD\u6301\u4E0D\u53D8\u3002`);
     if (fileExists) messages.push("\u539F\u59CB\u5BFC\u5165\u6587\u4EF6\u4ECD\u5B58\u5728\uFF0C\u5220\u9664\u8BB0\u5F55\u65F6\u4F1A\u4E00\u5E76\u6E05\u7406\u3002");
-    if (blockers.length > 0) messages.push("\u5B58\u5728\u5F15\u7528\u6216\u5386\u53F2\u8BB0\u5F55\u963B\u65AD\uFF0C\u5F53\u524D\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002");
+    if (blockers.length > 0) messages.push("\u5B58\u5728\u5916\u90E8\u5F15\u7528\u963B\u65AD\uFF0C\u5F53\u524D\u4E0D\u80FD\u6E05\u7406\u672C\u6279\u6B21\u5185\u5BB9\u3002");
     if (active) messages.push("\u4EFB\u52A1\u4ECD\u5728\u8FD0\u884C\u6216\u5DF2\u6682\u505C\uFF0C\u8BF7\u5148\u53D6\u6D88\u5E76\u7B49\u5F85\u6536\u5C3E\u3002");
     else if (status === "committed" && blockers.length > 0) messages.push("\u4ECD\u53EF\u4EC5\u5220\u9664\u5BFC\u5165\u8BB0\u5F55\u5E76\u4FDD\u7559\u5DF2\u5BFC\u5165\u5185\u5BB9\u3002");
     else if (status === "undone" && blockers.length > 0) messages.push("\u5DF2\u64A4\u9500\u6279\u6B21\u4ECD\u6709\u6B8B\u7559\u5185\u5BB9\u88AB\u5F15\u7528\uFF0C\u9700\u8981\u5148\u5904\u7406\u5F15\u7528\u624D\u80FD\u5220\u9664\u8BB0\u5F55\u3002");
@@ -61417,7 +61414,8 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       canDeleteContent,
       canUndo,
       blockers,
-      messages
+      messages,
+      history
     };
   }
   listImportBatches(spaceId, limit = 30) {
@@ -61850,6 +61848,30 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         edges: owned.edges.length,
         documents: owned.documents.length
       };
+      const historyCleaned = {
+        attempts: impact.history.attempts,
+        wrongAttempts: impact.history.wrongAttempts,
+        quizItems: impact.history.quizItems,
+        deletedQuizzes: 0,
+        rebuiltQuizzes: 0
+      };
+      const affectedQuizIds = /* @__PURE__ */ new Set();
+      if (owned.questions.length > 0) {
+        const placeholders = owned.questions.map(() => "?").join(", ");
+        for (const row2 of this.all(
+          `SELECT DISTINCT quiz_id FROM quiz_items WHERE question_id IN (${placeholders})`,
+          ...owned.questions
+        )) if (row2.quiz_id) affectedQuizIds.add(String(row2.quiz_id));
+        for (const row2 of this.all(
+          `SELECT DISTINCT quiz_id FROM attempts WHERE quiz_id IS NOT NULL AND question_id IN (${placeholders})`,
+          ...owned.questions
+        )) if (row2.quiz_id) affectedQuizIds.add(String(row2.quiz_id));
+      }
+      const originalQuizStatuses = /* @__PURE__ */ new Map();
+      for (const quizId of affectedQuizIds) {
+        const quizRow = this.one("SELECT status FROM quizzes WHERE id=? AND space_id=?", quizId, spaceId);
+        if (quizRow?.status) originalQuizStatuses.set(quizId, String(quizRow.status));
+      }
       const clearedAnswerRefs = this.clearAnswerRefsForDocs(spaceId, owned.documents);
       let detachedChildren = 0;
       if (owned.questions.length > 0) {
@@ -61878,7 +61900,54 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       deleteOwned("questions", owned.questions);
       deleteOwned("nodes", owned.nodes);
       deleteOwned("knowledge_docs", owned.documents);
-      return { counts, clearedAnswerRefs, detachedChildren };
+      const ownedQuestionIds = new Set(owned.questions);
+      for (const quizId of affectedQuizIds) {
+        const quiz = this.one("SELECT * FROM quizzes WHERE id=? AND space_id=?", quizId, spaceId);
+        if (!quiz) continue;
+        const remainingItems = this.loadQuizItems(quizId);
+        if (remainingItems.length === 0) {
+          this.run("DELETE FROM quizzes WHERE id=? AND space_id=?", quizId, spaceId);
+          historyCleaned.deletedQuizzes += 1;
+          continue;
+        }
+        const status = originalQuizStatuses.get(quizId) ?? String(quiz.status);
+        if (status === "active") {
+          const draftAnswers = json(quiz.draft_answers, {});
+          if (isRecord(draftAnswers)) {
+            for (const questionId of ownedQuestionIds) delete draftAnswers[questionId];
+          }
+          const draftMeta = json(quiz.draft_meta, {});
+          if (isRecord(draftMeta)) {
+            for (const key of ["confidence", "hintsUsed", "durationMs"]) {
+              const bucket = draftMeta[key];
+              if (!isRecord(bucket)) continue;
+              for (const questionId of ownedQuestionIds) delete bucket[questionId];
+            }
+          }
+          this.run(
+            "UPDATE quizzes SET draft_answers=?, draft_meta=?, total=?, status='active', updated_at=? WHERE id=? AND space_id=?",
+            JSON.stringify(isRecord(draftAnswers) ? draftAnswers : {}),
+            JSON.stringify(isRecord(draftMeta) ? draftMeta : {}),
+            remainingItems.length,
+            nowIso(),
+            quizId,
+            spaceId
+          );
+          historyCleaned.rebuiltQuizzes += 1;
+        } else if (status === "submitted" || status === "graded" || status === "analyzed") {
+          this.rebuildQuizReport(spaceId, quizId, void 0, { invalidateAnalysis: true });
+          historyCleaned.rebuiltQuizzes += 1;
+        } else {
+          this.run(
+            "UPDATE quizzes SET total=?, updated_at=? WHERE id=? AND space_id=?",
+            remainingItems.length,
+            nowIso(),
+            quizId,
+            spaceId
+          );
+        }
+      }
+      return { counts, clearedAnswerRefs, detachedChildren, historyCleaned };
     });
   }
   hideImportAiJobs(batchId) {
@@ -61942,7 +62011,8 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         batchId,
         deletedContent: result.counts,
         clearedAnswerRefs: result.clearedAnswerRefs,
-        detachedChildren: result.detachedChildren
+        detachedChildren: result.detachedChildren,
+        historyCleaned: result.historyCleaned
       }, "import", batchId);
     });
   }
@@ -61957,12 +62027,18 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
       let deleted = {
         counts: { questions: 0, nodes: 0, edges: 0, documents: 0 },
         clearedAnswerRefs: 0,
-        detachedChildren: 0
+        detachedChildren: 0,
+        historyCleaned: { attempts: 0, wrongAttempts: 0, quizItems: 0, deletedQuizzes: 0, rebuiltQuizzes: 0 }
       };
       const shouldCleanup = status === "committed" ? removeContent === true : true;
       if (shouldCleanup) deleted = this.deleteOwnedImportContentTx(spaceId, batchId);
       this.run("UPDATE knowledge_docs SET import_batch_id=NULL WHERE import_batch_id=? AND space_id=?", batchId, spaceId);
       const hiddenAiJobs = this.hideImportAiJobs(batchId);
+      const warnings = [];
+      const cleaned = deleted.historyCleaned;
+      if (cleaned.attempts > 0 || cleaned.wrongAttempts > 0 || cleaned.quizItems > 0 || cleaned.deletedQuizzes > 0 || cleaned.rebuiltQuizzes > 0) {
+        warnings.push(`\u5DF2\u6E05\u7406\u5386\u53F2\u8BB0\u5F55\uFF1A\u5220\u9664 ${cleaned.attempts} \u6761\u4F5C\u7B54\u8BB0\u5F55\uFF08\u5176\u4E2D ${cleaned.wrongAttempts} \u6761\u9519\u9898\uFF09\u3001${cleaned.quizItems} \u4E2A\u6D4B\u9A8C\u9898\u76EE\u6761\u76EE\uFF1B\u5220\u9664 ${cleaned.deletedQuizzes} \u573A\u7A7A\u6D4B\u9A8C\uFF0C\u91CD\u7B97\u6216\u66F4\u65B0 ${cleaned.rebuiltQuizzes} \u573A\u53D7\u5F71\u54CD\u6D4B\u9A8C\u3002`);
+      }
       this.run("DELETE FROM import_batches WHERE id=? AND space_id=?", batchId, spaceId);
       this.recordAudit(spaceId, "import.delete", `\u5220\u9664\u5BFC\u5165\u8BB0\u5F55\u300C${compactLabel(row.source_name, 80)}\u300D`, {
         batchId,
@@ -61970,12 +62046,15 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
         deletedContent: deleted.counts,
         clearedAnswerRefs: deleted.clearedAnswerRefs,
         detachedChildren: deleted.detachedChildren,
-        hiddenAiJobs
+        hiddenAiJobs,
+        historyCleaned: cleaned
       }, "import", batchId);
       return {
         deletedContent: deleted.counts,
         clearedAnswerRefs: deleted.clearedAnswerRefs,
-        hiddenAiJobs
+        hiddenAiJobs,
+        warnings,
+        historyCleaned: cleaned
       };
     });
   }
@@ -65358,7 +65437,7 @@ function chunkSourceText(text, targetChars = 2500, overlapChars = 250) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.19.0";
+var APP_VERSION = "0.20.0";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 var SUBJECTIVE_QUESTION_TYPES = ["short", "calculation", "essay"];
@@ -66309,15 +66388,44 @@ var LearnService = class {
       return { ...quiz, analysisError: `\u4ECD\u6709 ${pendingCount} \u9053\u9898\u5F85\u6279\u6539\uFF0C\u8BF7\u5148\u5B8C\u6210\u6279\u6539\u540E\u518D\u5206\u6790\u3002` };
     }
     if (!force && quiz.report?.aiAnalysis) return quiz;
+    const revision = this.quizAnalysisRevision(quiz);
+    let analysis;
     try {
-      const analysis = await this.ai.analyzeQuiz(spaceId, quizId, quiz);
-      return this.store.setQuizAnalysis(spaceId, quizId, analysis);
+      analysis = await this.ai.analyzeQuiz(spaceId, quizId, quiz);
     } catch (error) {
       const message = String(error?.message ?? error).slice(0, 300) || "AI \u5206\u6790\u5931\u8D25";
       this.noteAiWarning(spaceId, "quiz.analyze", `\u6D4B\u9A8C\u5206\u6790\u5931\u8D25\uFF1A${message}`, { quizId }, "quiz", quizId);
-      quiz = this.store.getQuiz(spaceId, quizId, { expire: false });
+      try {
+        quiz = this.store.getQuiz(spaceId, quizId, { expire: false });
+      } catch (error2) {
+        if (String(error2?.code ?? "") === "QUIZ_NOT_FOUND") {
+          throw new LearnError("QUIZ_STALE", "\u6D4B\u9A8C\u5DF2\u88AB\u5220\u9664\uFF0CAI \u5206\u6790\u7ED3\u679C\u5DF2\u4E22\u5F03\u3002");
+        }
+        throw error2;
+      }
       return { ...quiz, analysisError: message };
     }
+    let current = null;
+    try {
+      current = this.store.getQuiz(spaceId, quizId, { expire: false });
+    } catch (error) {
+      if (String(error?.code ?? "") !== "QUIZ_NOT_FOUND") throw error;
+    }
+    if (!current) throw new LearnError("QUIZ_STALE", "\u6D4B\u9A8C\u5DF2\u88AB\u5220\u9664\uFF0CAI \u5206\u6790\u7ED3\u679C\u5DF2\u4E22\u5F03\u3002");
+    if (this.quizAnalysisRevision(current) !== revision) {
+      return { ...current, analysisError: "\u6D4B\u9A8C\u5185\u5BB9\u6216\u72B6\u6001\u5DF2\u53D8\u5316\uFF0C\u5DF2\u4E22\u5F03\u65E7\u7684 AI \u5206\u6790\u3002" };
+    }
+    return this.store.setQuizAnalysis(spaceId, quizId, analysis);
+  }
+  quizAnalysisRevision(quiz) {
+    const items = (quiz.results ?? quiz.questions ?? []).map((item) => String(item.itemId ?? item.id ?? item.order ?? "")).sort();
+    return JSON.stringify({
+      status: quiz.status,
+      updatedAt: quiz.updatedAt,
+      total: quiz.total,
+      score: quiz.score,
+      items
+    });
   }
   resolveExplanationTarget(spaceId, target) {
     if (!target || typeof target !== "object") throw new LearnError("BAD_REQUEST", "\u7F3A\u5C11\u89E3\u6790\u76EE\u6807\u3002");

@@ -2791,7 +2791,7 @@ export function ImportPage() {
                     </div>
                   </div>
 
-                  {deleteImpact.blockers.length > 0 ? (
+                  {(!deleteImpact.canDeleteRecord || !deleteImpact.canDeleteContent) && deleteImpact.blockers.length > 0 ? (
                     <InlineNotice tone="warn" icon="alert">
                       <strong>部分内容暂不能删除：</strong>
                       <ul className="dsl-import-delete-list">
@@ -2834,9 +2834,9 @@ export function ImportPage() {
                         />
                         <span className="dsl-import-delete-option-body">
                           <span className="dsl-import-delete-option-head">
-                            <strong>同时删除导入内容</strong>
+                            <strong>删除记录与内容</strong>
                           </span>
-                          <span className="dsl-import-delete-option-desc">永久移除这次导入创建且仍存在的内容；若内容被作答、测验或其他内容引用占用，此选项会被禁用并列出原因。</span>
+                          <span className="dsl-import-delete-option-desc">删除记录与内容（同时删除这些题相关的作答记录和测验题目条目）；删除后不可恢复，错题不保留。</span>
                           {deleteContentPlan?.disabled ? <span className="dsl-import-delete-option-reason">{deleteContentPlan.reason}</span> : null}
                         </span>
                       </label>

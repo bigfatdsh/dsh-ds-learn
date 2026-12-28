@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.20.0 — 2026-12-28
+
+导入内容硬删除相关作答/测验历史 + 顶栏/退出导航修复。用户澄清“错题”指**题目本身错了**、不是用户答错，因此删除导入内容时硬删除关联 attempts/quiz_items，不再保留错题历史（不可恢复，二次确认）。**离线 509/509；本轮未执行真实删除。**
+
+### 导入删除
+
+- `importContentBlockers` 移除 attempts/quiz_items 阻断；`canDeleteContent` 不再因做题/测验引用受阻（保留 running 任务、共享节点外部引用等真实 blocker）。
+- `getImportDeleteImpact` 新增 `history {attempts, wrongAttempts, quizItems, quizzes}`；`wrongAttempts` 排除 pending/unanswered，仅定稿 score<0.5；messages 明确“删除 X 条作答（其中 Y 错题）、Z 测验条目、M 场重算或删除空测验”。
+- `deleteOwnedImportContentTx` 硬删除归属题目（FK cascade attempts/quiz_items）；受影响 quiz：无剩余 item→删 quiz/report；active→清 draft_answers/draft_meta 中 deleted keys、total 剩余数；submitted/graded/analyzed→`rebuildQuizReport(invalidateAnalysis:true)` 重算 score/total/status/report；counts/historyCleaned 写 audit/warning；kids detach/edges/nodes/docs 清理保留；shared node blocker 仍阻断。
+- UI：删除记录与内容选项说明“同时删除相关作答/测验条目，错题不保留”，新增 history note、blocker/禁用逻辑；record-only 仍可用。
+- 只读 impact：高数批 `canDeleteContent=true`、`blockers=[]`、history attempts5/wrong5/quizItems5/quizzes1；政治经济学批 17/7/17/4；未执行真实删除。
+- 审查：后端 PASS 无 P0/P1；P2 分析在途 stale aiAnalysis 已修（analyze revision/校验、删除后丢弃旧分析 `QUIZ_STALE`）；UI P1 已修；错误题 pending 不计数已修。
+
+### 顶栏与退出导航
+
+- 确认 DSH 原生 ConversationHeader 对空会话 `hideChrome=blank`，native 标题/tabs 隐藏；不修改 DSH 官方源码。
+- `exitLearn`/`onExit` 修复：`pickNonBlankExitSessionId` 优先最新 `blank===false`，过滤当前 workspace/archived/subagent/side；`openNonBlankExitSession` async await `uiWorkspace.openSession`，成功后 `ctx.layout.selectPanel(null)`，失败/无目标 fallback。
+- 移除旧重复入口 `conversation.session.header.actions` 与 hero 旧注册；仅保留 `conversation.header.leading` 常驻「学习工作台」按钮（blank 也显示）；`LearnFrame` root onExit/exitLearn 均用 helper。
+
+### 验证
+
+- 已执行：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **509/509** 通过（0 fail/skip/cancel/todo，约 23.2s）；build 成功；check **45/45**。新增 `test/import-delete-history.test.mjs`（4）、`test/quiz-analyze-stale.test.mjs`（2）及更新 navigation/deletion/import-state 等。
+- runtime probe 0.20.0；真实库只读：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；本轮未删除任何真实导入、未写数据。
+
+### 已知边界
+
+- `importContentBlockers` 仍可能因共享知识点外部引用阻止整批（当前两批次 nodes=0 无此 blocker）；删除有作答/测验引用的题会删除相关作答与错题，旧测验分数会重算/删除（不可恢复，UI 二次确认）；active quiz 会去除被删题目并清 draft；不保留错题历史（用户明确）。
+- 顶栏实际 UI 需刷新后验证（本轮未用 GUI）；DSH 原生 `hideChrome` 行为仍由 DSH 决定。
+
 ## 0.19.0 — 2026-12-28
 
 导入时可选 AI 相似题 + 多选显示按选项顺序：预览 footer 新增默认勾选的相似题开关；多选答案按选项声明顺序显示（BAC → ABC），判分不变。**离线 496/496；本轮未写真实数据、未提交真实导入。**

@@ -50,6 +50,13 @@ interface ImportDeleteContentResult {
   counts: ImportLiveCounts
   clearedAnswerRefs: number
   detachedChildren: number
+  historyCleaned: {
+    attempts: number
+    wrongAttempts: number
+    quizItems: number
+    deletedQuizzes: number
+    rebuiltQuizzes: number
+  }
 }
 
 const QUESTION_TYPE_ORDER: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
@@ -3270,25 +3277,6 @@ export class LearnStore {
     const ownedQuestions = new Set(owned.questions)
     const ownedNodes = new Set(owned.nodes)
     const ownedEdges = new Set(owned.edges)
-    for (const questionId of owned.questions) {
-      const question = this.one<{ content: string }>('SELECT content FROM questions WHERE id=? AND space_id=?', questionId, spaceId)
-      if (!question) continue
-      const label = compactLabel(question.content) || questionId
-      const attempts = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM attempts WHERE question_id=?', questionId)?.n ?? 0)
-      if (attempts > 0) {
-        blockers.push({
-          kind: 'question', entityId: questionId, label, count: attempts,
-          message: `题目「${label}」已有 ${attempts} 条作答记录，不能清理本批次内容。`,
-        })
-      }
-      const quizItems = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM quiz_items WHERE question_id=?', questionId)?.n ?? 0)
-      if (quizItems > 0) {
-        blockers.push({
-          kind: 'question', entityId: questionId, label, count: quizItems,
-          message: `题目「${label}」已被 ${quizItems} 个测验引用，不能清理本批次内容。`,
-        })
-      }
-    }
     for (const nodeId of owned.nodes) {
       const node = this.one<{ title: string }>('SELECT title FROM nodes WHERE id=? AND space_id=?', nodeId, spaceId)
       if (!node) continue
@@ -3335,6 +3323,25 @@ export class LearnStore {
     }
     const answerRefs = this.questionIdsReferencingDocs(spaceId, owned.documents).length
     const aiJobs = Number(this.one<{ n: number }>('SELECT COUNT(*) AS n FROM ai_jobs WHERE batch_id=?', batchId)?.n ?? 0)
+    const history = { attempts: 0, wrongAttempts: 0, quizItems: 0, quizzes: 0 }
+    if (owned.questions.length > 0) {
+      const placeholders = owned.questions.map(() => '?').join(', ')
+      const attemptRow = this.one<{ total?: number | null; wrong?: number | null }>(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN score < 0.5 AND graded_by NOT IN ('pending', 'unanswered') THEN 1 ELSE 0 END), 0) AS wrong
+         FROM attempts WHERE question_id IN (${placeholders})`,
+        ...owned.questions,
+      )
+      const quizRow = this.one<{ items?: number | null; quizzes?: number | null }>(
+        `SELECT COUNT(*) AS items, COUNT(DISTINCT quiz_id) AS quizzes
+         FROM quiz_items WHERE question_id IN (${placeholders})`,
+        ...owned.questions,
+      )
+      history.attempts = Number(attemptRow?.total ?? 0)
+      history.wrongAttempts = Number(attemptRow?.wrong ?? 0)
+      history.quizItems = Number(quizRow?.items ?? 0)
+      history.quizzes = Number(quizRow?.quizzes ?? 0)
+    }
     const blockers = this.importContentBlockers(spaceId, owned)
     const active = IMPORT_ACTIVE_STATUSES.has(status)
     const canDeleteContent = !active && blockers.length === 0
@@ -3346,15 +3353,18 @@ export class LearnStore {
       ? `将清理本批次创建且仍存在的内容：${counts.questions} 道题、${counts.nodes} 个知识点、${counts.edges} 条知识关系、${counts.documents} 份资料。`
       : '本批次当前没有仍存在的已导入内容。')
     if (answerRefs > 0) messages.push(`将清理 ${answerRefs} 条答案出处引用（题目和答案正文保留）。`)
+    if (history.attempts > 0 || history.quizItems > 0 || history.quizzes > 0) {
+      messages.push(`将删除 ${history.attempts} 条作答记录（其中 ${history.wrongAttempts} 条错题）、${history.quizItems} 个测验题目条目；受影响的 ${history.quizzes} 场测验将重算，若没有剩余题目会删除该测验。`)
+    }
     if (aiJobs > 0) messages.push(`将隐藏 ${aiJobs} 条 AI 分析任务记录并脱敏；当日调用额度保持不变。`)
     if (fileExists) messages.push('原始导入文件仍存在，删除记录时会一并清理。')
-    if (blockers.length > 0) messages.push('存在引用或历史记录阻断，当前不能清理本批次内容。')
+    if (blockers.length > 0) messages.push('存在外部引用阻断，当前不能清理本批次内容。')
     if (active) messages.push('任务仍在运行或已暂停，请先取消并等待收尾。')
     else if (status === 'committed' && blockers.length > 0) messages.push('仍可仅删除导入记录并保留已导入内容。')
     else if (status === 'undone' && blockers.length > 0) messages.push('已撤销批次仍有残留内容被引用，需要先处理引用才能删除记录。')
     return {
       batchId, status, sourceName: String(row.source_name), counts, answerRefs, aiJobs,
-      fileExists: Boolean(fileExists), canDeleteRecord, canDeleteContent, canUndo, blockers, messages,
+      fileExists: Boolean(fileExists), canDeleteRecord, canDeleteContent, canUndo, blockers, messages, history,
     }
   }
 
@@ -3758,6 +3768,30 @@ export class LearnStore {
         edges: owned.edges.length,
         documents: owned.documents.length,
       }
+      const historyCleaned = {
+        attempts: impact.history.attempts,
+        wrongAttempts: impact.history.wrongAttempts,
+        quizItems: impact.history.quizItems,
+        deletedQuizzes: 0,
+        rebuiltQuizzes: 0,
+      }
+      const affectedQuizIds = new Set<string>()
+      if (owned.questions.length > 0) {
+        const placeholders = owned.questions.map(() => '?').join(', ')
+        for (const row of this.all<{ quiz_id: string }>(
+          `SELECT DISTINCT quiz_id FROM quiz_items WHERE question_id IN (${placeholders})`,
+          ...owned.questions,
+        )) if (row.quiz_id) affectedQuizIds.add(String(row.quiz_id))
+        for (const row of this.all<{ quiz_id: string }>(
+          `SELECT DISTINCT quiz_id FROM attempts WHERE quiz_id IS NOT NULL AND question_id IN (${placeholders})`,
+          ...owned.questions,
+        )) if (row.quiz_id) affectedQuizIds.add(String(row.quiz_id))
+      }
+      const originalQuizStatuses = new Map<string, string>()
+      for (const quizId of affectedQuizIds) {
+        const quizRow = this.one<{ status?: string | null }>('SELECT status FROM quizzes WHERE id=? AND space_id=?', quizId, spaceId)
+        if (quizRow?.status) originalQuizStatuses.set(quizId, String(quizRow.status))
+      }
       const clearedAnswerRefs = this.clearAnswerRefsForDocs(spaceId, owned.documents)
       let detachedChildren = 0
       if (owned.questions.length > 0) {
@@ -3777,13 +3811,54 @@ export class LearnStore {
       const deleteOwned = (table: 'edges' | 'questions' | 'nodes' | 'knowledge_docs', ids: string[]) => {
         if (ids.length === 0) return
         const placeholders = ids.map(() => '?').join(', ')
-        this.run(`DELETE FROM ${table} WHERE space_id=? AND id IN (${placeholders})`, spaceId, ...ids)
+      this.run(`DELETE FROM ${table} WHERE space_id=? AND id IN (${placeholders})`, spaceId, ...ids)
       }
       deleteOwned('edges', owned.edges)
       deleteOwned('questions', owned.questions)
       deleteOwned('nodes', owned.nodes)
       deleteOwned('knowledge_docs', owned.documents)
-      return { counts, clearedAnswerRefs, detachedChildren }
+      const ownedQuestionIds = new Set(owned.questions)
+      for (const quizId of affectedQuizIds) {
+        const quiz = this.one<Row>('SELECT * FROM quizzes WHERE id=? AND space_id=?', quizId, spaceId)
+        if (!quiz) continue
+        const remainingItems = this.loadQuizItems(quizId)
+        if (remainingItems.length === 0) {
+          this.run('DELETE FROM quizzes WHERE id=? AND space_id=?', quizId, spaceId)
+          historyCleaned.deletedQuizzes += 1
+          continue
+        }
+        const status = originalQuizStatuses.get(quizId) ?? String(quiz.status)
+        if (status === 'active') {
+          const draftAnswers = json<Record<string, unknown>>(quiz.draft_answers, {})
+          if (isRecord(draftAnswers)) {
+            for (const questionId of ownedQuestionIds) delete draftAnswers[questionId]
+          }
+          const draftMeta = json<Record<string, any>>(quiz.draft_meta, {})
+          if (isRecord(draftMeta)) {
+            for (const key of ['confidence', 'hintsUsed', 'durationMs'] as const) {
+              const bucket = draftMeta[key]
+              if (!isRecord(bucket)) continue
+              for (const questionId of ownedQuestionIds) delete bucket[questionId]
+            }
+          }
+          this.run(
+            "UPDATE quizzes SET draft_answers=?, draft_meta=?, total=?, status='active', updated_at=? WHERE id=? AND space_id=?",
+            JSON.stringify(isRecord(draftAnswers) ? draftAnswers : {}),
+            JSON.stringify(isRecord(draftMeta) ? draftMeta : {}),
+            remainingItems.length, nowIso(), quizId, spaceId,
+          )
+          historyCleaned.rebuiltQuizzes += 1
+        } else if (status === 'submitted' || status === 'graded' || status === 'analyzed') {
+          this.rebuildQuizReport(spaceId, quizId, undefined, { invalidateAnalysis: true })
+          historyCleaned.rebuiltQuizzes += 1
+        } else {
+          this.run(
+            'UPDATE quizzes SET total=?, updated_at=? WHERE id=? AND space_id=?',
+            remainingItems.length, nowIso(), quizId, spaceId,
+          )
+        }
+      }
+      return { counts, clearedAnswerRefs, detachedChildren, historyCleaned }
     })
   }
 
@@ -3842,13 +3917,14 @@ export class LearnStore {
       )
       if (audit?.id) this.run('UPDATE audit SET undone=1 WHERE id=?', audit.id)
       this.recordAudit(spaceId, 'import.undo', `撤销导入批次 ${batchId}`, {
-        batchId, deletedContent: result.counts, clearedAnswerRefs: result.clearedAnswerRefs, detachedChildren: result.detachedChildren,
+        batchId, deletedContent: result.counts, clearedAnswerRefs: result.clearedAnswerRefs,
+        detachedChildren: result.detachedChildren, historyCleaned: result.historyCleaned,
       }, 'import', batchId)
     })
   }
 
   deleteImportRecord(spaceId: string, batchId: string, removeContent: boolean): {
-    deletedContent: ImportLiveCounts; clearedAnswerRefs: number; hiddenAiJobs: number
+    deletedContent: ImportLiveCounts; clearedAnswerRefs: number; hiddenAiJobs: number; warnings: string[]; historyCleaned: ImportDeleteContentResult['historyCleaned']
   } {
     return this.tx(() => {
       const row = this.one<Row>('SELECT * FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
@@ -3861,20 +3937,29 @@ export class LearnStore {
         counts: { questions: 0, nodes: 0, edges: 0, documents: 0 },
         clearedAnswerRefs: 0,
         detachedChildren: 0,
+        historyCleaned: { attempts: 0, wrongAttempts: 0, quizItems: 0, deletedQuizzes: 0, rebuiltQuizzes: 0 },
       }
       const shouldCleanup = status === 'committed' ? removeContent === true : true
       if (shouldCleanup) deleted = this.deleteOwnedImportContentTx(spaceId, batchId)
       this.run('UPDATE knowledge_docs SET import_batch_id=NULL WHERE import_batch_id=? AND space_id=?', batchId, spaceId)
       const hiddenAiJobs = this.hideImportAiJobs(batchId)
+      const warnings: string[] = []
+      const cleaned = deleted.historyCleaned
+      if (cleaned.attempts > 0 || cleaned.wrongAttempts > 0 || cleaned.quizItems > 0 || cleaned.deletedQuizzes > 0 || cleaned.rebuiltQuizzes > 0) {
+        warnings.push(`已清理历史记录：删除 ${cleaned.attempts} 条作答记录（其中 ${cleaned.wrongAttempts} 条错题）、${cleaned.quizItems} 个测验题目条目；删除 ${cleaned.deletedQuizzes} 场空测验，重算或更新 ${cleaned.rebuiltQuizzes} 场受影响测验。`)
+      }
       this.run('DELETE FROM import_batches WHERE id=? AND space_id=?', batchId, spaceId)
       this.recordAudit(spaceId, 'import.delete', `删除导入记录「${compactLabel(row.source_name, 80)}」`, {
         batchId, removeContent: Boolean(removeContent), deletedContent: deleted.counts,
         clearedAnswerRefs: deleted.clearedAnswerRefs, detachedChildren: deleted.detachedChildren, hiddenAiJobs,
+        historyCleaned: cleaned,
       }, 'import', batchId)
       return {
         deletedContent: deleted.counts,
         clearedAnswerRefs: deleted.clearedAnswerRefs,
         hiddenAiJobs,
+        warnings,
+        historyCleaned: cleaned,
       }
     })
   }

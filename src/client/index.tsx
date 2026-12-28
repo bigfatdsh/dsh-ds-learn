@@ -161,6 +161,94 @@ function markTutorSession(sessionId: string): void {
   }
   try { window.localStorage.setItem(TUTOR_SESSIONS_KEY, JSON.stringify([...tutorSessionIds])) } catch { /* storage is optional */ }
 }
+/** Pick the newest native session that is not a blank compose screen. */
+export function pickNonBlankExitSessionId(rows: any[]): string | undefined {
+  const list = Array.isArray(rows) ? rows : []
+  const time = (value: unknown): number => {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    const parsed = Date.parse(String(value ?? ''))
+    return Number.isFinite(parsed) ? parsed : 0
+  }
+  const candidates = list.filter(row => (
+    row && row.blank === false && row.id !== undefined && row.id !== null && String(row.id).trim() !== ''
+  ))
+  if (candidates.length === 0) return undefined
+  const sorted = [...candidates].sort((a, b) => (
+    time(b?.updatedAt ?? b?.createdAt) - time(a?.updatedAt ?? a?.createdAt)
+  ))
+  return String(sorted[0].id)
+}
+
+export function filterExitSessionCandidates(
+  rows: any[],
+  archivedSessionIds?: Iterable<string> | null,
+  workspaceSessionIds?: Iterable<string> | null,
+): any[] {
+  const list = Array.isArray(rows) ? rows : []
+  const archived = new Set(Array.from(archivedSessionIds ?? [], id => String(id)))
+  const allowed = workspaceSessionIds ? new Set(Array.from(workspaceSessionIds, id => String(id))) : null
+  return list.filter(row => (
+    row
+    && row.id !== undefined && row.id !== null && String(row.id).trim() !== ''
+    && row.origin !== 'subagent' && row.origin !== 'side'
+    && !archived.has(String(row.id))
+    && (!allowed || allowed.has(String(row.id)))
+  ))
+}
+
+function collectExitSessionRows(ctx: any): any[] {
+  try {
+    const sessions = ctx?.get?.('sessions') ?? ctx?.sessions
+    const snapshot = sessions?.list?.getSnapshot?.()
+    const rows = snapshot?.byId && typeof snapshot.byId === 'object' ? Object.values(snapshot.byId) as any[] : []
+    const workspaces = ctx?.get?.('workspaces') ?? ctx?.workspaces
+    const wsSnapshot = workspaces?.list?.getSnapshot?.()
+    const items = Array.isArray(wsSnapshot?.items) ? wsSnapshot.items as any[] : []
+    let selectedSessionId = ''
+    let selectedWorkspaceId = ''
+    try {
+      const uiWorkspace = ctx?.get?.('uiWorkspace') ?? ctx?.uiWorkspace
+      const selection = uiWorkspace?.selection?.getSnapshot?.()
+      selectedSessionId = String(selection?.sessionId ?? '')
+      selectedWorkspaceId = String(selection?.workspaceId ?? selection?.workspace?.workspaceId ?? '')
+    } catch { /* selection is optional */ }
+    const selectedWorkspace = (selectedWorkspaceId
+      ? items.find(ws => String(ws?.workspaceId ?? '') === selectedWorkspaceId)
+      : null) ?? (selectedSessionId
+      ? items.find(ws => (ws?.sessionIds ?? []).map(String).includes(selectedSessionId))
+      : null)
+    return filterExitSessionCandidates(
+      rows,
+      wsSnapshot?.archivedSessionIds ?? [],
+      selectedWorkspace ? (selectedWorkspace.sessionIds ?? []) : null,
+    )
+  } catch {
+    return []
+  }
+}
+
+async function openNonBlankExitSession(ctx: any, candidates?: any[] | null, spaceId?: string): Promise<boolean> {
+  try {
+    const rows = Array.isArray(candidates) ? candidates : collectExitSessionRows(ctx)
+    const target = pickNonBlankExitSessionId(rows)
+    if (!target) return false
+    const uiWorkspace = ctx?.get?.('uiWorkspace') ?? ctx?.uiWorkspace
+    if (typeof uiWorkspace?.openSession !== 'function') return false
+    const picked = rows.find(row => String(row?.id ?? '') === target)
+    const isTutor = tutorSessionIds.has(target)
+      || picked?.projectionValues?.agentPreset === 'ds-learn-tutor'
+      || picked?.agentPreset === 'ds-learn-tutor'
+    if (isTutor) {
+      markTutorSession(target)
+      if (spaceId) rememberTutorSession(spaceId, target)
+    }
+    await Promise.resolve(uiWorkspace.openSession(target))
+    try { ctx?.layout?.selectPanel?.(null) } catch { /* layout unavailable */ }
+    return true
+  } catch {
+    return false
+  }
+}
 function NavIcon({ size = 18 }: { size?: number; active?: boolean }): React.ReactElement {
   return <BrandMark size={Math.min(22, Math.max(16, size))} />
 }
@@ -182,17 +270,28 @@ function LearnSessionBackWithSessions({ sessionId, useSessions, openLearn }: { s
   return <LearnSessionBackIfTutor sessionId={sessionId} preset={preset} openLearn={openLearn} />
 }
 
-/**
- * `conversation.session.header.actions` / `conversation.hero.options` both provide
- * sessionId + useSessions. Only DS Learn tutor sessions may show the back button; ordinary
- * DSH sessions (in any workspace) must not get it. The hero slot covers blank sessions
- * where DSH hides the whole session header (`hideChrome: blank`).
- */
+/** Legacy tutor-only helper kept for compatibility; native slots now use the single leading entry. */
 function LearnSessionBackButton({ sessionId, useSessions, openLearn }: { sessionId?: string; useSessions?: (selector: (state: any) => unknown) => unknown; openLearn: () => void }): React.ReactElement | null {
   if (typeof useSessions === 'function') {
     return <LearnSessionBackWithSessions sessionId={sessionId} useSessions={useSessions} openLearn={openLearn} />
   }
   return <LearnSessionBackIfTutor sessionId={sessionId} openLearn={openLearn} />
+}
+
+/** Compact native-header leading entry; renders even for blank conversations whose actions are hidden. */
+function LearnWorkspaceLeadingButton({ openLearn }: { openLearn: () => void }): React.ReactElement {
+  return (
+    <button
+      type="button"
+      className="dsl-session-back dsl-session-leading-back"
+      title="返回 DS Learn 学习工作台"
+      aria-label="学习工作台"
+      onClick={openLearn}
+    >
+      <Icon name="graduation" size={14} aria-hidden="true" />
+      <span>学习工作台</span>
+    </button>
+  )
 }
 
 function LearnPresetLock(): React.ReactElement {
@@ -631,11 +730,13 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
     const ws = (w?.items ?? []).find((x: any) => x.workspaceId === workspaceId)
     if (!ws) return []
     const archived = new Set<string>(w?.archivedSessionIds ?? [])
-    return (ws.sessionIds ?? [])
+    return filterExitSessionCandidates(
+      (ws.sessionIds ?? [])
       .map((id: string) => s?.byId?.[id])
-      .filter(Boolean)
-      .filter((row: any) => row.origin !== 'subagent' && row.origin !== 'side')
-      .filter((row: any) => !archived.has(row.id))
+      .filter(Boolean),
+      archived,
+      ws.sessionIds ?? [],
+    )
       .sort((a: any, b: any) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0))
   }, [sessionsService, workspacesService])
 
@@ -825,8 +926,16 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
   }, [ctx, rowsFor, waitForWorkspace, workspacesService])
 
   const exitLearn = React.useCallback(() => {
-    try { ctx.layout?.selectPanel?.(null) } catch { /* layout unavailable */ }
-  }, [ctx])
+    const fallback = () => {
+      try { ctx.layout?.selectPanel?.(null) } catch { /* layout unavailable */ }
+    }
+    void (async () => {
+      const cur = dslRef.current
+      const rows = rowsFor(cur.activeSpace.workspaceId)
+      if (await openNonBlankExitSession(ctx, rows, cur.activeSpace.id)) return
+      fallback()
+    })().catch(fallback)
+  }, [ctx, rowsFor])
 
   React.useEffect(() => {
     const launcher = (intent: NavIntent) => { void openChat(intent) }
@@ -1176,20 +1285,12 @@ export function apply(ctx: any): void {
     name: 'sidebar.panellist', id: 'ds-learn', order: -100, label: () => 'DS Learn',
   }, NavIcon as any))
 
-  // Give every native conversation a direct, visible return path to the Learn main panel.
-  // (The native sidebar remains available too; this header action is the obvious shortcut.)
-  ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
-    name: 'conversation.session.header.actions', id: 'ds-learn.back', order: -20,
+  // Single persistent return entry: ConversationHeader renders leading even on blank
+  // conversations where DSH hides actions/title (`hideChrome: blank`).
+  ctx.slots.inject('conversation.header.leading', () => ctx.slots.register({
+    name: 'conversation.header.leading', id: 'ds-learn.leading-back', order: -20,
     inject: () => ({ openLearn: () => { try { ctx.layout?.selectPanel?.('ds-learn') } catch { /* layout unavailable */ } } }),
-  }, LearnSessionBackButton as any))
-
-  // Blank sessions hide the title/header (hideChrome: blank), so the header action alone
-  // disappears until the first message. The hero options row is rendered with the session
-  // during that blank phase; put the same tutor-only return action there too.
-  ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
-    name: 'conversation.hero.options', id: 'ds-learn.hero-back', order: -20,
-    inject: () => ({ openLearn: () => { try { ctx.layout?.selectPanel?.('ds-learn') } catch { /* layout unavailable */ } } }),
-  }, LearnSessionBackButton as any))
+  }, LearnWorkspaceLeadingButton as any))
 
   installTutorPresetLock(ctx)
 }
@@ -1200,7 +1301,15 @@ function LearnRoot({ ctx }: { ctx: any }): React.ReactElement {
       initialView={lastLearnView}
       onViewChange={view => { if (view !== 'chat') lastLearnView = view }}
       onOpenChat={intent => { chatLauncher?.(intent) }}
-      onExit={() => { try { ctx.layout?.selectPanel?.(null) } catch { /* layout unavailable */ } }}>
+      onExit={() => {
+        const fallback = () => {
+          try { ctx.layout?.selectPanel?.(null) } catch { /* layout unavailable */ }
+        }
+        void (async () => {
+          if (await openNonBlankExitSession(ctx)) return
+          fallback()
+        })().catch(fallback)
+      }}>
       <LearnFrame ctx={ctx} />
     </DslProvider>
   )
@@ -1213,4 +1322,7 @@ export const __test = {
   tagRenameDraftError,
   nextActiveTagAfterSessionTagChange,
   tagMutationErrorText,
+  pickNonBlankExitSessionId,
+  filterExitSessionCandidates,
+  openNonBlankExitSession,
 }

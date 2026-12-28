@@ -555,9 +555,24 @@ export function importDeleteImpactNotes(
     notes.push('仅删除导入记录；未提交的解析结果不会保留到题库、知识树或知识库。')
     if (plan.residualCount > 0) notes.push(`本批次剩余的 ${plan.residualCount} 项内容将随记录一并清理。`)
   }
+  if (plan.removeContent) {
+    notes.push(importDeleteHistoryNote(impact.history))
+    notes.push('删除后不可恢复；作答记录与错题不会保留。')
+  }
   notes.push(`将隐藏 ${impact.aiJobs} 个 AI 任务记录；已产生的 AI 花费不会退回。`)
   if (impact.fileExists) notes.push('将同时清理原始导入文件。')
   return notes
+}
+
+export function importDeleteHistoryNote(history?: ImportDeleteImpact['history'] | null): string {
+  const attempts = safeCount(history?.attempts)
+  const wrongAttempts = safeCount(history?.wrongAttempts)
+  const quizItems = safeCount(history?.quizItems)
+  const quizzes = safeCount(history?.quizzes)
+  if (attempts === 0 && quizItems === 0 && quizzes === 0) {
+    return '不会删除作答记录或测验题目条目。'
+  }
+  return `将删除 ${attempts} 条作答记录（其中 ${wrongAttempts} 条答错）、${quizItems} 个测验题目条目；受影响的 ${quizzes} 场测验会重新计算，没有剩余题目的测验会被删除。`
 }
 
 export interface ImportDeleteResultNotice {

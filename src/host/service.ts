@@ -37,7 +37,7 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.19.0'
+export const APP_VERSION = '0.20.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -969,15 +969,43 @@ export class LearnService {
       return { ...quiz, analysisError: `仍有 ${pendingCount} 道题待批改，请先完成批改后再分析。` }
     }
     if (!force && quiz.report?.aiAnalysis) return quiz
+    const revision = this.quizAnalysisRevision(quiz)
+    let analysis: string
     try {
-      const analysis = await this.ai.analyzeQuiz(spaceId, quizId, quiz)
-      return this.store.setQuizAnalysis(spaceId, quizId, analysis)
+      analysis = await this.ai.analyzeQuiz(spaceId, quizId, quiz)
     } catch (error: any) {
       const message = String(error?.message ?? error).slice(0, 300) || 'AI 分析失败'
       this.noteAiWarning(spaceId, 'quiz.analyze', `测验分析失败：${message}`, { quizId }, 'quiz', quizId)
-      quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
+      try {
+        quiz = this.store.getQuiz(spaceId, quizId, { expire: false })
+      } catch (error2: any) {
+        if (String(error2?.code ?? '') === 'QUIZ_NOT_FOUND') {
+          throw new LearnError('QUIZ_STALE', '测验已被删除，AI 分析结果已丢弃。')
+        }
+        throw error2
+      }
       return { ...quiz, analysisError: message }
     }
+    let current: Quiz | null = null
+    try {
+      current = this.store.getQuiz(spaceId, quizId, { expire: false })
+    } catch (error: any) {
+      if (String(error?.code ?? '') !== 'QUIZ_NOT_FOUND') throw error
+    }
+    if (!current) throw new LearnError('QUIZ_STALE', '测验已被删除，AI 分析结果已丢弃。')
+    if (this.quizAnalysisRevision(current) !== revision) {
+      return { ...current, analysisError: '测验内容或状态已变化，已丢弃旧的 AI 分析。' }
+    }
+    return this.store.setQuizAnalysis(spaceId, quizId, analysis)
+  }
+
+  private quizAnalysisRevision(quiz: Quiz): string {
+    const items = (quiz.results ?? quiz.questions ?? [])
+      .map(item => String((item as any).itemId ?? (item as any).id ?? (item as any).order ?? ''))
+      .sort()
+    return JSON.stringify({
+      status: quiz.status, updatedAt: quiz.updatedAt, total: quiz.total, score: quiz.score, items,
+    })
   }
 
   private resolveExplanationTarget(spaceId: string, target: ExplanationTarget): ResolvedExplanationTarget {

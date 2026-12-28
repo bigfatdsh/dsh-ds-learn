@@ -112,7 +112,7 @@ test('session-scoped graph with no matches is empty, not the whole graph', () =>
   } finally { cleanup() }
 })
 
-test('undo is blocked once imported questions or nodes are in use elsewhere', () => {
+test('undo hard-deletes questions referenced by quizzes but is still blocked by external node references', () => {
   {
     const { store, cleanup } = tmpStore()
     try {
@@ -124,9 +124,12 @@ test('undo is blocked once imported questions or nodes are in use elsewhere', ()
       })
       const commit = store.commitImport(space.id, preview.batchId)
       const qid = commit.created.questions[0]
-      store.createQuiz(space.id, { count: 1, timeLimitSec: 300, mode: 'basic' }, { questionIds: [qid] })
-      assert.throws(() => store.undoImport(space.id, preview.batchId), /测验引用/)
-      assert.equal(store.getQuestion(space.id, qid).id, qid)
+      const quiz = store.createQuiz(space.id, { count: 1, timeLimitSec: 300, mode: 'basic' }, { questionIds: [qid] })
+      store.undoImport(space.id, preview.batchId)
+      assert.equal(store.getImportBatch(space.id, preview.batchId).status, 'undone')
+      assert.throws(() => store.getQuestion(space.id, qid), error => error.code === 'QUESTION_NOT_FOUND')
+      assert.throws(() => store.getQuiz(space.id, quiz.id, { expire: false }), error => error.code === 'QUIZ_NOT_FOUND')
+      assert.equal(store.listQuestions(space.id, { limit: 100 }).items.length, 0)
     } finally { cleanup() }
   }
   {

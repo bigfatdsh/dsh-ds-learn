@@ -229,8 +229,11 @@ test('blockers leave every owned row intact; only a record-only committed deleti
     assert.equal(impact.canDeleteContent, false)
     assert.equal(impact.canUndo, false)
     assert.equal(impact.canDeleteRecord, true)
-    assert.ok(impact.blockers.some(b => b.kind === 'question' && b.entityId === q1 && b.count === 1 && /作答/.test(b.message)))
-    assert.ok(impact.blockers.some(b => b.kind === 'question' && b.entityId === q1 && /测验引用/.test(b.message)))
+    assert.equal(impact.blockers.some(b => b.kind === 'question'), false)
+    assert.equal(impact.blockers.length, 3)
+    assert.equal(impact.history.attempts, 1)
+    assert.equal(impact.history.quizItems, 1)
+    assert.equal(impact.history.quizzes, 1)
     assert.ok(impact.blockers.some(b => b.kind === 'node' && b.entityId === n1 && /其他题目关联/.test(b.message)))
     assert.ok(impact.blockers.some(b => b.kind === 'node' && b.entityId === n1 && /下级知识点/.test(b.message)))
     assert.ok(impact.blockers.some(b => b.kind === 'node' && b.entityId === n1 && /知识关系引用/.test(b.message)))
@@ -238,7 +241,7 @@ test('blockers leave every owned row intact; only a record-only committed deleti
     assert.match(impact.messages.join('|'), /当日调用额度保持不变/)
 
     assert.throws(() => store.undoImport(space.id, batchId),
-      error => error.code === 'IMPORT_DELETE_BLOCKED' && Array.isArray(error.details?.blockers) && error.details.blockers.length >= 5)
+      error => error.code === 'IMPORT_DELETE_BLOCKED' && Array.isArray(error.details?.blockers) && error.details.blockers.length >= 3)
     assert.equal(store.getImportBatch(space.id, batchId).status, 'committed')
     assert.equal(store.getQuestion(space.id, q1).id, q1)
     assert.equal(store.getQuestion(space.id, q2).id, q2)
@@ -457,17 +460,13 @@ test('deleteImportRecord handles undone residuals, blocked residuals and active 
     store.recordAttempt(space.id, { questionId: blockedQuestion, answer: { text: '1' } })
     impact = store.getImportDeleteImpact(space.id, second.batchId)
     assert.equal(impact.status, 'undone')
-    assert.equal(impact.canDeleteRecord, false)
-    assert.equal(impact.canDeleteContent, false)
+    assert.equal(impact.canDeleteRecord, true)
+    assert.equal(impact.canDeleteContent, true)
     assert.equal(impact.canUndo, false)
-    assert.throws(() => store.deleteImportRecord(space.id, second.batchId, false),
-      error => error.code === 'IMPORT_DELETE_BLOCKED')
-    assert.equal(store.getImportBatch(space.id, second.batchId).id, second.batchId)
-    assert.equal(store.getQuestion(space.id, blockedQuestion).id, blockedQuestion)
-    store.db.prepare('DELETE FROM attempts WHERE question_id=?').run(blockedQuestion)
     const cleanedBlocked = store.deleteImportRecord(space.id, second.batchId, false)
     assert.equal(cleanedBlocked.deletedContent.questions, 1)
     assert.throws(() => store.getQuestion(space.id, blockedQuestion), error => error.code === 'QUESTION_NOT_FOUND')
+    assert.throws(() => store.getImportBatch(space.id, second.batchId), error => error.code === 'IMPORT_NOT_FOUND')
 
     const failed = commitPreview(store, space, {
       questions: [numericQuestion(space, 'q3', '失败批次残留阻断题')],
@@ -477,11 +476,12 @@ test('deleteImportRecord handles undone residuals, blocked residuals and active 
     store.recordAttempt(space.id, { questionId: failedQuestion, answer: { text: '1' } })
     impact = store.getImportDeleteImpact(space.id, failed.batchId)
     assert.equal(impact.status, 'failed')
-    assert.equal(impact.canDeleteRecord, false)
-    assert.equal(impact.canDeleteContent, false)
-    assert.throws(() => store.deleteImportRecord(space.id, failed.batchId, false),
-      error => error.code === 'IMPORT_DELETE_BLOCKED')
-    assert.equal(store.getImportBatch(space.id, failed.batchId).id, failed.batchId)
+    assert.equal(impact.canDeleteRecord, true)
+    assert.equal(impact.canDeleteContent, true)
+    const cleanedFailed = store.deleteImportRecord(space.id, failed.batchId, false)
+    assert.equal(cleanedFailed.deletedContent.questions, 1)
+    assert.throws(() => store.getQuestion(space.id, failedQuestion), error => error.code === 'QUESTION_NOT_FOUND')
+    assert.throws(() => store.getImportBatch(space.id, failed.batchId), error => error.code === 'IMPORT_NOT_FOUND')
 
     const activePreview = makePreview(store, space, { questions: [] })
     store.updateImportJob(space.id, activePreview.batchId, { status: 'paused' })

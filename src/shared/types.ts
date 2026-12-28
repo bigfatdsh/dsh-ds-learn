@@ -727,6 +727,13 @@ export interface ImportDeleteImpact {
   canUndo: boolean
   blockers: ImportDeleteBlocker[]
   messages: string[]
+  /** Historical learning data that will be removed with the imported content. */
+  history: {
+    attempts: number
+    wrongAttempts: number
+    quizItems: number
+    quizzes: number
+  }
 }
 
 export interface ImportDeleteResult {
@@ -737,6 +744,13 @@ export interface ImportDeleteResult {
   hiddenAiJobs: number
   filesRemoved: boolean
   warnings: string[]
+  historyCleaned?: {
+    attempts: number
+    wrongAttempts: number
+    quizItems: number
+    deletedQuizzes: number
+    rebuiltQuizzes: number
+  }
 }
 
 export interface QuestionDeleteImpact {

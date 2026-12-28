@@ -1,6 +1,34 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-28，v0.19.0）**：当前版本是「导入时可选 AI 相似题 + 多选显示按选项顺序」（`package.json` / `APP_VERSION` = 0.19.0），离线 **496/496** 通过；`imports.commit` 新增 `generateAiSimilar`（默认 true→1；false→0 仅跳过 similar）；多选答案按选项声明顺序显示（BAC→ABC），判分不变。**本轮未写真实数据、未提交真实导入**：新一天 AI usedToday=0 / estimatedCost=0；真实库仍 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；runtime probe 0.19.0，页面刷新后生效；本文件旧章节保留。
+> **当前状态指引（2026-12-28，v0.20.0）**：当前版本是「导入内容硬删除相关作答/测验历史 + 顶栏/退出导航修复」（`package.json` / `APP_VERSION` = 0.20.0），离线 **509/509** 通过；删除导入内容时硬删除 attempts/quiz_items（错题历史不保留），受影响测验重算/删除；确认 DSH 空会话 `hideChrome=blank`，保留 `conversation.header.leading` 常驻学习工作台按钮。**本轮未执行真实删除、未写真实数据**：真实库 600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；只读 impact：高数批 history 5/5/5/1、政治经济学批 17/7/17/4；runtime probe 0.20.0，页面刷新后生效；本文件旧章节保留。
+
+## v0.20.0 — 2026-12-28（导入内容硬删除相关作答/测验历史 + 顶栏/退出导航修复；`package.json` / `APP_VERSION` = 0.20.0）
+
+**结论先行**：离线 **509/509** 通过；用户澄清“错题”是**题目本身错了**、不是用户答错，所以删除导入内容时硬删除关联 `attempts`/`quiz_items`，不再保留错题/作答历史（不可恢复，UI 二次确认）；受影响测验重算或删除。顶栏/退出导航修复：确认 DSH 原生 ConversationHeader 对空会话 `hideChrome=blank`，退出优先切换最新非 blank 会话、await `openSession` 后 `selectPanel(null)`，并仅保留 `conversation.header.leading` 常驻入口。**本轮未执行真实删除**：真实库 600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；runtime probe 0.20.0。
+
+### 已执行离线证据（2026-12-28 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **509/509** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 23.2s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 509 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，0 次真实 provider 调用）。新增 `test/import-delete-history.test.mjs`（4）、`test/quiz-analyze-stale.test.mjs`（2）及更新 `test/client-navigation-reset.test.mjs`、deletion-store、import-state/repair/contract/security 等。
+- 审查：后端 PASS 无 P0/P1；P2 分析在途 stale aiAnalysis 已修（analyze 记 revision/校验、删除后丢弃旧分析 `QUIZ_STALE`）；UI P1 已修（leading/旧 slots 重复、openSession await/fallback/selectPanel、过滤 sessions）；错误题 pending 不计数已修。
+
+### 行为摘要
+
+- `importContentBlockers` 移除 attempts/quiz_items 阻断；`canDeleteContent` 不再因做题/测验引用受阻（仅保留 running 任务、共享节点外部引用等真实 blocker）。`getImportDeleteImpact` 新增 `history {attempts, wrongAttempts, quizItems, quizzes}`；`wrongAttempts` 排除 pending/unanswered，仅定稿 score<0.5；messages 明确删除数量。
+- `deleteOwnedImportContentTx` 硬删除归属题目（FK cascade attempts/quiz_items）；测验无剩余 item→删 quiz/report；active→清 draft_answers/draft_meta 中 deleted keys、total 剩余数；submitted/graded/analyzed→`rebuildQuizReport(invalidateAnalysis:true)` 重算 score/total/status/report；counts/historyCleaned 写 audit/warning；kids detach/edges/nodes/docs 清理保留；shared node blocker 仍阻断。UI 删除选项说明“同时删除相关作答/测验条目，错题不保留”并有 history note/blocker/禁用；record-only 仍可用。
+- 顶栏：确认 DSH 原生 `hideChrome=blank` 隐藏 native 标题/tabs、不改 DSH 源码；`pickNonBlankExitSessionId` 优先最新 `blank===false` 并过滤当前 workspace/archived/subagent/side；`openNonBlankExitSession` async await `uiWorkspace.openSession` 成功后 `ctx.layout.selectPanel(null)`，失败/无目标 fallback；移除旧 `conversation.session.header.actions` 与 hero 注册，仅保留 `conversation.header.leading` 常驻「学习工作台」按钮（blank 也显示）；`LearnFrame` root onExit/exitLearn 同 helper。
+
+### 真实只读快照与边界
+
+- 真实库只读：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；**本轮未删除任何真实导入、未写数据**。
+- 只读 impact：高数批 `canDeleteContent=true`、`blockers=[]`、history attempts5/wrong5/quizItems5/quizzes1；政治经济学批 17/7/17/4；均未执行删除。
+- 边界：`importContentBlockers` 仍可能因共享知识点外部引用阻止整批（当前两批次 nodes=0 无此 blocker）；删除有作答/测验引用的题会删除相关作答与错题，旧测验分数会重算/删除（不可恢复，UI 二次确认）；active quiz 会去除被删题目并清 draft；不保留错题历史（用户明确）；顶栏实际 UI 需刷新后验证（本轮未用 GUI）；DSH 原生 `hideChrome` 行为仍由 DSH 决定；v0.19 及更早历史保留。
 
 ## v0.19.0 — 2026-12-28（导入时可选 AI 相似题 + 多选显示按选项顺序；`package.json` / `APP_VERSION` = 0.19.0）
 

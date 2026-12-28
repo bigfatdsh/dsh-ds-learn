@@ -1,6 +1,6 @@
 {
   "name": "dsh-ds-learn",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek Learn — DSH 原生学习工作台：学习区、题库、错题库、测验、知识树与掌握度。",

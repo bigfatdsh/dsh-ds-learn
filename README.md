@@ -3,7 +3,7 @@
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
 - **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.19.0（导入时可选 AI 相似题 + 多选答案按选项顺序显示；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费、v0.17 测验题型顺序与答题卡分组、v0.18 标签全局管理）
+- **当前版本**：0.20.0（导入内容硬删除相关作答与测验条目 + 顶栏/退出导航修复；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费、v0.17 测验题型顺序与答题卡分组、v0.18 标签全局管理、v0.19 导入相似题开关与多选顺序）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -13,6 +13,8 @@
 |---|---|
 | 会话与标签 | **会话是学习单元**：所有导师会话进入同一个学习工作区，不再按科目新建工作区。每个会话可打多个标签（数学、高数…）；顶栏按标签聚合范围，多个带同一标签的会话共用题库与知识树（同名知识点合并，题目保留来源会话）。顶栏「会话标签」可管理所有历史/新会话的标签；v0.13.0 起自动整理重试 2 次、幂等去重与失败审计，手动 `sessions.organize` 需显式 text（无 UI 按钮）；v0.18.0 起提供「管理标签」（usage / 重命名合并 / 删除，见「标签管理（v0.18.0）」），chip × 仅“从该会话移出”。 |
 | 标签管理（v0.18.0） | 当前学习区全局标签管理：`tags.usage` 返回每个标签的 sessions/questions/docs/nodes/quizzes 引用数；`tags.rename` 事务内迁移并去重（`session_meta.tags`、`questions.tags`、`knowledge_docs.tags`、`nodes.tags`、`quizzes.config.tag`、`settings.activeTag`，并迁移未提交 import proposals/chunks）；`tags.delete` 事务内移除所有引用（quiz config.tag 字段删除、activeTag 清空）；审计 `tag.rename` / `tag.delete`。标签是内容关联，不是 session 所有权。 |
+| 导入删除（v0.20.0） | 删除导入内容时硬删除归属题目及相关 attempts/quiz_items（**错题历史不保留**，不可恢复，UI 二次确认）；受影响测验无 item→删除，active→清 draft/total，submitted/graded/analyzed→重算 report；`importDeleteImpact.history` 返回 attempts/wrongAttempts/quizItems/quizzes；共享节点外部引用仍可阻塞。 |
+| 顶栏/退出（v0.20.0） | 确认 DSH 原生 ConversationHeader 对空会话 `hideChrome=blank`；返回学习工作台时优先切到最新非 blank 会话，`await openSession` 后 `selectPanel(null)`，失败/无目标 fallback；仅保留 `conversation.header.leading` 常驻「学习工作台」按钮，不修改 DSH 源码。 |
 | 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）；支持归档/恢复与永久删除（作答/测验引用阻断，子变题保留）；v0.12.0 起 file/share/text 来源原题 `ai_generated=0`，AI 相似子题以 `parentQuestionId` 关联原题；v0.14.0 起待确认页支持「AI 一键自动确认」（已校验题免 AI 批量确认 + 可选 AI 复核冲突题，结果 `ai_adjudicated` 显示「AI 复核确认」）。 |
 | 错题库 | 不是题目副本，而是由作答证据派生的视图：答错自动进入，答对可恢复为「已攻克」；红色身份主题；支持待攻克/已攻克筛选与错题小测；v0.15.0 起错误定稿自动归类知识点并显示（见「错题知识点（v0.15.0）」）。 |
 | 错题知识点（v0.15.0） | 错误定稿（客观 code、AI 批改、人工改判、练习）自动入队 `question_knowledge_runs`；后台 worker 用 AI `classifyWrongKnowledge` 提炼高置信知识点，节点/别名统一去重（同 space、NFKC），写 `question_nodes`（origin=ai）；高置信 primary 自动建/复用并关联；改判正确不写入并取消队列；`questions.backfillWrongKnowledge` 可回填；Bank/今日/报告/知识树自动可见。 |
@@ -55,7 +57,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组；v0.18.0 标签全局管理；v0.19.0 导入可选 AI 相似题 + 多选答案按选项顺序显示（本轮未写真实数据、未提交真实导入；见「导入相似题开关与多选顺序（v0.19.0）」）。runtime probe version=0.19.0，页面刷新后生效。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组；v0.18.0 标签全局管理；v0.19.0 导入相似题开关与多选顺序；v0.20.0 删除导入内容时硬删除相关作答/测验条目（错题历史不保留）并修复顶栏/退出导航（本轮未执行真实删除，仅只读 impact；见「删除导入内容与顶部导航（v0.20.0）」）。runtime probe version=0.20.0，页面刷新后生效。
 
 ### 关键路径（已启用）
 
@@ -96,6 +98,8 @@ dsh plugin add /绝对路径/dsh-ds-learn
 ## 删除与归档（v0.11.0）
 
 > v0.11.0 补完“导入内容/导入记录可删除性”。**真实用户库只做了 v9 迁移与只读核对，没有执行任何真实删除；删除演练全部在数据库副本。** 详见本节末尾与 [docs/verification.md](docs/verification.md)。
+>
+> **v0.20.0 更新**：删除导入内容时不再保留相关作答/错题历史，改为硬删除并重算/删除受影响测验；见「删除导入内容与顶部导航（v0.20.0）」。旧“作答/测验引用阻断”描述已被取代。
 
 ### 导入记录删除（`imports.deleteImpact` / `imports.delete`）
 
@@ -324,6 +328,32 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - 真实库（新一天只读 probe）：AI usedToday=0 / estimatedCost=0；未提交任何真实导入，未改历史答案/相似题；真实数据仍为 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；runtime probe 0.19.0。
 - 边界：导入选项仅控制本次相似题，不影响分类/补答；AI 不可用/失败照旧失败；多选排序不改变判分；历史 attempt 展示修复但原始 stored click-order 不迁移（显示层归一）。
 
+## 删除导入内容与顶部导航（v0.20.0）
+
+> 用户澄清：之前说的“错题”是**题目本身错了**，不是用户答错；因此删除导入内容时不再保留相关错题/作答历史，改为**硬删除**（不可恢复，UI 二次确认）。本轮未执行真实删除，仅只读 impact。详见 [docs/verification.md](docs/verification.md)。
+
+### 导入内容硬删除
+
+- `importContentBlockers` 移除 attempts/quiz_items 阻断；`canDeleteContent` 不再因做题/测验引用受阻（仅保留 running 任务、共享节点外部引用等真实 blocker）。
+- `getImportDeleteImpact` 新增 `history {attempts, wrongAttempts, quizItems, quizzes}`；`wrongAttempts` 排除 pending/unanswered，仅定稿 score<0.5；messages 明确“删除 X 条作答（其中 Y 错题）、Z 测验条目、M 场重算或删除空测验”。
+- `deleteOwnedImportContentTx` 硬删除归属题目（FK cascade attempts/quiz_items）；受影响 quiz：无剩余 item→删 quiz/report；active→清理 draft_answers/draft_meta 中 deleted keys，total 剩余数；submitted/graded/analyzed→`rebuildQuizReport(invalidateAnalysis:true)` 重算 score/total/status/report；counts/historyCleaned 写 audit/warning；kids detach/edges/nodes/docs 清理保留；shared node blocker 仍阻断。
+- UI：删除记录与内容选项说明“同时删除相关作答/测验条目，错题不保留”，新增 history note、blocker/禁用逻辑；record-only 仍可用。
+- 真实只读 impact：高数批 `canDeleteContent=true`、`blockers=[]`、history attempts5/wrong5/quizItems5/quizzes1；政治经济学批 17/7/17/4；未真实执行删除。
+- 审查：后端 PASS 无 P0/P1；P2 分析在途 stale aiAnalysis 已修（analyze 记 revision/校验，删除后丢弃旧分析 `QUIZ_STALE`）；UI P1 已修；错误题 pending 不计数已修。
+
+### 顶栏与退出导航
+
+- 确认 DSH 原生 ConversationHeader 对空会话 `hideChrome=blank`：native 标题/tabs 隐藏；本插件不修改 DSH 官方源码。
+- `exitLearn`/`onExit` 修复：`pickNonBlankExitSessionId` 优先最新 `blank===false`，过滤当前 workspace/archived/subagent/side；`openNonBlankExitSession` async await `uiWorkspace.openSession`，成功后 `ctx.layout.selectPanel(null)`，失败/无目标 fallback。
+- 移除旧重复入口 `conversation.session.header.actions` 与 hero 旧注册；仅保留 `conversation.header.leading` 常驻「学习工作台」按钮（blank 也显示）；`LearnFrame` root onExit/exitLearn 均用 helper。
+- 边界：顶栏实际 UI 需刷新后验证（本轮未用 GUI）；DSH 原生 `hideChrome` 行为仍由 DSH 决定。
+
+### 验证与真实快照
+
+- 离线：`tsc --noEmit` exit 0；`node --test` **509/509**；build 成功；`check` 45/45。新增 `test/import-delete-history.test.mjs`（4）、`test/quiz-analyze-stale.test.mjs`（2）及更新 navigation/deletion/import-state 等。
+- 真实库只读：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；**本轮未删除任何真实导入**。
+- 已知边界：`importContentBlockers` 仍可能因共享知识点外部引用阻止整批（当前两批次 nodes=0 无此 blocker）；删除有作答/测验引用的题会删除相关作答与错题，旧测验分数会重算/删除（不可恢复）；active quiz 去除被删题目并清 draft；不保留错题历史（用户明确）。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -345,7 +375,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用；v0.16.0 起不再有每日 AI 次数上限，`dailyAiLimit`（含 0）不再关闭/限额 AI；模型不可用时页面如实提示，不回退本地文本识别、不生成假题目。`ai.budget`/设置「今日 AI 花费」只提供今日调用次数与估算人民币花费（按当前模型价格估算，实际账单以服务商为准）。单纯代码判分的客观题仍可正常作答；智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.19.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **496/496** 通过（新增 `test/import-similar-choice.test.mjs`、`test/client-import-similar-option.test.mjs` 并更新 `test/client-quiz-sheet-types.test.mjs`）。**v0.19.0 只读 probe**：新一天 AI usedToday=0 / estimatedCost=0；未提交任何真实导入，未改历史答案/相似题；真实数据仍为 600 题 / 4 quizzes / 19 attempts / 459 ai_jobs；runtime probe 0.19.0（本轮未写真实数据），页面刷新后生效。**v0.18 标签管理与 v0.17 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.20.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **509/509** 通过（新增 `test/import-delete-history.test.mjs`、`test/quiz-analyze-stale.test.mjs` 并更新 navigation/deletion/import-state 等）。**v0.20.0 只读快照（未执行真实删除）**：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；只读 impact：高数批 canDeleteContent=true、history attempts5/wrong5/quizItems5/quizzes1，政治经济学批 17/7/17/4；runtime probe 0.20.0（本轮未写真实数据），页面刷新后生效。**v0.19 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 
