@@ -9,6 +9,7 @@ import type {
   ImportProposalNode, ImportProposalEdge, ImportProposalQuestion,
   ImportBatch, ImportJobState, ImportJobProgress, ImportAnswerKey,
   ImportDeleteImpact, ImportDeleteResult, ImportEnrichment, WrongKnowledgeBackfillResult, ImportSourceRepairResult,
+  WorkspaceBindingInfo, WorkspaceOption,
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod, SessionOrganizeResult } from '../shared/rpc.ts'
 import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
@@ -25,6 +26,8 @@ import {
 
 export interface WorkspaceBridge {
   ensure(space: Space): Promise<string | null>
+  list?(): Promise<WorkspaceOption[] | null>
+  find?(workspaceId: string): Promise<WorkspaceOption | null>
   rename?(space: Space): Promise<void>
 }
 
@@ -37,7 +40,7 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.21.0'
+export const APP_VERSION = '0.22.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -310,6 +313,8 @@ export class LearnService {
   readonly store: LearnStore
   readonly ai: LearnAI
   readonly dataDir: string
+  readonly workspaceErrors = new Map<string, string>()
+  private workspaceErrorStates = new Map<string, 'registry_unavailable' | 'unlinked'>()
   private bridge?: WorkspaceBridge
   private ctx: any
   private gradingTasks = new Map<string, Promise<Quiz>>()
@@ -334,17 +339,257 @@ export class LearnService {
     this.bridge = bridge
   }
 
-  private async ensureSpaceWorkspace(space: Space): Promise<Space> {
-    if (!this.bridge) return space
+  private workspaceErrorMessage(error: unknown, fallback = 'DSH 工作区服务暂时不可用。'): string {
+    const message = String((error as any)?.message ?? error ?? '').trim()
+    return message || fallback
+  }
+
+  private clearWorkspaceError(spaceId: string): void {
+    this.workspaceErrors.delete(spaceId)
+    this.workspaceErrorStates.delete(spaceId)
+  }
+
+  private recordWorkspaceError(spaceId: string, message: string, state: 'registry_unavailable' | 'unlinked'): void {
+    this.workspaceErrors.set(spaceId, message)
+    this.workspaceErrorStates.set(spaceId, state)
+    try { this.ctx?.logger?.warn?.(`[ds-learn] workspace ${state} for ${spaceId}: ${message.slice(0, 200)}`) } catch { /* logging is optional */ }
+  }
+
+  private normalizeWorkspaceOption(value: unknown): WorkspaceOption | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+    const raw = value as Record<string, unknown>
+    const id = String(raw.id ?? raw.workspaceId ?? '').trim()
+    if (!id) return null
+    const title = String(raw.title ?? raw.name ?? id).trim() || id
+    const path = String(raw.path ?? raw.cwd ?? raw.rootPath ?? raw.root ?? '').trim()
+    return { id, title, ...(path ? { path } : {}) }
+  }
+
+  private async loadRegistryWorkspaceOptions(): Promise<WorkspaceOption[]> {
+    if (!this.bridge) {
+      throw new LearnError('WORKSPACE_UNAVAILABLE', 'DSH 工作区服务未就绪：当前插件没有工作区桥接，请重启 DSH 后重试。')
+    }
+    if (typeof this.bridge.list !== 'function') {
+      throw new LearnError('WORKSPACE_UNAVAILABLE', 'DSH 工作区服务未提供工作区列表，请重启 DSH 或升级工作区服务。')
+    }
+    let raw: WorkspaceOption[] | null
+    try {
+      raw = await this.bridge.list()
+    } catch (error: any) {
+      if (String(error?.code ?? '') === 'WORKSPACE_UNAVAILABLE') throw error
+      throw new LearnError('WORKSPACE_UNAVAILABLE', `读取 DSH 工作区列表失败：${this.workspaceErrorMessage(error)}`)
+    }
+    if (raw === null || raw === undefined) {
+      throw new LearnError('WORKSPACE_UNAVAILABLE', 'DSH 工作区服务未就绪，请重启 DSH 或在设置中选择已有工作区。')
+    }
+    if (!Array.isArray(raw)) {
+      throw new LearnError('WORKSPACE_UNAVAILABLE', 'DSH 工作区服务返回了无效的工作区列表。')
+    }
+    const seen = new Set<string>()
+    const options: WorkspaceOption[] = []
+    for (const item of raw) {
+      const option = this.normalizeWorkspaceOption(item)
+      if (!option || seen.has(option.id)) continue
+      seen.add(option.id)
+      options.push(option)
+    }
+    return options.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN') || a.id.localeCompare(b.id))
+  }
+
+  private async verifyWorkspaceBinding(workspaceId: string): Promise<{
+    state: 'linked' | 'missing' | 'registry_unavailable' | 'unknown'
+    option?: WorkspaceOption
+    message?: string
+  }> {
+    const bridge = this.bridge
+    if (!bridge) {
+      return { state: 'registry_unavailable', message: 'DSH 工作区服务未就绪：当前插件没有工作区桥接，请重启 DSH 后重试。' }
+    }
+    if (typeof bridge.find === 'function') {
+      try {
+        const found = await bridge.find(workspaceId)
+        if (!found) return { state: 'missing' }
+        const option = this.normalizeWorkspaceOption(found)
+        return option ? { state: 'linked', option } : { state: 'missing' }
+      } catch (error: any) {
+        return { state: 'registry_unavailable', message: this.workspaceErrorMessage(error) }
+      }
+    }
+    if (typeof bridge.list === 'function') {
+      try {
+        const options = await this.loadRegistryWorkspaceOptions()
+        const option = options.find(item => item.id === workspaceId)
+        return option ? { state: 'linked', option } : { state: 'missing' }
+      } catch (error: any) {
+        return { state: 'registry_unavailable', message: this.workspaceErrorMessage(error) }
+      }
+    }
+    return { state: 'unknown' }
+  }
+
+  private async findWorkspaceOption(workspaceId: string): Promise<WorkspaceOption | null> {
+    const bridge = this.bridge
+    if (!bridge) {
+      throw new LearnError('WORKSPACE_UNAVAILABLE', 'DSH 工作区服务未就绪：当前插件没有工作区桥接，请重启 DSH 后重试。')
+    }
+    if (typeof bridge.find === 'function') {
+      try {
+        const found = await bridge.find(workspaceId)
+        return found ? this.normalizeWorkspaceOption(found) : null
+      } catch (error: any) {
+        if (String(error?.code ?? '') === 'WORKSPACE_UNAVAILABLE') throw error
+        throw new LearnError('WORKSPACE_UNAVAILABLE', `查询 DSH 工作区失败：${this.workspaceErrorMessage(error)}`)
+      }
+    }
+    const options = await this.loadRegistryWorkspaceOptions()
+    return options.find(item => item.id === workspaceId) ?? null
+  }
+
+  private async ensureSpaceWorkspace(space: Space, strict = false): Promise<Space> {
+    const latestSpace = (): Space => this.store.getSpace(space.id)
+    const manualBindingWon = (current: Space): boolean => Boolean(current.workspaceId && current.workspaceId !== space.workspaceId)
+    const preferCurrentBinding = (): Space | undefined => {
+      const current = latestSpace()
+      if (!manualBindingWon(current)) return undefined
+      this.clearWorkspaceError(space.id)
+      return current
+    }
+    const fail = (message: string, state: 'registry_unavailable' | 'unlinked'): Space => {
+      const changed = preferCurrentBinding()
+      if (changed) return changed
+      this.recordWorkspaceError(space.id, message, state)
+      if (strict) throw new LearnError('WORKSPACE_UNAVAILABLE', message, { spaceId: space.id, state })
+      return latestSpace()
+    }
+    if (!this.bridge) {
+      return fail('DSH 工作区服务未就绪：当前插件无法访问工作区注册表，请重启 DSH 或在设置中选择已有工作区。', 'registry_unavailable')
+    }
+    if (space.workspaceId) {
+      const verified = await this.verifyWorkspaceBinding(space.workspaceId)
+      const changed = preferCurrentBinding()
+      if (changed) return changed
+      if (verified.state === 'linked') {
+        this.clearWorkspaceError(space.id)
+        return latestSpace()
+      }
+      if (verified.state === 'registry_unavailable') {
+        return fail(verified.message || 'DSH 工作区服务未就绪，请重启 DSH 或稍后重试。', 'registry_unavailable')
+      }
+      if (verified.state === 'unknown') {
+        this.clearWorkspaceError(space.id)
+        return latestSpace()
+      }
+    }
     try {
       const wsId = await this.bridge.ensure(space)
-      if (wsId && wsId !== space.workspaceId) {
-        return this.store.updateSpace(space.id, { workspaceId: wsId })
+      if (wsId) {
+        const current = latestSpace()
+        if (current.workspaceId === wsId) {
+          this.clearWorkspaceError(space.id)
+          return current
+        }
+        if (current.workspaceId === space.workspaceId) {
+          const updated = this.store.updateSpace(space.id, { workspaceId: wsId })
+          this.clearWorkspaceError(space.id)
+          return updated
+        }
+        // Another binding won while ensure was in flight (normally a manual attachWorkspace).
+        this.clearWorkspaceError(space.id)
+        return current
       }
-    } catch {
-      // A workspace can be attached lazily; reading/writing the bank must never depend on DSH directory state.
+      return fail('DSH 工作区服务未就绪或未能创建学习区工作区，请重启 DSH 或在设置中选择已有工作区。', 'unlinked')
+    } catch (error: any) {
+      const state = String(error?.details?.reason ?? '') === 'registry_unavailable' ? 'registry_unavailable' : 'unlinked'
+      const raw = String(error?.message ?? error ?? '').trim()
+      const message = error?.code === 'WORKSPACE_UNAVAILABLE' && raw
+        ? raw
+        : `DSH 工作区创建或解析失败：${raw || '未知错误'}，请重启 DSH 或在设置中选择已有工作区。`
+      return fail(message, state)
     }
-    return space
+  }
+
+  private async workspaceStatus(spaceId: string): Promise<WorkspaceBindingInfo> {
+    const original = this.store.getSpace(spaceId)
+    const space = await this.ensureSpaceWorkspace(original, false)
+    const lastError = this.workspaceErrors.get(space.id)
+    if (space.workspaceId) {
+      const verified = await this.verifyWorkspaceBinding(space.workspaceId)
+      if (verified.state === 'linked' && verified.option) {
+        return {
+          state: 'linked', linked: true, workspaceId: verified.option.id, title: verified.option.title,
+          ...(verified.option.path ? { path: verified.option.path } : {}),
+        }
+      }
+      if (verified.state === 'registry_unavailable') {
+        return {
+          state: 'registry_unavailable', linked: false, workspaceId: space.workspaceId,
+          message: verified.message || lastError || 'DSH 工作区服务未就绪，请重启 DSH 或稍后重试。',
+        }
+      }
+      if (verified.state === 'unknown') {
+        return { state: 'linked', linked: true, workspaceId: space.workspaceId, title: space.name }
+      }
+      return {
+        state: 'missing', linked: false, workspaceId: space.workspaceId,
+        message: lastError || '绑定的 DSH 工作区不存在，请重新选择或重启 DSH 自动修复。',
+      }
+    }
+    if (this.bridge && typeof this.bridge.list === 'function') {
+      try { await this.loadRegistryWorkspaceOptions() } catch (error: any) {
+        return {
+          state: 'registry_unavailable', linked: false,
+          message: this.workspaceErrorMessage(error, lastError || 'DSH 工作区服务未就绪，请重启 DSH 或稍后重试。'),
+        }
+      }
+    } else if (this.workspaceErrorStates.get(space.id) === 'registry_unavailable') {
+      return {
+        state: 'registry_unavailable', linked: false,
+        message: lastError || 'DSH 工作区服务未就绪，请重启 DSH 或稍后重试。',
+      }
+    }
+    return {
+      state: 'unlinked', linked: false,
+      message: lastError || '尚未绑定 DSH 工作区，请选择已有工作区或重启 DSH 自动创建。',
+    }
+  }
+
+  private async workspaceOptions(spaceId: string): Promise<WorkspaceOption[]> {
+    this.store.getSpace(spaceId)
+    return this.loadRegistryWorkspaceOptions()
+  }
+
+  private async attachWorkspace(spaceId: string, workspaceId: string): Promise<WorkspaceBindingInfo> {
+    const space = this.store.getSpace(spaceId)
+    const id = String(workspaceId ?? '').trim()
+    if (!id) throw new LearnError('BAD_REQUEST', '请选择要绑定的 DSH 工作区。')
+    if (!this.bridge) {
+      throw new LearnError('WORKSPACE_UNAVAILABLE', 'DSH 工作区服务未就绪：当前插件没有工作区桥接，请重启 DSH 后重试。')
+    }
+    let option: WorkspaceOption | null
+    try {
+      option = await this.findWorkspaceOption(id)
+    } catch (error: any) {
+      if (String(error?.code ?? '') === 'WORKSPACE_UNAVAILABLE') throw error
+      throw new LearnError('WORKSPACE_UNAVAILABLE', `无法确认 DSH 工作区：${this.workspaceErrorMessage(error)}`)
+    }
+    if (!option) throw new LearnError('WORKSPACE_NOT_FOUND', '选择的 DSH 工作区不存在或已不可用。')
+    const other = this.store.listSpaces().find(item => item.id !== space.id && item.workspaceId === id)
+    if (other) {
+      throw new LearnError('WORKSPACE_ALREADY_BOUND', `该 DSH 工作区已绑定到学习区「${other.name}」。`, {
+        spaceId: other.id, workspaceId: id,
+      })
+    }
+    if (space.workspaceId !== id) {
+      this.store.updateSpace(space.id, { workspaceId: id })
+      this.clearWorkspaceError(space.id)
+      this.store.recordAudit(spaceId, 'space.workspace.attach', `绑定 DSH 工作区「${option.title}」`, {
+        old: space.workspaceId ?? '', new: id, workspaceId: id, title: option.title,
+        ...(option.path ? { path: option.path } : {}),
+      }, 'space', spaceId)
+    } else {
+      this.clearWorkspaceError(space.id)
+    }
+    return this.workspaceStatus(spaceId)
   }
 
   async bootstrap(): Promise<BootstrapPayload> {
@@ -4200,7 +4445,16 @@ export class LearnService {
         return this.store.setActiveSpace(String(p.id))
       }
       case 'spaces.ensureWorkspace': {
-        return this.ensureSpaceWorkspace(this.store.getSpace(String(p.id ?? '')))
+        return this.ensureSpaceWorkspace(this.store.getSpace(String(p.id ?? '')), true)
+      }
+      case 'spaces.workspaceStatus': {
+        return this.workspaceStatus(this.getSpaceId(p))
+      }
+      case 'spaces.workspaceOptions': {
+        return this.workspaceOptions(this.getSpaceId(p))
+      }
+      case 'spaces.attachWorkspace': {
+        return this.attachWorkspace(this.getSpaceId(p), String(p.workspaceId ?? ''))
       }
 
       case 'questions.list': {

@@ -65437,7 +65437,7 @@ function chunkSourceText(text, targetChars = 2500, overlapChars = 250) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.21.0";
+var APP_VERSION = "0.22.0";
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 var SUBJECTIVE_QUESTION_TYPES = ["short", "calculation", "essay"];
@@ -65637,6 +65637,8 @@ var LearnService = class {
   store;
   ai;
   dataDir;
+  workspaceErrors = /* @__PURE__ */ new Map();
+  workspaceErrorStates = /* @__PURE__ */ new Map();
   bridge;
   ctx;
   gradingTasks = /* @__PURE__ */ new Map();
@@ -65658,16 +65660,259 @@ var LearnService = class {
   setBridge(bridge) {
     this.bridge = bridge;
   }
-  async ensureSpaceWorkspace(space) {
-    if (!this.bridge) return space;
+  workspaceErrorMessage(error, fallback = "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u6682\u65F6\u4E0D\u53EF\u7528\u3002") {
+    const message = String(error?.message ?? error ?? "").trim();
+    return message || fallback;
+  }
+  clearWorkspaceError(spaceId) {
+    this.workspaceErrors.delete(spaceId);
+    this.workspaceErrorStates.delete(spaceId);
+  }
+  recordWorkspaceError(spaceId, message, state) {
+    this.workspaceErrors.set(spaceId, message);
+    this.workspaceErrorStates.set(spaceId, state);
     try {
-      const wsId = await this.bridge.ensure(space);
-      if (wsId && wsId !== space.workspaceId) {
-        return this.store.updateSpace(space.id, { workspaceId: wsId });
-      }
+      this.ctx?.logger?.warn?.(`[ds-learn] workspace ${state} for ${spaceId}: ${message.slice(0, 200)}`);
     } catch {
     }
-    return space;
+  }
+  normalizeWorkspaceOption(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const raw = value;
+    const id = String(raw.id ?? raw.workspaceId ?? "").trim();
+    if (!id) return null;
+    const title = String(raw.title ?? raw.name ?? id).trim() || id;
+    const path7 = String(raw.path ?? raw.cwd ?? raw.rootPath ?? raw.root ?? "").trim();
+    return { id, title, ...path7 ? { path: path7 } : {} };
+  }
+  async loadRegistryWorkspaceOptions() {
+    if (!this.bridge) {
+      throw new LearnError("WORKSPACE_UNAVAILABLE", "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF1A\u5F53\u524D\u63D2\u4EF6\u6CA1\u6709\u5DE5\u4F5C\u533A\u6865\u63A5\uFF0C\u8BF7\u91CD\u542F DSH \u540E\u91CD\u8BD5\u3002");
+    }
+    if (typeof this.bridge.list !== "function") {
+      throw new LearnError("WORKSPACE_UNAVAILABLE", "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u63D0\u4F9B\u5DE5\u4F5C\u533A\u5217\u8868\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u5347\u7EA7\u5DE5\u4F5C\u533A\u670D\u52A1\u3002");
+    }
+    let raw;
+    try {
+      raw = await this.bridge.list();
+    } catch (error) {
+      if (String(error?.code ?? "") === "WORKSPACE_UNAVAILABLE") throw error;
+      throw new LearnError("WORKSPACE_UNAVAILABLE", `\u8BFB\u53D6 DSH \u5DE5\u4F5C\u533A\u5217\u8868\u5931\u8D25\uFF1A${this.workspaceErrorMessage(error)}`);
+    }
+    if (raw === null || raw === void 0) {
+      throw new LearnError("WORKSPACE_UNAVAILABLE", "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u5728\u8BBE\u7F6E\u4E2D\u9009\u62E9\u5DF2\u6709\u5DE5\u4F5C\u533A\u3002");
+    }
+    if (!Array.isArray(raw)) {
+      throw new LearnError("WORKSPACE_UNAVAILABLE", "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u8FD4\u56DE\u4E86\u65E0\u6548\u7684\u5DE5\u4F5C\u533A\u5217\u8868\u3002");
+    }
+    const seen = /* @__PURE__ */ new Set();
+    const options = [];
+    for (const item of raw) {
+      const option = this.normalizeWorkspaceOption(item);
+      if (!option || seen.has(option.id)) continue;
+      seen.add(option.id);
+      options.push(option);
+    }
+    return options.sort((a2, b2) => a2.title.localeCompare(b2.title, "zh-CN") || a2.id.localeCompare(b2.id));
+  }
+  async verifyWorkspaceBinding(workspaceId) {
+    const bridge = this.bridge;
+    if (!bridge) {
+      return { state: "registry_unavailable", message: "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF1A\u5F53\u524D\u63D2\u4EF6\u6CA1\u6709\u5DE5\u4F5C\u533A\u6865\u63A5\uFF0C\u8BF7\u91CD\u542F DSH \u540E\u91CD\u8BD5\u3002" };
+    }
+    if (typeof bridge.find === "function") {
+      try {
+        const found = await bridge.find(workspaceId);
+        if (!found) return { state: "missing" };
+        const option = this.normalizeWorkspaceOption(found);
+        return option ? { state: "linked", option } : { state: "missing" };
+      } catch (error) {
+        return { state: "registry_unavailable", message: this.workspaceErrorMessage(error) };
+      }
+    }
+    if (typeof bridge.list === "function") {
+      try {
+        const options = await this.loadRegistryWorkspaceOptions();
+        const option = options.find((item) => item.id === workspaceId);
+        return option ? { state: "linked", option } : { state: "missing" };
+      } catch (error) {
+        return { state: "registry_unavailable", message: this.workspaceErrorMessage(error) };
+      }
+    }
+    return { state: "unknown" };
+  }
+  async findWorkspaceOption(workspaceId) {
+    const bridge = this.bridge;
+    if (!bridge) {
+      throw new LearnError("WORKSPACE_UNAVAILABLE", "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF1A\u5F53\u524D\u63D2\u4EF6\u6CA1\u6709\u5DE5\u4F5C\u533A\u6865\u63A5\uFF0C\u8BF7\u91CD\u542F DSH \u540E\u91CD\u8BD5\u3002");
+    }
+    if (typeof bridge.find === "function") {
+      try {
+        const found = await bridge.find(workspaceId);
+        return found ? this.normalizeWorkspaceOption(found) : null;
+      } catch (error) {
+        if (String(error?.code ?? "") === "WORKSPACE_UNAVAILABLE") throw error;
+        throw new LearnError("WORKSPACE_UNAVAILABLE", `\u67E5\u8BE2 DSH \u5DE5\u4F5C\u533A\u5931\u8D25\uFF1A${this.workspaceErrorMessage(error)}`);
+      }
+    }
+    const options = await this.loadRegistryWorkspaceOptions();
+    return options.find((item) => item.id === workspaceId) ?? null;
+  }
+  async ensureSpaceWorkspace(space, strict = false) {
+    const latestSpace = () => this.store.getSpace(space.id);
+    const manualBindingWon = (current) => Boolean(current.workspaceId && current.workspaceId !== space.workspaceId);
+    const preferCurrentBinding = () => {
+      const current = latestSpace();
+      if (!manualBindingWon(current)) return void 0;
+      this.clearWorkspaceError(space.id);
+      return current;
+    };
+    const fail = (message, state) => {
+      const changed = preferCurrentBinding();
+      if (changed) return changed;
+      this.recordWorkspaceError(space.id, message, state);
+      if (strict) throw new LearnError("WORKSPACE_UNAVAILABLE", message, { spaceId: space.id, state });
+      return latestSpace();
+    };
+    if (!this.bridge) {
+      return fail("DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF1A\u5F53\u524D\u63D2\u4EF6\u65E0\u6CD5\u8BBF\u95EE\u5DE5\u4F5C\u533A\u6CE8\u518C\u8868\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u5728\u8BBE\u7F6E\u4E2D\u9009\u62E9\u5DF2\u6709\u5DE5\u4F5C\u533A\u3002", "registry_unavailable");
+    }
+    if (space.workspaceId) {
+      const verified = await this.verifyWorkspaceBinding(space.workspaceId);
+      const changed = preferCurrentBinding();
+      if (changed) return changed;
+      if (verified.state === "linked") {
+        this.clearWorkspaceError(space.id);
+        return latestSpace();
+      }
+      if (verified.state === "registry_unavailable") {
+        return fail(verified.message || "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u7A0D\u540E\u91CD\u8BD5\u3002", "registry_unavailable");
+      }
+      if (verified.state === "unknown") {
+        this.clearWorkspaceError(space.id);
+        return latestSpace();
+      }
+    }
+    try {
+      const wsId = await this.bridge.ensure(space);
+      if (wsId) {
+        const current = latestSpace();
+        if (current.workspaceId === wsId) {
+          this.clearWorkspaceError(space.id);
+          return current;
+        }
+        if (current.workspaceId === space.workspaceId) {
+          const updated = this.store.updateSpace(space.id, { workspaceId: wsId });
+          this.clearWorkspaceError(space.id);
+          return updated;
+        }
+        this.clearWorkspaceError(space.id);
+        return current;
+      }
+      return fail("DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\u6216\u672A\u80FD\u521B\u5EFA\u5B66\u4E60\u533A\u5DE5\u4F5C\u533A\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u5728\u8BBE\u7F6E\u4E2D\u9009\u62E9\u5DF2\u6709\u5DE5\u4F5C\u533A\u3002", "unlinked");
+    } catch (error) {
+      const state = String(error?.details?.reason ?? "") === "registry_unavailable" ? "registry_unavailable" : "unlinked";
+      const raw = String(error?.message ?? error ?? "").trim();
+      const message = error?.code === "WORKSPACE_UNAVAILABLE" && raw ? raw : `DSH \u5DE5\u4F5C\u533A\u521B\u5EFA\u6216\u89E3\u6790\u5931\u8D25\uFF1A${raw || "\u672A\u77E5\u9519\u8BEF"}\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u5728\u8BBE\u7F6E\u4E2D\u9009\u62E9\u5DF2\u6709\u5DE5\u4F5C\u533A\u3002`;
+      return fail(message, state);
+    }
+  }
+  async workspaceStatus(spaceId) {
+    const original = this.store.getSpace(spaceId);
+    const space = await this.ensureSpaceWorkspace(original, false);
+    const lastError = this.workspaceErrors.get(space.id);
+    if (space.workspaceId) {
+      const verified = await this.verifyWorkspaceBinding(space.workspaceId);
+      if (verified.state === "linked" && verified.option) {
+        return {
+          state: "linked",
+          linked: true,
+          workspaceId: verified.option.id,
+          title: verified.option.title,
+          ...verified.option.path ? { path: verified.option.path } : {}
+        };
+      }
+      if (verified.state === "registry_unavailable") {
+        return {
+          state: "registry_unavailable",
+          linked: false,
+          workspaceId: space.workspaceId,
+          message: verified.message || lastError || "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u7A0D\u540E\u91CD\u8BD5\u3002"
+        };
+      }
+      if (verified.state === "unknown") {
+        return { state: "linked", linked: true, workspaceId: space.workspaceId, title: space.name };
+      }
+      return {
+        state: "missing",
+        linked: false,
+        workspaceId: space.workspaceId,
+        message: lastError || "\u7ED1\u5B9A\u7684 DSH \u5DE5\u4F5C\u533A\u4E0D\u5B58\u5728\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u6216\u91CD\u542F DSH \u81EA\u52A8\u4FEE\u590D\u3002"
+      };
+    }
+    if (this.bridge && typeof this.bridge.list === "function") {
+      try {
+        await this.loadRegistryWorkspaceOptions();
+      } catch (error) {
+        return {
+          state: "registry_unavailable",
+          linked: false,
+          message: this.workspaceErrorMessage(error, lastError || "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u7A0D\u540E\u91CD\u8BD5\u3002")
+        };
+      }
+    } else if (this.workspaceErrorStates.get(space.id) === "registry_unavailable") {
+      return {
+        state: "registry_unavailable",
+        linked: false,
+        message: lastError || "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u7A0D\u540E\u91CD\u8BD5\u3002"
+      };
+    }
+    return {
+      state: "unlinked",
+      linked: false,
+      message: lastError || "\u5C1A\u672A\u7ED1\u5B9A DSH \u5DE5\u4F5C\u533A\uFF0C\u8BF7\u9009\u62E9\u5DF2\u6709\u5DE5\u4F5C\u533A\u6216\u91CD\u542F DSH \u81EA\u52A8\u521B\u5EFA\u3002"
+    };
+  }
+  async workspaceOptions(spaceId) {
+    this.store.getSpace(spaceId);
+    return this.loadRegistryWorkspaceOptions();
+  }
+  async attachWorkspace(spaceId, workspaceId) {
+    const space = this.store.getSpace(spaceId);
+    const id = String(workspaceId ?? "").trim();
+    if (!id) throw new LearnError("BAD_REQUEST", "\u8BF7\u9009\u62E9\u8981\u7ED1\u5B9A\u7684 DSH \u5DE5\u4F5C\u533A\u3002");
+    if (!this.bridge) {
+      throw new LearnError("WORKSPACE_UNAVAILABLE", "DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF1A\u5F53\u524D\u63D2\u4EF6\u6CA1\u6709\u5DE5\u4F5C\u533A\u6865\u63A5\uFF0C\u8BF7\u91CD\u542F DSH \u540E\u91CD\u8BD5\u3002");
+    }
+    let option;
+    try {
+      option = await this.findWorkspaceOption(id);
+    } catch (error) {
+      if (String(error?.code ?? "") === "WORKSPACE_UNAVAILABLE") throw error;
+      throw new LearnError("WORKSPACE_UNAVAILABLE", `\u65E0\u6CD5\u786E\u8BA4 DSH \u5DE5\u4F5C\u533A\uFF1A${this.workspaceErrorMessage(error)}`);
+    }
+    if (!option) throw new LearnError("WORKSPACE_NOT_FOUND", "\u9009\u62E9\u7684 DSH \u5DE5\u4F5C\u533A\u4E0D\u5B58\u5728\u6216\u5DF2\u4E0D\u53EF\u7528\u3002");
+    const other = this.store.listSpaces().find((item) => item.id !== space.id && item.workspaceId === id);
+    if (other) {
+      throw new LearnError("WORKSPACE_ALREADY_BOUND", `\u8BE5 DSH \u5DE5\u4F5C\u533A\u5DF2\u7ED1\u5B9A\u5230\u5B66\u4E60\u533A\u300C${other.name}\u300D\u3002`, {
+        spaceId: other.id,
+        workspaceId: id
+      });
+    }
+    if (space.workspaceId !== id) {
+      this.store.updateSpace(space.id, { workspaceId: id });
+      this.clearWorkspaceError(space.id);
+      this.store.recordAudit(spaceId, "space.workspace.attach", `\u7ED1\u5B9A DSH \u5DE5\u4F5C\u533A\u300C${option.title}\u300D`, {
+        old: space.workspaceId ?? "",
+        new: id,
+        workspaceId: id,
+        title: option.title,
+        ...option.path ? { path: option.path } : {}
+      }, "space", spaceId);
+    } else {
+      this.clearWorkspaceError(space.id);
+    }
+    return this.workspaceStatus(spaceId);
   }
   async bootstrap() {
     let defaultSpace = this.store.consolidateSingleLibrary();
@@ -69955,7 +70200,16 @@ ${lines.join("\n")}
         return this.store.setActiveSpace(String(p.id));
       }
       case "spaces.ensureWorkspace": {
-        return this.ensureSpaceWorkspace(this.store.getSpace(String(p.id ?? "")));
+        return this.ensureSpaceWorkspace(this.store.getSpace(String(p.id ?? "")), true);
+      }
+      case "spaces.workspaceStatus": {
+        return this.workspaceStatus(this.getSpaceId(p));
+      }
+      case "spaces.workspaceOptions": {
+        return this.workspaceOptions(this.getSpaceId(p));
+      }
+      case "spaces.attachWorkspace": {
+        return this.attachWorkspace(this.getSpaceId(p), String(p.workspaceId ?? ""));
       }
       case "questions.list": {
         const spaceId = this.getSpaceId(p);
@@ -70202,25 +70456,66 @@ function resolveDataDir(ctx, config) {
   return path6.join(home, "ds-learn", profile);
 }
 function makeWorkspaceBridge(ctx, dataDir) {
-  const registry = (() => {
+  if (!ctx) return void 0;
+  const make = (space) => `DS Learn \xB7 ${space.name}`.slice(0, 120);
+  const warn2 = (message) => {
+    try {
+      ctx.logger?.warn?.(`[ds-learn] ${message}`);
+    } catch {
+    }
+  };
+  const getRegistry = () => {
     try {
       return ctx.get?.("workspaceRegistry");
-    } catch {
+    } catch (error) {
+      warn2(`workspace registry lookup failed: ${String(error?.message ?? error).slice(0, 160)}`);
       return void 0;
     }
-  })();
-  if (!registry?.create) return void 0;
-  const make = (space) => `DS Learn \xB7 ${space.name}`.slice(0, 120);
+  };
+  const unavailable = (message, reason = "registry_unavailable") => new LearnError("WORKSPACE_UNAVAILABLE", message, { reason });
+  const optionFrom = (workspace) => {
+    if (!workspace || typeof workspace !== "object") return null;
+    const id = String(workspace.id ?? workspace.workspaceId ?? "").trim();
+    if (!id) return null;
+    const title = String(workspace.title ?? workspace.name ?? id).trim() || id;
+    const rawPath = workspace.path ?? workspace.cwd ?? workspace.rootPath ?? workspace.root;
+    const workspacePath = typeof rawPath === "string" && rawPath.trim() ? rawPath.trim() : void 0;
+    return { id, title, ...workspacePath ? { path: workspacePath } : {} };
+  };
   return {
     async ensure(space) {
+      const registry = getRegistry();
+      if (!registry) {
+        throw unavailable("DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF08workspaceRegistry \u4E0D\u53EF\u7528\uFF09\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u5728\u8BBE\u7F6E\u4E2D\u9009\u62E9\u5DF2\u6709\u5DE5\u4F5C\u533A\u3002");
+      }
       const dir = path6.join(dataDir, "workspaces", space.id);
-      fs9.mkdirSync(dir, { recursive: true });
-      let ws = await registry.resolveByPath?.(dir);
+      try {
+        fs9.mkdirSync(dir, { recursive: true });
+      } catch (error) {
+        throw unavailable(`\u65E0\u6CD5\u51C6\u5907\u5B66\u4E60\u533A\u5DE5\u4F5C\u533A\u76EE\u5F55\uFF1A${String(error?.message ?? error).slice(0, 160)}`, "unlinked");
+      }
+      let ws;
+      if (typeof registry.resolveByPath === "function") {
+        try {
+          ws = await registry.resolveByPath(dir);
+        } catch (error) {
+          throw unavailable(`\u89E3\u6790\u5B66\u4E60\u533A\u5DE5\u4F5C\u533A\u5931\u8D25\uFF1A${String(error?.message ?? error).slice(0, 160)}`, "unlinked");
+        }
+      }
       if (!ws) {
+        if (typeof registry.create !== "function") {
+          throw unavailable("DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u63D0\u4F9B\u521B\u5EFA\u529F\u80FD\uFF0C\u8BF7\u91CD\u542F DSH \u6216\u5728\u8BBE\u7F6E\u4E2D\u9009\u62E9\u5DF2\u6709\u5DE5\u4F5C\u533A\u3002", "unlinked");
+        }
         try {
           ws = await registry.create(dir, make(space));
-        } catch {
-          ws = await registry.create(dir, `DS Learn \xB7 ${space.id.slice(-8)}`);
+        } catch (error) {
+          warn2(`workspace create first attempt failed: ${String(error?.message ?? error).slice(0, 160)}`);
+          try {
+            ws = await registry.create(dir, `DS Learn \xB7 ${space.id.slice(-8)}`);
+          } catch (error2) {
+            warn2(`workspace create failed: ${String(error2?.message ?? error2).slice(0, 160)}`);
+            throw unavailable(`\u521B\u5EFA\u5B66\u4E60\u533A\u5DE5\u4F5C\u533A\u5931\u8D25\uFF1A${String(error2?.message ?? error2).slice(0, 160)}`, "unlinked");
+          }
         }
       } else if (ws.title !== make(space)) {
         try {
@@ -70228,12 +70523,69 @@ function makeWorkspaceBridge(ctx, dataDir) {
         } catch {
         }
       }
-      return ws?.id ?? null;
+      const id = String(ws?.id ?? ws?.workspaceId ?? "").trim();
+      if (!id) throw unavailable("DSH \u5DE5\u4F5C\u533A\u521B\u5EFA\u6210\u529F\u4F46\u672A\u8FD4\u56DE\u5DE5\u4F5C\u533A ID\uFF0C\u8BF7\u91CD\u542F DSH \u540E\u91CD\u8BD5\u3002", "unlinked");
+      return id;
+    },
+    async list() {
+      const registry = getRegistry();
+      if (!registry || typeof registry.list !== "function") return null;
+      try {
+        const rows = await registry.list();
+        if (!Array.isArray(rows)) return null;
+        return rows.map(optionFrom).filter(Boolean);
+      } catch (error) {
+        warn2(`workspace list failed: ${String(error?.message ?? error).slice(0, 160)}`);
+        return null;
+      }
+    },
+    async find(workspaceId) {
+      const registry = getRegistry();
+      if (!registry) {
+        throw unavailable("DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF08workspaceRegistry \u4E0D\u53EF\u7528\uFF09\uFF0C\u8BF7\u91CD\u542F DSH \u540E\u91CD\u8BD5\u3002");
+      }
+      if (typeof registry.get !== "function" && typeof registry.list !== "function") {
+        throw unavailable("DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u65E0\u6CD5\u67E5\u8BE2\u5DE5\u4F5C\u533A\uFF0C\u8BF7\u91CD\u542F DSH \u540E\u91CD\u8BD5\u3002");
+      }
+      try {
+        if (typeof registry.get === "function") {
+          const ws = await registry.get(workspaceId);
+          if (ws) {
+            const option = optionFrom(ws);
+            if (option) return option;
+          }
+        }
+        if (typeof registry.list === "function") {
+          const rows = await registry.list();
+          if (Array.isArray(rows)) {
+            const ws = rows.find((item) => String(item?.id ?? item?.workspaceId ?? "") === workspaceId);
+            if (ws) return optionFrom(ws);
+          }
+        }
+      } catch (error) {
+        throw unavailable(`\u67E5\u8BE2 DSH \u5DE5\u4F5C\u533A\u5931\u8D25\uFF1A${String(error?.message ?? error).slice(0, 160)}`);
+      }
+      return null;
     },
     async rename(space) {
       if (!space.workspaceId) return;
-      const ws = registry.get?.(space.workspaceId);
-      if (ws && typeof ws.setTitle === "function") await ws.setTitle(make(space));
+      const registry = getRegistry();
+      if (!registry) {
+        throw unavailable("DSH \u5DE5\u4F5C\u533A\u670D\u52A1\u672A\u5C31\u7EEA\uFF08workspaceRegistry \u4E0D\u53EF\u7528\uFF09\uFF0C\u65E0\u6CD5\u66F4\u65B0\u5DE5\u4F5C\u533A\u540D\u79F0\u3002");
+      }
+      try {
+        let ws;
+        if (typeof registry.get === "function") ws = await registry.get(space.workspaceId);
+        if (!ws && typeof registry.list === "function") {
+          const rows = await registry.list();
+          if (Array.isArray(rows)) {
+            ws = rows.find((item) => String(item?.id ?? item?.workspaceId ?? "") === space.workspaceId);
+          }
+        }
+        if (ws && typeof ws.setTitle === "function") await ws.setTitle(make(space));
+      } catch (error) {
+        throw unavailable(`\u66F4\u65B0 DSH \u5DE5\u4F5C\u533A\u540D\u79F0\u5931\u8D25\uFF1A${String(error?.message ?? error).slice(0, 160)}`);
+      }
     }
   };
 }
@@ -70634,6 +70986,7 @@ export {
   extractImportSourceText,
   inject,
   installAutoOrganizer,
+  makeWorkspaceBridge,
   name,
   resolveDataDir
 };

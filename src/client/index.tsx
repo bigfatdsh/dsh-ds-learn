@@ -860,6 +860,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
     setCreatingChat(true)
     const cur = dslRef.current
     const activeAtStart = cur.activeSpace.id
+    const workspaceBindingHint = '当前学习区还没有关联 DSH 工作区，请到 设置 → 学习区 → DSH 工作区 重新检测/自动创建/选择已有工作区'
     const stale = () => !mountedRef.current || gen !== generationRef.current || dslRef.current.activeSpace.id !== activeAtStart
     try {
       // ctx.get never requires a Cordis inject declaration; keep the fallback for older runtimes.
@@ -870,10 +871,16 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
       }
       let workspaceId = cur.activeSpace.workspaceId
       if (!workspaceId || !workspacesService?.list?.getSnapshot?.()?.items?.some((w: any) => w.workspaceId === workspaceId)) {
-        const space = await api.ensureWorkspace(activeAtStart)
+        let space: Awaited<ReturnType<typeof api.ensureWorkspace>>
+        try {
+          space = await api.ensureWorkspace(activeAtStart)
+        } catch {
+          if (stale()) return
+          throw new Error(workspaceBindingHint)
+        }
         if (stale()) return
         workspaceId = space.workspaceId
-        if (!workspaceId) throw new Error('这个学习区还没有关联到 DSH 工作区，稍后重试。')
+        if (!workspaceId) throw new Error(workspaceBindingHint)
         await waitForWorkspace(workspaceId)
         if (stale()) return
         void cur.refreshSpaces()

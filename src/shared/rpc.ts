@@ -6,7 +6,7 @@ import type {
   KnowledgeImportResult, KnowledgeSearchHit, ImportJobState, ImportDeleteImpact, ImportDeleteResult,
   QuestionDeleteImpact, QuestionDeleteResult, KnowledgeDeleteImpact, KnowledgeDeleteResult, AutoConfirmResult,
   ExplanationTarget, ExplanationResult, WrongKnowledgeBackfillResult, ImportSourceRepairResult,
-  TagUsage, TagMutationResult,
+  TagUsage, TagMutationResult, WorkspaceBindingInfo, WorkspaceOption,
   GraphNodeDeleteImpact, GraphEdgeDeleteImpact,
 } from './types.ts'
 
@@ -64,6 +64,9 @@ export interface LearnRpc {
   'tags.usage': { params: { spaceId: string }; result: TagUsage[] }
   'tags.rename': { params: { spaceId: string; from: string; to: string }; result: TagMutationResult }
   'tags.delete': { params: { spaceId: string; tag: string }; result: TagMutationResult }
+  'spaces.workspaceStatus': { params: { spaceId: string }; result: WorkspaceBindingInfo }
+  'spaces.workspaceOptions': { params: { spaceId: string }; result: WorkspaceOption[] }
+  'spaces.attachWorkspace': { params: { spaceId: string; workspaceId: string }; result: WorkspaceBindingInfo }
   'questions.attempt': { params: { spaceId: string; input: AttemptInput }; result: Attempt }
   'quizzes.create': { params: { spaceId: string; config: QuizConfig }; result: Quiz }
   'quizzes.get': { params: { spaceId: string; id: string }; result: Quiz }

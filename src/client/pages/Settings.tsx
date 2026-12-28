@@ -1,5 +1,5 @@
 import React from 'react'
-import type { AIJob, AiBudgetInfo, LlmStatus, Settings, Space } from '../../shared/types.ts'
+import type { AIJob, AiBudgetInfo, LlmStatus, Settings, Space, WorkspaceBindingInfo, WorkspaceOption } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
 import { Icon, type IconName } from '../icons.tsx'
@@ -10,6 +10,62 @@ import settingsCss from './settings.css'
 const MAX_TAGS = 8
 
 type BadgeTone = NonNullable<React.ComponentProps<typeof Badge>['tone']>
+
+// WORKSPACE_BINDING_HELPERS_START
+function workspaceBindingView(info: WorkspaceBindingInfo): {
+  linked: boolean
+  badge: string
+  tone: 'success' | 'warning'
+  summary: string
+} {
+  if (info.linked) {
+    return {
+      linked: true,
+      badge: '已关联',
+      tone: 'success',
+      summary: info.message?.trim() || '会话、导师与会话上下文会使用这个 DSH 工作区。',
+    }
+  }
+  if (info.state === 'registry_unavailable') {
+    return {
+      linked: false,
+      badge: '工作区服务不可用',
+      tone: 'warning',
+      summary: info.message?.trim() || '暂时无法读取 DSH 工作区列表，请稍后重新检测。',
+    }
+  }
+  if (info.state === 'missing') {
+    return {
+      linked: false,
+      badge: '关联已失效',
+      tone: 'warning',
+      summary: info.message?.trim() || '原关联的 DSH 工作区不存在，请重新选择或自动创建。',
+    }
+  }
+  return {
+    linked: false,
+    badge: '未关联',
+    tone: 'warning',
+    summary: info.message?.trim() || '当前学习区还没有关联 DSH 工作区，请自动创建或选择已有工作区。',
+  }
+}
+
+function workspaceOptionLabel(option: WorkspaceOption): string {
+  return option.path?.trim() ? `${option.title} — ${option.path}` : option.title
+}
+
+function dedupeWorkspaceOptions(options: WorkspaceOption[]): WorkspaceOption[] {
+  const seen = new Set<string>()
+  const unique: WorkspaceOption[] = []
+  for (const option of Array.isArray(options) ? options : []) {
+    const id = String(option?.id ?? '')
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    unique.push(option)
+  }
+  return unique
+}
+// WORKSPACE_BINDING_HELPERS_END
 type InstantKey = 'theme' | 'motion' | 'gradient' | 'highContrast' | 'autoAnalyze' | 'autoVariants'
 type ToggleKey = 'gradient' | 'highContrast' | 'autoAnalyze' | 'autoVariants'
 
@@ -290,6 +346,25 @@ export function SettingsPage() {
   const [spaceFieldErrors, setSpaceFieldErrors] = React.useState<SpaceFieldErrors>({})
   const [spaceError, setSpaceError] = React.useState<string | null>(null)
   const [spaceSaving, setSpaceSaving] = React.useState(false)
+  const [workspaceStatus, setWorkspaceStatus] = React.useState<WorkspaceBindingInfo | null>(null)
+  const [workspaceStatusLoading, setWorkspaceStatusLoading] = React.useState(true)
+  const [workspaceStatusError, setWorkspaceStatusError] = React.useState<string | null>(null)
+  const [workspaceOptions, setWorkspaceOptions] = React.useState<WorkspaceOption[] | null>(null)
+  const [workspaceOptionsLoading, setWorkspaceOptionsLoading] = React.useState(false)
+  const [workspaceOptionsError, setWorkspaceOptionsError] = React.useState<string | null>(null)
+  const [showWorkspaceOptions, setShowWorkspaceOptions] = React.useState(false)
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = React.useState('')
+  const [workspaceAction, setWorkspaceAction] = React.useState<'ensure' | 'attach' | null>(null)
+  const [workspaceActionError, setWorkspaceActionError] = React.useState<string | null>(null)
+  const workspaceStatusSeqRef = React.useRef(0)
+  const workspaceOptionsSeqRef = React.useRef(0)
+  const workspaceActionSeqRef = React.useRef(0)
+  const workspaceActionLockRef = React.useRef(false)
+  const workspaceLinked = Boolean(workspaceStatus?.linked)
+  const workspaceNeedsBinding = Boolean(workspaceStatus) && !workspaceLinked
+    && (workspaceStatus?.state === 'unlinked' || workspaceStatus?.state === 'missing')
+  const workspaceRegistryUnavailable = workspaceStatus?.state === 'registry_unavailable'
+  const canPickWorkspace = Boolean(workspaceStatus) && !workspaceRegistryUnavailable
 
   React.useEffect(() => {
     setSpaceDraft(spaceFrom(activeSpace))
@@ -341,6 +416,154 @@ export function SettingsPage() {
       }
     } finally {
       if (activeSpaceIdRef.current === targetId) setSpaceSaving(false)
+    }
+  }
+
+  const loadWorkspaceStatus = React.useCallback(async () => {
+    const seq = ++workspaceStatusSeqRef.current
+    const targetId = activeSpace.id
+    setWorkspaceStatusLoading(true)
+    setWorkspaceStatusError(null)
+    setWorkspaceActionError(null)
+    try {
+      const next = await api.getWorkspaceStatus(activeSpace.id)
+      if (seq !== workspaceStatusSeqRef.current || activeSpaceIdRef.current !== targetId) return
+      setWorkspaceStatus(next)
+    } catch (error) {
+      if (seq !== workspaceStatusSeqRef.current || activeSpaceIdRef.current !== targetId) return
+      setWorkspaceStatus(null)
+      setWorkspaceStatusError(errorText(error, '读取 DSH 工作区关联失败，请重试。'))
+    } finally {
+      if (seq === workspaceStatusSeqRef.current && activeSpaceIdRef.current === targetId) {
+        setWorkspaceStatusLoading(false)
+      }
+    }
+  }, [activeSpace.id])
+
+  const loadWorkspaceOptions = React.useCallback(async () => {
+    const seq = ++workspaceOptionsSeqRef.current
+    const targetId = activeSpace.id
+    setWorkspaceOptionsLoading(true)
+    setWorkspaceOptionsError(null)
+    try {
+      const next = await api.listWorkspaceOptions(activeSpace.id)
+      if (seq !== workspaceOptionsSeqRef.current || activeSpaceIdRef.current !== targetId) return
+      setWorkspaceOptions(dedupeWorkspaceOptions(Array.isArray(next) ? next : []))
+    } catch (error) {
+      if (seq !== workspaceOptionsSeqRef.current || activeSpaceIdRef.current !== targetId) return
+      setWorkspaceOptions([])
+      setWorkspaceOptionsError(errorText(error, '读取已有 DSH 工作区失败，请重试。'))
+    } finally {
+      if (seq === workspaceOptionsSeqRef.current && activeSpaceIdRef.current === targetId) {
+        setWorkspaceOptionsLoading(false)
+      }
+    }
+  }, [activeSpace.id])
+
+  React.useEffect(() => {
+    workspaceStatusSeqRef.current += 1
+    workspaceOptionsSeqRef.current += 1
+    workspaceActionSeqRef.current += 1
+    workspaceActionLockRef.current = false
+    setWorkspaceStatus(null)
+    setWorkspaceStatusError(null)
+    setWorkspaceStatusLoading(true)
+    setWorkspaceOptions(null)
+    setWorkspaceOptionsError(null)
+    setWorkspaceOptionsLoading(false)
+    setShowWorkspaceOptions(false)
+    setSelectedWorkspaceId('')
+    setWorkspaceAction(null)
+    setWorkspaceActionError(null)
+    void loadWorkspaceStatus()
+    return () => {
+      workspaceStatusSeqRef.current += 1
+      workspaceOptionsSeqRef.current += 1
+      workspaceActionSeqRef.current += 1
+    }
+  }, [loadWorkspaceStatus])
+
+  React.useEffect(() => {
+    if (!workspaceStatus || workspaceLinked || workspaceRegistryUnavailable) {
+      setShowWorkspaceOptions(false)
+      setSelectedWorkspaceId('')
+    }
+  }, [workspaceStatus?.state, workspaceLinked, workspaceRegistryUnavailable])
+
+  const toggleWorkspaceOptions = () => {
+    if (workspaceActionLockRef.current || !canPickWorkspace) return
+    const next = !showWorkspaceOptions
+    setShowWorkspaceOptions(next)
+    setWorkspaceActionError(null)
+    if (next) {
+      setSelectedWorkspaceId('')
+      void loadWorkspaceOptions()
+    }
+  }
+
+  const ensureWorkspaceBinding = async () => {
+    if (workspaceActionLockRef.current || !workspaceNeedsBinding) return
+    const previousWorkspaceId = workspaceStatus?.workspaceId ?? ''
+    const targetId = activeSpace.id
+    const seq = ++workspaceActionSeqRef.current
+    workspaceActionLockRef.current = true
+    setWorkspaceAction('ensure')
+    setWorkspaceActionError(null)
+    try {
+      const updated = await api.ensureWorkspace(activeSpace.id)
+      if (activeSpaceIdRef.current !== targetId || workspaceActionSeqRef.current !== seq) return
+      await refreshSpaces()
+      if (activeSpaceIdRef.current !== targetId || workspaceActionSeqRef.current !== seq) return
+      await loadWorkspaceStatus()
+      if (activeSpaceIdRef.current !== targetId || workspaceActionSeqRef.current !== seq) return
+      if (!updated?.workspaceId) {
+        const message = '未能自动创建 DSH 工作区，请选择已有工作区或重新检测。'
+        setWorkspaceActionError(message)
+        toast(message, 'error')
+        return
+      }
+      setShowWorkspaceOptions(false)
+      setSelectedWorkspaceId('')
+      const created = workspaceNeedsBinding && updated.workspaceId !== previousWorkspaceId
+      toast(created ? '已自动创建并关联 DSH 工作区。' : '已重新检测到工作区。', 'success')
+    } catch (error) {
+      if (activeSpaceIdRef.current !== targetId || workspaceActionSeqRef.current !== seq) return
+      const message = errorText(error, '自动创建 DSH 工作区失败，请重试。')
+      setWorkspaceActionError(message)
+      toast(message, 'error')
+    } finally {
+      if (workspaceActionSeqRef.current === seq) {
+        workspaceActionLockRef.current = false
+        setWorkspaceAction(null)
+      }
+    }
+  }
+
+  const attachSelectedWorkspace = async () => {
+    if (workspaceActionLockRef.current || !selectedWorkspaceId || !canPickWorkspace) return
+    const targetId = activeSpace.id
+    const seq = ++workspaceActionSeqRef.current
+    workspaceActionLockRef.current = true
+    setWorkspaceAction('attach')
+    setWorkspaceActionError(null)
+    try {
+      await api.attachWorkspace(activeSpace.id, selectedWorkspaceId)
+      if (activeSpaceIdRef.current !== targetId || workspaceActionSeqRef.current !== seq) return
+      await Promise.all([refreshSpaces(), loadWorkspaceStatus()])
+      if (activeSpaceIdRef.current !== targetId || workspaceActionSeqRef.current !== seq) return
+      setShowWorkspaceOptions(false)
+      setSelectedWorkspaceId('')
+      toast('已关联 DSH 工作区。', 'success')
+    } catch (error) {
+      if (activeSpaceIdRef.current !== targetId || workspaceActionSeqRef.current !== seq) return
+      const message = errorText(error, '关联 DSH 工作区失败，请重试。')
+      setWorkspaceActionError(message)
+      toast(message, 'error')
+    } finally {
+      if (workspaceActionSeqRef.current === seq) {
+        workspaceActionLockRef.current = false
+        setWorkspaceAction(null)
+      }
     }
   }
 
@@ -581,6 +804,9 @@ export function SettingsPage() {
     }
   }
 
+  const workspaceView = workspaceStatus ? workspaceBindingView(workspaceStatus) : null
+  const workspaceBusy = workspaceAction !== null
+
   return (
     <>
       <style>{settingsCss}</style>
@@ -691,7 +917,7 @@ export function SettingsPage() {
             description={(
               <>
                 <p>所有会话共享同一个学习库；题库、知识树、测验与报告的范围由顶栏选择的会话标签聚合决定。</p>
-                <p className="dsl-settings-intro-hint">不再按科目新建学习区或工作区；在顶栏「会话标签」里管理聚合。</p>
+                <p className="dsl-settings-intro-hint">学习区与 DSH 工作区绑定；题库/资料按会话标签聚合；未关联时可在本页修复。</p>
               </>
             )}
           >
@@ -705,6 +931,159 @@ export function SettingsPage() {
                   <span className="dsl-settings-mono dsl-mono">{activeSpace.id}</span>
                 </div>
               </div>
+            </div>
+            <div
+              className="dsl-settings-workspace"
+              aria-busy={workspaceStatusLoading || workspaceBusy || workspaceOptionsLoading || undefined}
+            >
+              <div className="dsl-settings-workspace-head">
+                <div className="dsl-settings-workspace-title">
+                  <h3>DSH 工作区</h3>
+                  {workspaceView ? (
+                    <Badge tone={workspaceView.tone} icon={workspaceView.linked ? 'check' : 'alert'}>{workspaceView.badge}</Badge>
+                  ) : null}
+                  {workspaceStatusLoading ? <span className="dsl-settings-workspace-checking" role="status">正在检测…</span> : null}
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="refresh"
+                  loading={workspaceStatusLoading}
+                  disabled={workspaceBusy || workspaceStatusLoading}
+                  onClick={() => void loadWorkspaceStatus()}
+                >
+                  重新检测
+                </Button>
+              </div>
+
+              {workspaceStatusError ? (
+                <InlineNotice
+                  tone="error"
+                  icon="alert"
+                  action={<Button size="sm" variant="secondary" icon="refresh" loading={workspaceStatusLoading} onClick={() => void loadWorkspaceStatus()}>重试</Button>}
+                >
+                  {workspaceStatusError}
+                </InlineNotice>
+              ) : null}
+
+              {workspaceStatusLoading && !workspaceStatus && !workspaceStatusError ? (
+                <div className="dsl-settings-workspace-loading" role="status">正在检测 DSH 工作区关联…</div>
+              ) : null}
+
+              {workspaceStatus && workspaceView ? (
+                workspaceView.linked ? (
+                  <div className="dsl-settings-workspace-linked">
+                    <div className="dsl-settings-workspace-name">{workspaceStatus.title || '未命名 DSH 工作区'}</div>
+                    {workspaceStatus.path ? (
+                      <div className="dsl-settings-workspace-path" title={workspaceStatus.path}>{workspaceStatus.path}</div>
+                    ) : null}
+                    {workspaceStatus.workspaceId ? (
+                      <div className="dsl-settings-workspace-id dsl-mono">{workspaceStatus.workspaceId}</div>
+                    ) : null}
+                    {workspaceStatus.message ? <p className="dsl-settings-workspace-note">{workspaceStatus.message}</p> : null}
+                  </div>
+                ) : (
+                  <InlineNotice tone={workspaceView.tone === 'success' ? 'success' : 'warn'} icon="alert">
+                    <strong>{workspaceView.badge}</strong>：{workspaceView.summary}
+                  </InlineNotice>
+                )
+              ) : null}
+
+              {workspaceStatus && (workspaceLinked || workspaceNeedsBinding) ? (
+                <div className="dsl-settings-workspace-actions">
+                  {workspaceNeedsBinding ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon="sparkles"
+                      loading={workspaceAction === 'ensure'}
+                      disabled={workspaceBusy || workspaceStatusLoading}
+                      onClick={() => void ensureWorkspaceBinding()}
+                    >
+                      自动创建学习工作区
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="layers"
+                    aria-expanded={showWorkspaceOptions && canPickWorkspace}
+                    disabled={workspaceBusy || workspaceStatusLoading}
+                    onClick={toggleWorkspaceOptions}
+                  >
+                    {workspaceLinked ? '更换工作区' : '选择已有工作区'}
+                  </Button>
+                </div>
+              ) : null}
+
+              {workspaceActionError ? <InlineNotice tone="error" icon="alert">{workspaceActionError}</InlineNotice> : null}
+
+              {showWorkspaceOptions && canPickWorkspace ? (
+                <div className="dsl-settings-workspace-picker">
+                  <div className="dsl-settings-workspace-picker-head">
+                    <label className="dsl-settings-workspace-picker-label" htmlFor="dsl-settings-workspace-option">选择已有工作区</label>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={workspaceBusy || workspaceOptionsLoading}
+                      onClick={toggleWorkspaceOptions}
+                    >
+                      收起
+                    </Button>
+                  </div>
+                  {workspaceOptionsError ? (
+                    <InlineNotice
+                      tone="error"
+                      icon="alert"
+                      action={<Button size="sm" variant="secondary" icon="refresh" loading={workspaceOptionsLoading} onClick={() => void loadWorkspaceOptions()}>重试</Button>}
+                    >
+                      {workspaceOptionsError}
+                    </InlineNotice>
+                  ) : null}
+                  {workspaceOptionsLoading ? (
+                    <div className="dsl-settings-workspace-loading" role="status">正在读取已有 DSH 工作区…</div>
+                  ) : null}
+                  {!workspaceOptionsLoading && !workspaceOptionsError && workspaceOptions && workspaceOptions.length === 0 ? (
+                    <p className="dsl-settings-workspace-empty">
+                      {workspaceLinked
+                        ? '暂无可更换的 DSH 工作区。请到 DSH 中创建工作区后重新检测。'
+                        : '暂无可关联的 DSH 工作区。可先自动创建学习工作区，或到 DSH 中创建工作区后重新检测。'}
+                    </p>
+                  ) : null}
+                  {workspaceOptions && workspaceOptions.length > 0 ? (
+                    <>
+                      <select
+                        id="dsl-settings-workspace-option"
+                        className="dsl-input dsl-settings-workspace-select"
+                        value={selectedWorkspaceId}
+                        disabled={workspaceBusy || workspaceOptionsLoading}
+                        onChange={event => { setSelectedWorkspaceId(event.target.value); setWorkspaceActionError(null) }}
+                      >
+                        <option value="">请选择已有 DSH 工作区</option>
+                        {workspaceOptions.map(option => (
+                          <option key={option.id} value={option.id}>{workspaceOptionLabel(option)}</option>
+                        ))}
+                      </select>
+                      <div className="dsl-settings-workspace-picker-actions">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon="check"
+                          loading={workspaceAction === 'attach'}
+                          disabled={workspaceBusy || workspaceOptionsLoading || !selectedWorkspaceId}
+                          onClick={() => void attachSelectedWorkspace()}
+                        >
+                          关联所选工作区
+                        </Button>
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <p className="dsl-settings-workspace-footnote">
+                修改名称不会搬数据；绑定 DSH 工作区用于会话/导师/会话上下文；选择已有工作区不会改该工作区文件。
+              </p>
             </div>
             <form className="dsl-settings-form" noValidate onSubmit={event => void saveSpace(event)}>
               <Field label="学习库名称" htmlFor="dsl-settings-space-name" error={spaceFieldErrors.name} required>

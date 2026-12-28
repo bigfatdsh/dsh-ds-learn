@@ -3,7 +3,7 @@
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
 - **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.21.0（从作答/结果页返回测验首页的滚动复位 + 顶栏 sticky 防御；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费、v0.17 测验题型顺序与答题卡分组、v0.18 标签全局管理、v0.19 导入相似题开关与多选顺序、v0.20 导入硬删除与顶栏退出导航）
+- **当前版本**：0.22.0（DSH 工作区绑定：状态检测、自动创建、选择已有工作区与手动关联；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费、v0.17 测验题型顺序与答题卡分组、v0.18 标签全局管理、v0.19 导入相似题开关与多选顺序、v0.20 导入硬删除与顶栏退出导航、v0.21 测验首页滚动复位）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -29,7 +29,8 @@
 | AI 补全（v0.12.0） | 提交后自动在后台做三阶段补全（不阻塞提交）：题目分类字段（subject / 题型复核 / difficulty / tags / explanation）→ 缺答案双解与验证（一致 `ai_verified`、冲突 `ai_conflict`+draft、`unresolved`）→ 按原题生成相似子题（相似题数量 0–3、默认 1）。可手动 `imports.enrich` 重跑；进度、汇总与失败重试见「AI 补全与来源（v0.12.0）」。 |
 | 知识库 | **已导入资料的浏览/检索/讲义/删除页**，不再提供独立导入入口；所有资料通过导入中心导入并一次保存资料正文+分块+标签+导入批次 id，作为模型参考资料（文本导入正文为完整原文；页面导入为明确标注的题目索引文本，非完整原文）。导师工具 `learn_search_knowledge` 按会话标签检索带出处的片段；支持永久删除资料（清理可确定答案出处引用，不影响题目/知识树/作答）；v0.13.0 起支持 Markdown 正文编辑回写（re-chunk/audit/清 answerRef）、字段级截断提示与 indexOnly 检索标记。 |
 | 生成讲义 | 知识库中的「一键生成讲义」按当前标签汇总资料、知识树知识点和例题，生成带来源引用、可编辑下载 Markdown 的讲义，并保存回知识库；素材覆盖不完整或正文被截断时会明确提示；受后台任务记录约束，AI 调用仍计量（v0.16.0 起无每日次数上限）；v0.13.0 起同范围并发生成共享一次 AI 调用（单飞）、显式 tag、来源引用后验与节点范围约束；顺序重新生成仍可新建。 |
-| 设置 | 外观（主题/动效/晨雾/高对比）、学习节奏、AI 自动化、后台模型、任务记录、JSON 备份导出；v0.13.0 起移除 autoCapture 开关、中文 job kind、版本从 bootstrap 读取；v0.16.0 起**移除每日 AI 次数上限控件（不显示/不保存 dailyAiLimit）**，改为显示「今日 AI 花费」人民币估算 + 今日调用次数 + 价格口径说明与刷新 ai.status；备份仅导出（无恢复，UI 明示不含恢复/附件）。 |
+| 设置 | 外观（主题/动效/晨雾/高对比）、学习节奏、AI 自动化、后台模型、任务记录、JSON 备份导出；v0.13.0 起移除 autoCapture 开关、中文 job kind、版本从 bootstrap 读取；v0.16.0 起**移除每日 AI 次数上限控件（不显示/不保存 dailyAiLimit）**，改为显示「今日 AI 花费」人民币估算 + 今日调用次数 + 价格口径说明与刷新 ai.status；备份仅导出（无恢复，UI 明示不含恢复/附件）；v0.22.0 起新增「DSH 工作区」面板（状态/重新检测/自动创建/选择已有工作区/关联）。 |
+| DSH 工作区绑定（v0.22.0） | 学习区关联 DSH 原生工作区：四态 `linked` / `unlinked` / `missing` / `registry_unavailable`；`spaces.workspaceStatus`、`spaces.workspaceOptions`、`spaces.attachWorkspace`；设置页「DSH 工作区」面板可查看状态、重新检测、自动创建、选择已有工作区并手动关联；只写 `spaces.workspace_id` + 审计，不改工作区文件/标题、不搬数据；`openChat` 无绑定时明确引导设置；适配 DSH 原生 Workspace 可能不提供 path。 |
 | AI 花费（v0.16.0） | 移除每日 AI 次数上限与 `AI_BUDGET_EXCEEDED` 阻断（`dailyAiLimit=0` 不再关闭 AI；`budgetBlocked`/`budgetLimit` 仅 legacy 兼容、不再阻断）；`ai.budget` 返回今日调用次数 + 今日 token 用量 + `estimatedCost`（人民币估算，按模型/北京时间峰谷价，隐藏 token 仅内部估算用）。“今日 AI 花费”显示 `￥` 估算与调用次数，并标注“按当前模型价格估算，实际账单以服务商为准”。 |
 | AI 导师 | 独立 `ds-learn-tutor` 预设：复制标准预设完整工具组合（含 todo、web、文档、子代理、工作流等）并加入 `learn_*` 工具；Computer Use 沿用 DSH CUA 默认机制（macOS/Windows 的 `cua_run_code`）。Learn 内不提供预设切换入口；v0.13.0 起 `learn_record_answer` 对不可自动判分题拒绝假成功、`learn_search_bank` 返回选项/状态/冲突/父题等并优先会话标签、`learn_add_knowledge` 正确 update、`learn_search_knowledge` 标注 indexOnly/inputMode。 |
 
@@ -58,7 +59,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组；v0.18.0 标签全局管理；v0.19.0 导入相似题开关与多选顺序；v0.20.0 导入内容硬删除相关作答/测验条目与顶栏/退出导航；v0.21.0 修复从作答/结果页返回测验首页后的滚动残留（复位 main/祖先/scrollingElement/window + shellbar sticky 防御；见「测验首页返回与滚动复位（v0.21.0）」）。本轮未写真实内容；runtime probe version=0.21.0，页面刷新后生效（必要时重启 DSH）。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组；v0.18.0 标签全局管理；v0.19.0 导入相似题开关与多选顺序；v0.20.0 导入内容硬删除相关作答/测验条目与顶栏/退出导航；v0.21.0 测验首页滚动复位；v0.22.0 DSH 工作区绑定（设置 → 学习区 → DSH 工作区：查看状态/重新检测/自动创建/选择已有工作区/关联；见「DSH 工作区绑定（v0.22.0）」）。runtime probe version=0.22.0；本轮未改真实绑定。
 
 ### 关键路径（已启用）
 
@@ -373,6 +374,37 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - 真实库只读：600 题 / 5 quizzes / 24 attempts / 12 wrong / 460 ai_jobs / pending 0；今日 AI 1 次、estimatedCost 0.001475（新一天探针）；**本轮未写真实内容**。
 - 边界：需刷新页面/必要时重启 DSH 看 UI；若仍复现才查根组件/宿主异常；本次已覆盖实际滚动容器与 sticky 视觉保底；v0.20 历史修复保留。
 
+## DSH 工作区绑定（v0.22.0）
+
+> 用户诉求：新装插件不知道关联 DSH 工作区，工作台没有关联入口。v0.22.0 在 设置 → 学习区 增加「DSH 工作区」面板与状态/选择/关联 RPC；不改 DSH 源码、不搬数据。**本轮只读 RPC probe，未执行真实 attach/ensure 写操作，真实绑定未变。**
+
+### 根因
+
+1. `makeWorkspaceBridge` 在插件 apply 时一次性 `ctx.get('workspaceRegistry')`，拿不到就永久 undefined；2. `ensureSpaceWorkspace` try/catch 静默；bootstrap 只对默认学习区尝试一次；3. 没有工作区状态/选择已有/手动修复 API；4. `openChat` 只说“稍后重试”；5. Settings 学习区只编辑名称/标签/说明/颜色，没有“DSH 工作区”面板；6. “不再按科目新建工作区”容易误导没有工作区入口。
+
+### 共享 / RPC 与后端
+
+- `WorkspaceBindingState = 'linked' | 'unlinked' | 'missing' | 'registry_unavailable'`；`WorkspaceBindingInfo {state, linked, workspaceId?, title?, path?, message?}`；`WorkspaceOption {id, title, path?}`；RPC/API `spaces.workspaceStatus(spaceId)`、`spaces.workspaceOptions(spaceId)`、`spaces.attachWorkspace(spaceId, workspaceId)`（client api `getWorkspaceStatus` / `listWorkspaceOptions` / `attachWorkspace`）。
+- `makeWorkspaceBridge` 导出；有 ctx 返回 bridge，ensure/list/find/rename 每次调用时懒查 `ctx.get('workspaceRegistry')`，不再 apply 时缓存；`WorkspaceBridge` 新增可选 `list?(): Promise<WorkspaceOption[]|null>`、`find?(workspaceId): Promise<WorkspaceOption|null>`。
+- registry 缺失/无 create 等抛 `LearnError('WORKSPACE_UNAVAILABLE', 明确原因, {reason})` 并 `logger.warn`；list 不可用返回 null；find 不可用抛错；option 映射 `{id,title,path?}`（path 仅 registry 实际提供）；**真实 DSH Workspace 对象只有 id/title/时间/sessions，无 path getter**，真实 probe linked 状态只返回 workspaceId+title。
+- `ensureSpaceWorkspace(space, strict=false)`：已有 workspaceId 先 verify（find/list）；linked 保持不替换（手动绑定不被自动专用工作区覆盖）；missing → 自动重建；registry_unavailable 保留旧绑定但记录错误状态；失败记录 workspaceErrors/workspaceErrorStates，非严格返回最新 space 不崩，strict 抛 WORKSPACE_UNAVAILABLE。bootstrap / spaces.create 非严格；spaces.ensureWorkspace strict。
+- **竞态修复（审查 P1）**：所有 await 后重新读取当前 space；若 workspaceId 已从进入时的 snapshot 变为另一个值（用户 attach ws-2 或并发 ensure 胜出）则不覆盖、清错、返回当前绑定；仅当前仍为空/原 stale id 时才写回自动创建结果；verify 后同样先检查；并发 ensure 先写者保留。
+- `spaces.workspaceStatus` 先 ensure 自动修复再校验，返回四态（linked 带 workspaceId/title/(path 有则)；unknown 验证降级返回 linked+旧 id/名称；unlinked 附原因；missing 保留旧 id；registry_unavailable 说明重启/重试）。`spaces.workspaceOptions` 校验 space，返回 registry 全部工作区（按 id 去重保首个、按 title zh-CN + id 排序）；不接受客户端路径；registry 不可用抛 WORKSPACE_UNAVAILABLE；`loadRegistryWorkspaceOptions` 统一去重。`spaces.attachWorkspace` 空参数 BAD_REQUEST、不存在 WORKSPACE_NOT_FOUND、已被其他学习区占用 WORKSPACE_ALREADY_BOUND（带占用 spaceId）、registry 不可用 WORKSPACE_UNAVAILABLE；只写 `spaces.workspace_id` + 审计 `space.workspace.attach`（diff old/new/workspaceId/title/path?）；不改工作区标题/文件、不搬数据；返回最新 status。
+
+### Settings UI 与 openChat
+
+- Settings「学习区」新增「DSH 工作区」面板（名称/说明/颜色/标签表单上方）：进入/切换 activeSpace 自动加载 status；loading/error/重试；seq 防旧响应、activeSpaceIdRef 校验；操作 lock+seq 防重复；切换 space 清空状态。
+- 四态分层：linked 绿色「已关联」+ 工作区名/path(有则)/workspaceId + 「重新检测」「更换工作区」；unlinked/missing 警告 + 原因 + 「自动创建学习工作区」「选择已有工作区」「重新检测」；registry_unavailable 只显示原因 + 「重新检测」，隐藏创建/选择。
+- 选择已有工作区：下拉列全部选项（title — path；含加载/失败重试/空选项文案），按 id 去重；选中后「关联工作区」，busy/无选择禁用；attach 成功 refreshSpaces + 重载 status + toast「已关联 DSH 工作区。」；ensure 仅当原本 unlinked/missing 且 workspaceId 变化才 toast「已自动创建并关联 DSH 工作区。」，否则「已重新检测到工作区。」；失败 inline + toast。重新检测开始即清错误、成功清旧错并收 picker/清选择；状态切 linked/registry_unavailable 自动收 picker。
+- openChat 保留自动 ensureWorkspace；抛错或返回无 workspaceId 统一提示「当前学习区还没有关联 DSH 工作区，请到 设置 → 学习区 → DSH 工作区 重新检测/自动创建/选择已有工作区」。说明文案：学习区与 DSH 工作区绑定；题库/资料按会话标签聚合；未关联可在本页修复；修改名称不搬数据；绑定用于会话/导师/上下文；选择已有工作区不改其文件。不改 DSH 源码；未用 GUI 验证。
+
+### 运行时 probe / 真实快照 / 验证
+
+- `remove_bundle` + `install_bundle` → `application:"applied"`、version 0.22.0；`app.bootstrap` version 0.22.0；`spaces.workspaceStatus` → `{state:'linked', linked:true, workspaceId:'731d487e-1ec0-4e5d-a5c3-63f628275cb5', title:'DS Learn · 我的学习区'}`（无 path）；`spaces.workspaceOptions` → 6 个：大肥鱼的家 / 开发 / AIsp / default-workspace / DS Learn · 我的学习区 / dsh_orb。**未执行真实 attach/ensure 写操作，真实绑定未变。**
+- 真实库只读：user_version=12、integrity ok；601 questions / 10 quizzes / 39 attempts / 11 wrong attempts / 563 ai_jobs / pending 0；spaces 1（我的学习区绑 731d487e…）；最新 quiz `2026-12-28T03:29:58.810Z`、最新 ai_job `2026-12-28T01:45:36.978Z`（用户继续使用，非本轮写入）。本轮只读 RPC 触发既有 bootstrap 轻量维护，未创建题目/测验/作答、未调用真实 AI 模型、未改绑定。
+- 离线：`tsc --noEmit` exit 0；`node --test` **527/527**；build 成功；`check` 45/45；新增 `test/workspace-binding.test.mjs`（8）、`test/client-workspace-binding.test.mjs`（7）。
+- 边界：registry_unavailable 时只能重试/重启 DSH（不提供选择）；真实 DSH 对象不提供 path 时 UI 不显示 path；选择已有工作区仅改绑定不搬数据/不改工作区文件，内容仍属当前学习区按标签聚合；不会重复绑定同一工作区；需刷新页面加载新客户端 UI（未用 GUI 验证）；如新装初始化时 registry 尚未就绪，bootstrap 不崩，进入设置点重新检测/自动创建即可；手动 attach 优先于迟到的自动 ensure。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -394,7 +426,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用；v0.16.0 起不再有每日 AI 次数上限，`dailyAiLimit`（含 0）不再关闭/限额 AI；模型不可用时页面如实提示，不回退本地文本识别、不生成假题目。`ai.budget`/设置「今日 AI 花费」只提供今日调用次数与估算人民币花费（按当前模型价格估算，实际账单以服务商为准）。单纯代码判分的客观题仍可正常作答；智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.21.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **512/512** 通过（新增 `test/client-viewport-scroll-reset.test.mjs`、更新 `test/client-navigation-reset.test.mjs`）。**v0.21.0 只读快照（未写真实内容）**：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；今日 AI 1 次、estimatedCost 0.001475（新一天探针）；runtime probe 0.21.0，页面刷新（必要时重启 DSH）后生效。**v0.20 导入硬删除/顶栏与 v0.19 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.22.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **527/527** 通过（新增 `test/workspace-binding.test.mjs`、`test/client-workspace-binding.test.mjs`）。**v0.22.0 运行时 probe（只读）**：插件重装 applied / version 0.22.0；`app.bootstrap` 0.22.0；`workspaceStatus` = linked（workspaceId 731d487e…、title DS Learn · 我的学习区，无 path）；`workspaceOptions` 6 个；未执行真实 attach/ensure，真实绑定未变；真实库 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0（用户继续使用，非本轮写入）。**v0.21 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

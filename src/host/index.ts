@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { LearnError, LearnStore } from './store.ts'
 import { LearnService, type WorkspaceBridge } from './service.ts'
-import type { Space } from '../shared/types.ts'
+import type { Space, WorkspaceOption } from '../shared/types.ts'
 
 export const name = 'ds-learn'
 export { extractImportSourceText } from './import-source-repair.ts'
@@ -22,28 +22,131 @@ export function resolveDataDir(ctx: any, config?: any): string {
   return path.join(home, 'ds-learn', profile)
 }
 
-function makeWorkspaceBridge(ctx: any, dataDir: string): WorkspaceBridge | undefined {
-  const registry = (() => { try { return ctx.get?.('workspaceRegistry') } catch { return undefined } })()
-  if (!registry?.create) return undefined
+export function makeWorkspaceBridge(ctx: any, dataDir: string): WorkspaceBridge | undefined {
+  if (!ctx) return undefined
   const make = (space: Space) => `DS Learn · ${space.name}`.slice(0, 120)
+  const warn = (message: string): void => {
+    try { ctx.logger?.warn?.(`[ds-learn] ${message}`) } catch { /* logging is optional */ }
+  }
+  const getRegistry = (): any => {
+    try { return ctx.get?.('workspaceRegistry') } catch (error: any) {
+      warn(`workspace registry lookup failed: ${String(error?.message ?? error).slice(0, 160)}`)
+      return undefined
+    }
+  }
+  const unavailable = (message: string, reason: 'registry_unavailable' | 'unlinked' = 'registry_unavailable'): LearnError =>
+    new LearnError('WORKSPACE_UNAVAILABLE', message, { reason })
+  const optionFrom = (workspace: any): WorkspaceOption | null => {
+    if (!workspace || typeof workspace !== 'object') return null
+    const id = String(workspace.id ?? workspace.workspaceId ?? '').trim()
+    if (!id) return null
+    const title = String(workspace.title ?? workspace.name ?? id).trim() || id
+    const rawPath = workspace.path ?? workspace.cwd ?? workspace.rootPath ?? workspace.root
+    const workspacePath = typeof rawPath === 'string' && rawPath.trim() ? rawPath.trim() : undefined
+    return { id, title, ...(workspacePath ? { path: workspacePath } : {}) }
+  }
   return {
     async ensure(space: Space): Promise<string | null> {
+      const registry = getRegistry()
+      if (!registry) {
+        throw unavailable('DSH 工作区服务未就绪（workspaceRegistry 不可用），请重启 DSH 或在设置中选择已有工作区。')
+      }
       const dir = path.join(dataDir, 'workspaces', space.id)
-      fs.mkdirSync(dir, { recursive: true })
-      let ws = await registry.resolveByPath?.(dir)
+      try {
+        fs.mkdirSync(dir, { recursive: true })
+      } catch (error: any) {
+        throw unavailable(`无法准备学习区工作区目录：${String(error?.message ?? error).slice(0, 160)}`, 'unlinked')
+      }
+      let ws: any
+      if (typeof registry.resolveByPath === 'function') {
+        try {
+          ws = await registry.resolveByPath(dir)
+        } catch (error: any) {
+          throw unavailable(`解析学习区工作区失败：${String(error?.message ?? error).slice(0, 160)}`, 'unlinked')
+        }
+      }
       if (!ws) {
-        try { ws = await registry.create(dir, make(space)) }
-        catch { ws = await registry.create(dir, `DS Learn · ${space.id.slice(-8)}`) }
+        if (typeof registry.create !== 'function') {
+          throw unavailable('DSH 工作区服务未提供创建功能，请重启 DSH 或在设置中选择已有工作区。', 'unlinked')
+        }
+        try {
+          ws = await registry.create(dir, make(space))
+        } catch (error: any) {
+          warn(`workspace create first attempt failed: ${String(error?.message ?? error).slice(0, 160)}`)
+          try {
+            ws = await registry.create(dir, `DS Learn · ${space.id.slice(-8)}`)
+          } catch (error2: any) {
+            warn(`workspace create failed: ${String(error2?.message ?? error2).slice(0, 160)}`)
+            throw unavailable(`创建学习区工作区失败：${String(error2?.message ?? error2).slice(0, 160)}`, 'unlinked')
+          }
+        }
       }
       else if (ws.title !== make(space)) {
         try { await ws.setTitle?.(make(space)) } catch { /* title clash with a normal workspace is not fatal */ }
       }
-      return ws?.id ?? null
+      const id = String(ws?.id ?? ws?.workspaceId ?? '').trim()
+      if (!id) throw unavailable('DSH 工作区创建成功但未返回工作区 ID，请重启 DSH 后重试。', 'unlinked')
+      return id
+    },
+    async list(): Promise<WorkspaceOption[] | null> {
+      const registry = getRegistry()
+      if (!registry || typeof registry.list !== 'function') return null
+      try {
+        const rows = await registry.list()
+        if (!Array.isArray(rows)) return null
+        return rows.map(optionFrom).filter(Boolean) as WorkspaceOption[]
+      } catch (error: any) {
+        warn(`workspace list failed: ${String(error?.message ?? error).slice(0, 160)}`)
+        return null
+      }
+    },
+    async find(workspaceId: string): Promise<WorkspaceOption | null> {
+      const registry = getRegistry()
+      if (!registry) {
+        throw unavailable('DSH 工作区服务未就绪（workspaceRegistry 不可用），请重启 DSH 后重试。')
+      }
+      if (typeof registry.get !== 'function' && typeof registry.list !== 'function') {
+        throw unavailable('DSH 工作区服务无法查询工作区，请重启 DSH 后重试。')
+      }
+      try {
+        if (typeof registry.get === 'function') {
+          const ws = await registry.get(workspaceId)
+          if (ws) {
+            const option = optionFrom(ws)
+            if (option) return option
+          }
+        }
+        if (typeof registry.list === 'function') {
+          const rows = await registry.list()
+          if (Array.isArray(rows)) {
+            const ws = rows.find((item: any) => String(item?.id ?? item?.workspaceId ?? '') === workspaceId)
+            if (ws) return optionFrom(ws)
+          }
+        }
+      } catch (error: any) {
+        throw unavailable(`查询 DSH 工作区失败：${String(error?.message ?? error).slice(0, 160)}`)
+      }
+      return null
     },
     async rename(space: Space): Promise<void> {
       if (!space.workspaceId) return
-      const ws = registry.get?.(space.workspaceId)
-      if (ws && typeof ws.setTitle === 'function') await ws.setTitle(make(space))
+      const registry = getRegistry()
+      if (!registry) {
+        throw unavailable('DSH 工作区服务未就绪（workspaceRegistry 不可用），无法更新工作区名称。')
+      }
+      try {
+        let ws: any
+        if (typeof registry.get === 'function') ws = await registry.get(space.workspaceId)
+        if (!ws && typeof registry.list === 'function') {
+          const rows = await registry.list()
+          if (Array.isArray(rows)) {
+            ws = rows.find((item: any) => String(item?.id ?? item?.workspaceId ?? '') === space.workspaceId)
+          }
+        }
+        if (ws && typeof ws.setTitle === 'function') await ws.setTitle(make(space))
+      } catch (error: any) {
+        throw unavailable(`更新 DSH 工作区名称失败：${String(error?.message ?? error).slice(0, 160)}`)
+      }
     },
   }
 }

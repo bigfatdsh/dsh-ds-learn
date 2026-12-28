@@ -1,6 +1,35 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-28，v0.21.0）**：当前版本是「测验首页返回滚动复位 + 顶栏 sticky 防御」（`package.json` / `APP_VERSION` = 0.21.0），离线 **512/512** 通过；用户澄清是**作答/结果页点击「返回测验首页」**后顶部菜单消失，不是返回 DSH。修复复位 main + 可滚动外层祖先 + `scrollingElement` + `window`，`.dsl-shellbar` 增 sticky；v0.20 的 native 退出/leading 修复保留（用于真正返回 DSH 路径）。**本轮真实库只读、未写真实内容**：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；今日 AI 1 次 / estimatedCost 0.001475；runtime probe 0.21.0，页面刷新（必要时重启 DSH）后生效；本文件旧章节保留。
+> **当前状态指引（2026-12-28，v0.22.0）**：当前版本是「DSH 工作区绑定」（`package.json` / `APP_VERSION` = 0.22.0），离线 **527/527** 通过；设置 → 学习区新增「DSH 工作区」面板（四态 `linked`/`unlinked`/`missing`/`registry_unavailable`、重新检测、自动创建、选择已有工作区、手动关联）；新增 `spaces.workspaceStatus`/`workspaceOptions`/`attachWorkspace` RPC；root cause 修复（懒查 registry、ensure 竞态先写者保留、错误不再静默）。**本轮运行时 probe 只读，未执行真实 attach/ensure、未改真实绑定**：插件重装 applied / 0.22.0；`app.bootstrap` 0.22.0；`workspaceStatus` → linked（workspaceId 731d487e…、title DS Learn · 我的学习区，无 path）；`workspaceOptions` 6 个；真实库 601 题 / 10 quizzes / 39 attempts / 11 wrong attempts / 563 ai_jobs / pending 0（用户继续使用，非本轮写入）；页面刷新后生效；本文件旧章节保留。
+
+## v0.22.0 — 2026-12-28（DSH 工作区绑定；`package.json` / `APP_VERSION` = 0.22.0）
+
+**结论先行**：离线 **527/527** 通过；新增设置页「DSH 工作区」面板与工作区状态/选项/手动关联 RPC，支持 `linked`/`unlinked`/`missing`/`registry_unavailable` 四态、重新检测、自动创建学习工作区、选择已有工作区并关联；修复 registry 懒查与 ensure 竞态。**运行时只读 probe，未执行真实 attach/ensure 写操作、真实绑定未变**：插件重装 applied / 0.22.0；`app.bootstrap` 0.22.0；`workspaceStatus` → linked（workspaceId `731d487e…`、title `DS Learn · 我的学习区`，无 path）；`workspaceOptions` 6 个；真实库 601 题 / 10 quizzes / 39 attempts / 11 wrong attempts / 563 ai_jobs / pending 0。
+
+### 已执行离线证据（2026-12-28 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **527/527** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0 |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 527 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，0 次真实 provider 调用）。新增 `test/workspace-binding.test.mjs`（8）、`test/client-workspace-binding.test.mjs`（7）。
+
+### 根因与修复摘要
+
+- 根因：`makeWorkspaceBridge` 在 apply 时一次性 `ctx.get('workspaceRegistry')`（拿不到永久 undefined）；`ensureSpaceWorkspace` try/catch 静默；bootstrap 只试一次；无状态/选择已有/手动修复 API；`openChat` 只说“稍后重试”；Settings 学习区无“DSH 工作区”面板。
+- 共享/RPC：`WorkspaceBindingState` 四态；`WorkspaceBindingInfo` / `WorkspaceOption`；`spaces.workspaceStatus` / `workspaceOptions` / `attachWorkspace` 与 client api。`makeWorkspaceBridge` 每次调用懒查 registry；`WorkspaceBridge` 新增可选 list/find；registry 不可用抛 `WORKSPACE_UNAVAILABLE`；真实 DSH Workspace 对象无 path getter，probe linked 只返回 workspaceId+title。
+- ensure：已有绑定先 verify，linked 保持不替换；missing 重建；registry_unavailable 保留旧绑定并记错误状态；非严格不崩、strict 抛 `WORKSPACE_UNAVAILABLE`；**P1 竞态修复**：所有 await 后重读当前 space，若已被用户 attach 或并发 ensure 改为另一个值则不覆盖、清错、返回当前绑定；verify 后同样检查；并发 ensure 先写者保留。
+- `workspaceStatus` 先 ensure 再校验返回四态；`workspaceOptions` 按 id 去重保首个、title zh-CN + id 排序、不接受客户端路径；`attachWorkspace` 校验空参 BAD_REQUEST / 不存在 WORKSPACE_NOT_FOUND / 占用 WORKSPACE_ALREADY_BOUND（带 spaceId）/ registry 不可用 WORKSPACE_UNAVAILABLE；只写 `spaces.workspace_id` + 审计 `space.workspace.attach`，不改工作区标题/文件、不搬数据。
+- Settings UI：面板位于名称/说明/颜色/标签表单上方；seq/activeSpaceIdRef 防旧响应、lock+seq 防重、切换清状态；四态分层显示（linked 绿色/重新检测/更换；unlinked/missing 警告+原因+自动创建/选择已有/重新检测；registry_unavailable 只显示原因+重新检测）；已有工作区下拉（title — path、id 去重、加载/失败/空选项），关联成功刷新 spaces/status 并 toast；重新检测清错、收 picker；openChat 无绑定统一引导到设置页。不改 DSH 源码；未用 GUI 验证。
+
+### 运行时 probe / 真实只读快照 / 边界
+
+- `remove_bundle` + `install_bundle` → applied、version 0.22.0；`app.bootstrap` version 0.22.0；`spaces.workspaceStatus` → `{state:'linked', linked:true, workspaceId:'731d487e-1ec0-4e5d-a5c3-63f628275cb5', title:'DS Learn · 我的学习区'}`（无 path）；`spaces.workspaceOptions` → 6 个（大肥鱼的家 / 开发 / AIsp / default-workspace / DS Learn · 我的学习区 / dsh_orb）。**未执行真实 attach/ensure，真实绑定未变。**
+- 真实库只读：user_version=12、integrity ok；601 questions / 10 quizzes / 39 attempts / 11 wrong attempts / 563 ai_jobs / pending 0；spaces 1（绑定 731d487e…）；最新 quiz `2026-12-28T03:29:58.810Z`、最新 ai_job `2026-12-28T01:45:36.978Z`（用户继续使用，非本轮写入）。本轮只读 RPC 触发既有 bootstrap 轻量维护，未创建题目/测验/作答、未调用真实 AI 模型、未改绑定。
+- 边界：registry_unavailable 时只能重试/重启 DSH；真实 DSH 对象不提供 path 时 UI 不显示 path；选择已有工作区仅改绑定不搬数据/不改工作区文件，内容仍属当前学习区按标签聚合；不会重复绑定同一工作区；需刷新页面加载新客户端 UI（未用 GUI 验证）；新装 registry 未就绪时 bootstrap 不崩，进入设置重新检测/自动创建即可；手动 attach 优先于迟到自动 ensure；v0.21 及更早历史保留。
 
 ## v0.21.0 — 2026-12-28（测验首页返回滚动复位 + 顶栏 sticky 防御；`package.json` / `APP_VERSION` = 0.21.0）
 

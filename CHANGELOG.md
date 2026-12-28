@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.22.0 — 2026-12-28
+
+DSH 工作区绑定：设置新增「DSH 工作区」面板、工作区状态/选项/手动关联 RPC 与延迟解析 registry；解决新装插件不知道关联 DSH 工作区、工作台没有关联入口。**离线 527/527；运行时只读 probe，未执行真实 attach/ensure 写操作。**
+
+### 根因
+
+1. `makeWorkspaceBridge` 在插件 apply 时一次性 `ctx.get('workspaceRegistry')`，拿不到就永久 undefined；2. `ensureSpaceWorkspace` try/catch 静默；bootstrap 只对默认学习区尝试一次；3. 没有工作区状态/选择已有/手动修复 API；4. `openChat` 只说“稍后重试”；5. Settings 学习区只编辑名称/标签/说明/颜色，没有“DSH 工作区”面板；6. “不再按科目新建工作区”容易误导没有工作区入口。
+
+### 共享 / RPC 与后端
+
+- `WorkspaceBindingState = 'linked' | 'unlinked' | 'missing' | 'registry_unavailable'`；`WorkspaceBindingInfo {state, linked, workspaceId?, title?, path?, message?}`；`WorkspaceOption {id, title, path?}`；RPC/API `spaces.workspaceStatus(spaceId)`、`spaces.workspaceOptions(spaceId)`、`spaces.attachWorkspace(spaceId, workspaceId)`（client api `getWorkspaceStatus` / `listWorkspaceOptions` / `attachWorkspace`）。
+- `makeWorkspaceBridge` 导出；有 ctx 返回 bridge，ensure/list/find/rename 每次调用时懒查 `ctx.get('workspaceRegistry')`，不再 apply 时缓存；`WorkspaceBridge` 新增可选 `list?(): Promise<WorkspaceOption[]|null>`、`find?(workspaceId): Promise<WorkspaceOption|null>`。
+- registry 缺失/无 create 等抛 `LearnError('WORKSPACE_UNAVAILABLE', 明确原因, {reason})` 并 logger.warn；list 不可用返回 null；find 不可用抛错；option 映射 `{id,title,path?}`（path 仅 registry 实际提供）。**真实 DSH Workspace 对象只有 id/title/时间/sessions，无 path getter**，真实 linked 状态只返回 workspaceId+title。
+- `ensureSpaceWorkspace(space, strict=false)`：已有 workspaceId 先 verify（find/list）；linked 保持不替换（手动绑定不被自动专用工作区覆盖）；missing → 自动重建；registry_unavailable 保留旧绑定但记录错误状态；失败记录 workspaceErrors/workspaceErrorStates，非严格返回最新 space 不崩，strict 抛 WORKSPACE_UNAVAILABLE。bootstrap / spaces.create 非严格；spaces.ensureWorkspace strict。
+- **竞态修复（审查 P1）**：所有 await 后重新读取当前 space；若 workspaceId 已从 snapshot 变为另一个值（用户 attach ws-2 或并发 ensure 胜出）则不覆盖、清错、返回当前绑定；仅当前仍为空/原 stale id 时才写回自动创建结果；verify 后同样先检查；并发 ensure 先写者保留。
+- `spaces.workspaceStatus` 先 ensure 自动修复再校验，返回四态（linked 带 workspaceId/title/(path 有则)；unknown 验证降级返回 linked+旧 id/名称；unlinked 附原因；missing 保留旧 id；registry_unavailable 说明重启/重试）。`spaces.workspaceOptions` 校验 space，返回 registry 全部工作区（按 id 去重保首个、按 title zh-CN + id 排序）；不接受客户端路径；registry 不可用抛 WORKSPACE_UNAVAILABLE；`loadRegistryWorkspaceOptions` 统一去重。`spaces.attachWorkspace` 空参数 BAD_REQUEST、不存在 WORKSPACE_NOT_FOUND、已被其他学习区占用 WORKSPACE_ALREADY_BOUND（带占用 spaceId）、registry 不可用 WORKSPACE_UNAVAILABLE；只写 `spaces.workspace_id` + 审计 `space.workspace.attach`（diff old/new/workspaceId/title/path?）；不改工作区标题/文件、不搬数据；返回最新 status。
+
+### Settings UI 与 openChat
+
+- Settings「学习区」新增「DSH 工作区」面板（名称/说明/颜色/标签表单上方）：进入/切换 activeSpace 自动加载 status；loading/error/重试；seq 防旧响应、activeSpaceIdRef 校验；操作 lock+seq 防重复；切换 space 清空状态。
+- 四态分层：linked 绿色「已关联」+ 工作区名/path(有则)/workspaceId + 「重新检测」「更换工作区」；unlinked/missing 警告 + 原因 + 「自动创建学习工作区」「选择已有工作区」「重新检测」；registry_unavailable 只显示原因 + 「重新检测」，隐藏创建/选择。
+- 选择已有工作区：下拉列全部选项（title — path；含加载/失败重试/空选项），按 id 去重；选中后「关联工作区」，busy/无选择禁用；attach 成功 refreshSpaces + 重载 status + toast「已关联 DSH 工作区。」；ensure 仅当原本 unlinked/missing 且 workspaceId 变化才 toast「已自动创建并关联 DSH 工作区。」，否则「已重新检测到工作区。」；失败 inline + toast。重新检测开始即清错误、成功清旧错并收 picker/清选择；状态切 linked/registry_unavailable 自动收 picker。
+- openChat 保留自动 ensureWorkspace；抛错或返回无 workspaceId 统一提示「当前学习区还没有关联 DSH 工作区，请到 设置 → 学习区 → DSH 工作区 重新检测/自动创建/选择已有工作区」。说明文案：学习区与 DSH 工作区绑定；题库/资料按会话标签聚合；未关联可在本页修复；修改名称不搬数据；绑定用于会话/导师/上下文；选择已有工作区不改其文件。不改 DSH 源码；未用 GUI 验证。
+
+### 运行时 probe / 真实快照 / 验证
+
+- `remove_bundle` + `install_bundle` → `application:"applied"`、version 0.22.0；`app.bootstrap` version 0.22.0；`spaces.workspaceStatus` → `{state:'linked', linked:true, workspaceId:'731d487e-1ec0-4e5d-a5c3-63f628275cb5', title:'DS Learn · 我的学习区'}`（无 path）；`spaces.workspaceOptions` → 6 个：大肥鱼的家 / 开发 / AIsp / default-workspace / DS Learn · 我的学习区 / dsh_orb。**未执行真实 attach/ensure 写操作，真实绑定未变。**
+- 真实库只读：user_version=12、integrity ok；601 questions / 10 quizzes / 39 attempts / 11 wrong attempts / 563 ai_jobs / pending 0；spaces 1（我的学习区绑 731d487e…）；最新 quiz `2026-12-28T03:29:58.810Z`、最新 ai_job `2026-12-28T01:45:36.978Z`（用户继续使用，非本轮写入）。本轮只读 RPC 触发既有 bootstrap 轻量维护，未创建题目/测验/作答、未调用真实 AI 模型、未改绑定。
+- 离线：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **527/527** 通过（0 fail/skip/cancel/todo）；build 成功；check **45/45**；新增 `test/workspace-binding.test.mjs`（8）、`test/client-workspace-binding.test.mjs`（7）。
+
+### 已知边界
+
+- registry_unavailable 时只能重试/重启 DSH（不提供选择）；真实 DSH 对象不提供 path 时 UI 不显示 path；选择已有工作区仅改绑定不搬数据/不改工作区文件，内容仍属当前学习区按标签聚合；不会重复绑定同一工作区；需刷新页面加载新客户端 UI（未用 GUI 验证）；如新装初始化时 registry 尚未就绪，bootstrap 不崩，进入设置点重新检测/自动创建即可；手动 attach 优先于迟到的自动 ensure。
+
 ## 0.21.0 — 2026-12-28
 
 测验首页返回滚动复位 + 顶栏 sticky 防御。用户澄清是**作答/结果页点击「返回测验首页」**后顶部菜单消失，不是返回 DSH；根因是实际滚动容器/window 未被复位、shellbar 非 sticky。**离线 512/512；真实库本轮只读、未写真实内容。**

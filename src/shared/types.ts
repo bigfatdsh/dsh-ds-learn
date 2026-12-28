@@ -1056,5 +1056,22 @@ export interface TagMutationResult {
   counts: TagMutationCounts
 }
 
+export type WorkspaceBindingState = 'linked' | 'unlinked' | 'missing' | 'registry_unavailable'
+
+export interface WorkspaceBindingInfo {
+  state: WorkspaceBindingState
+  linked: boolean
+  workspaceId?: string
+  title?: string
+  path?: string
+  message?: string
+}
+
+export interface WorkspaceOption {
+  id: string
+  title: string
+  path?: string
+}
+
 /** Maximum single uploaded material size (42 MiB) for Import Center and legacy knowledge import. */
 export const MAX_IMPORT_FILE_BYTES = 42 * 1024 * 1024
