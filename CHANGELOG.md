@@ -35,7 +35,7 @@
 
 - 新依赖 `@hyzyla/pdfium` 3.0.1（MIT WASM）、pngjs 7.0.0、heic-decode 2.1.0（libheif-js WASM）、bmp-js 0.1.0、utif 3.1.0（全纯 JS/WASM，无原生安装）；build host external 已补；运行时仍需以依赖形式安装（非单文件独立运行）。
 - `engines.dsh` 改为 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`（当前 0.4.0-rc.1）。
-- CI 配置保存在 `docs/ci-workflow.yml`（启用时复制到 `.github/workflows/ci.yml`）：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check。**当前 GitHub 推送凭据缺少 `workflow` 权限，尚未启用/运行**。
+- 新增 `.github/workflows/ci.yml`：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check；**尚未在 GitHub 运行**。
 
 ### 验证与审查
 

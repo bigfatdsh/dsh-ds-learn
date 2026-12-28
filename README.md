@@ -436,7 +436,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 ### 依赖 / CI / 验证
 
 - 新依赖：`@hyzyla/pdfium` 3.0.1（MIT WASM）、pngjs 7.0.0、heic-decode 2.1.0（libheif-js WASM）、bmp-js 0.1.0、utif 3.1.0（全纯 JS/WASM，无原生安装）；build host external 已补；运行时仍需以依赖形式安装（非单文件独立运行）。
-- CI 配置保存在 `docs/ci-workflow.yml`（启用时复制到 `.github/workflows/ci.yml`）：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check。**当前 GitHub 推送凭据缺少 `workflow` 权限，尚未启用/运行，不能声称 CI 已通过**。
+- `.github/workflows/ci.yml`：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check；**尚未在 GitHub 运行，不能声称 CI 已通过**。
 - 本机复跑：tsc exit 0；`node --test --test-timeout=180000 test/*.test.mjs` **584/584**（0 skipped）；build 成功；check **56/56**。新增 `import-cross-platform` 12、`import-cross-platform-source-mode` 14、`client-import-platform` 14、`client-mobile-compat` 17（共 57）；client-navigation-reset +2；旧 5 条 mac-only 测试解除 darwin skip。纯 WASM/JS 引擎与 fixture（PDF/HEIC/BMP/TIFF）在本机 macOS Node 24 实测通过；fake officeKit 契约 + PDFium 集成测试通过；**未在 Windows/Android 真机运行；未做带认证 RPC live probe；DSH 0.4.0-rc.1 的 officeKit.convert 未 live 调用；legacy darwin kit 未真实转换**。插件重装 applied 0.23.0。
 - 真实库只读：601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0（与 v0.22 快照一致，本轮未写真实数据/AI）。
 - 已知边界：文本模式会丢公式/版式/图片/表格/扫描内容；能力加载中“已发请求后能力返回”的剩余理论竞态未取消请求；纯空白 TXT/按类别文本可用性/低端机 42MB 内存/Canvas 压缩真机/旧 WebView 焦点禁用 :has 仍有退化；CI 未跑；未真机验证 Android/Windows；BMP/TIFF 不在前端选择器；`@deepseek-ai/*` runtime hosts、依赖必须安装。

@@ -29,7 +29,7 @@
 ### 依赖 / CI / 真实库与边界
 
 - 新依赖 `@hyzyla/pdfium` 3.0.1（MIT WASM）、pngjs 7.0.0、heic-decode 2.1.0（libheif-js WASM）、bmp-js 0.1.0、utif 3.1.0（纯 JS/WASM，无原生安装）；build host external 已补；运行时需以依赖安装，不是单文件独立运行。engines：`>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`。
-- CI 配置保存在 `docs/ci-workflow.yml`（启用时复制到 `.github/workflows/ci.yml`）：ubuntu/windows/macos + Node 24 + pnpm 11.28.5 → `pnpm install --frozen-lockfile --config.auto-install-peers=false` → tsc → tests → build → check。**当前 GitHub 推送凭据缺少 `workflow` 权限，尚未启用/运行，不能声称 CI 已通过**。
+- `.github/workflows/ci.yml` 已加：ubuntu/windows/macos + Node 24 + pnpm 11.28.5 → `pnpm install --frozen-lockfile --config.auto-install-peers=false` → tsc → tests → build → check；**尚未在 GitHub 运行，不能声称 CI 已通过**。
 - 插件 remove/install → applied、version 0.23.0；**未做带认证 RPC probe**；真实库只读 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0（与 v0.22 快照一致，本轮未写真实数据/AI）。
 - 审查修复：backend P1 .bin/.tmp+MIME 规范扩展名、P1 officeKit/legacy 能力误报（discoverRuntime/实际 loader）、P2 PDF_TOO_LONG 被吞、PDF 魔数前 1024 字节、失败 uploadDir 清理、5000 万像素上限；client P1 MIME 带参数、P2 90s 超时/onabort、能力 loading guard。已知残留：能力加载中已发请求后的理论竞态未取消；纯空白 TXT/按类别文本可用性/低端机 42MB 内存/Canvas 真机/旧 WebView 焦点/禁用 :has 退化；文本模式会丢公式/版式/图片/表格/扫描；BMP/TIFF 不在前端选择器；CI、Windows/Android 真机、带认证 RPC、officeKit.convert/legacy 真转换均未验证；v0.22 及更早历史保留。
 
