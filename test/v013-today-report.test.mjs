@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { LearnStore } from '../src/host/store.ts'
 import {
@@ -12,7 +13,7 @@ import {
 const DAY_MS = 86_400_000
 
 function harness() {
-  const dir = fs.mkdtempSync('/tmp/ds-learn-v013-today-')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-learn-v013-today-'))
   const store = new LearnStore(path.join(dir, 'learn.sqlite'))
   const space = store.ensureDefaultSpace()
   return {

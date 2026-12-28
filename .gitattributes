@@ -1,0 +1,17 @@
+# Tests and source checks search text with LF-only literals; keep LF on every OS checkout.
+* text=auto eol=lf
+*.pdf binary
+*.docx binary
+*.xlsx binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.bmp binary
+*.tif binary
+*.tiff binary
+*.heic binary
+*.heif binary
+*.sqlite binary
+*.wasm binary
