@@ -717,7 +717,22 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
   const mainRef = React.useRef<HTMLElement | null>(null)
   React.useLayoutEffect(() => {
     const el = mainRef.current
-    if (el) el.scrollTop = 0
+    if (el) {
+      el.scrollTop = 0
+      // Some embedded hosts scroll an outer frame instead of .dsl-main.
+      // Reset every scrollable ancestor and the document viewport as well.
+      let node = el.parentElement
+      let guard = 0
+      while (node && guard++ < 64) {
+        if (node.scrollTop) node.scrollTop = 0
+        node = node.parentElement
+      }
+      const scrolling = el.ownerDocument?.scrollingElement
+      if (scrolling) scrolling.scrollTop = 0
+    }
+    try {
+      if (typeof window !== 'undefined') window.scrollTo({ top: 0, left: 0, behavior: 'auto' })
+    } catch { /* non-browser environment */ }
   }, [view, dsl.activeSpace.id, dsl.activeTag])
 
   const sessionsService = (() => { try { return ctx.get?.('sessions') ?? ctx.sessions } catch { return undefined } })()

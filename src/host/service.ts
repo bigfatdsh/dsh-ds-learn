@@ -37,7 +37,7 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.20.0'
+export const APP_VERSION = '0.21.0'
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']

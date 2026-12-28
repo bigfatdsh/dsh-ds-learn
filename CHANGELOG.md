@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.21.0 — 2026-12-28
+
+测验首页返回滚动复位 + 顶栏 sticky 防御。用户澄清是**作答/结果页点击「返回测验首页」**后顶部菜单消失，不是返回 DSH；根因是实际滚动容器/window 未被复位、shellbar 非 sticky。**离线 512/512；真实库本轮只读、未写真实内容。**
+
+### 根因与修复
+
+- 路径：`ReviewView.onHome → resetToSetup → stage=setup → SetupView`；不调用 `exitLearn` / `selectPanel`，Learn shellbar 本来无条件渲染。之前两次只复位 `.dsl-main.scrollTop`，但实际滚动在 DSH 外层容器/window，`window` / `document.scrollingElement` / 外层祖先从未复位，且 `.dsl-shellbar` 非 sticky；返回较短测验首页时保留结果页滚动位置，顶栏看似消失。
+- `Quiz.scrollPageTop` 与 `LearnFrame` `useLayoutEffect` 现在复位 main + 向上所有 scrollable ancestors（`parentElement` chain，guard 64）+ `ownerDocument.scrollingElement` + `window.scrollTo({top:0,left:0,behavior:'auto'})`（try / typeof window，兼容 SSR）。
+- SetupView / TakingView / ReviewView mount 都调用 `scrollPageTop`（3 处）→ 返回测验首页时归零所有滚动。
+- `.dsl-shellbar` 增加 `position:sticky; top:0; z-index:var(--dsl-z-sticky)` 防御；移动 `.dsl-mobile-top` 原 sticky。
+- 不改 DSH 源码；v0.20 的 native 非空会话/leading 入口仍在（用于真正的返回 DSH 路径），不是这次根因。
+
+### 验证
+
+- 已执行：`tsc --noEmit` exit 0；`node --test "test/*.test.mjs"` **512/512** 通过（0 fail/skip/cancel/todo，约 24.9s）；build 成功；check **45/45**。新增 `test/client-viewport-scroll-reset.test.mjs`（3：scrollPageTop 与 LearnFrame effect 执行，main/outer/scrollingElement/window 全归零；shellbar sticky）并更新 `test/client-navigation-reset.test.mjs`（10）。
+- 真实库只读：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；今日 AI 1 次、estimatedCost 0.001475（新一天探针）；**本轮未写真实内容**；runtime probe 0.21.0。
+
+### 已知边界
+
+- 需刷新页面/必要时重启 DSH 看 UI；若仍复现才查根组件/宿主异常，但本次已覆盖实际滚动容器与 sticky 视觉保底。
+- v0.20 及更早历史边界保留。
+
 ## 0.20.0 — 2026-12-28
 
 导入内容硬删除相关作答/测验历史 + 顶栏/退出导航修复。用户澄清“错题”指**题目本身错了**、不是用户答错，因此删除导入内容时硬删除关联 attempts/quiz_items，不再保留错题历史（不可恢复，二次确认）。**离线 509/509；本轮未执行真实删除。**

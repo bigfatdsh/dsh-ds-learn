@@ -3,7 +3,7 @@
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
 - **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.20.0（导入内容硬删除相关作答与测验条目 + 顶栏/退出导航修复；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费、v0.17 测验题型顺序与答题卡分组、v0.18 标签全局管理、v0.19 导入相似题开关与多选顺序）
+- **当前版本**：0.21.0（从作答/结果页返回测验首页的滚动复位 + 顶栏 sticky 防御；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费、v0.17 测验题型顺序与答题卡分组、v0.18 标签全局管理、v0.19 导入相似题开关与多选顺序、v0.20 导入硬删除与顶栏退出导航）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -15,6 +15,7 @@
 | 标签管理（v0.18.0） | 当前学习区全局标签管理：`tags.usage` 返回每个标签的 sessions/questions/docs/nodes/quizzes 引用数；`tags.rename` 事务内迁移并去重（`session_meta.tags`、`questions.tags`、`knowledge_docs.tags`、`nodes.tags`、`quizzes.config.tag`、`settings.activeTag`，并迁移未提交 import proposals/chunks）；`tags.delete` 事务内移除所有引用（quiz config.tag 字段删除、activeTag 清空）；审计 `tag.rename` / `tag.delete`。标签是内容关联，不是 session 所有权。 |
 | 导入删除（v0.20.0） | 删除导入内容时硬删除归属题目及相关 attempts/quiz_items（**错题历史不保留**，不可恢复，UI 二次确认）；受影响测验无 item→删除，active→清 draft/total，submitted/graded/analyzed→重算 report；`importDeleteImpact.history` 返回 attempts/wrongAttempts/quizItems/quizzes；共享节点外部引用仍可阻塞。 |
 | 顶栏/退出（v0.20.0） | 确认 DSH 原生 ConversationHeader 对空会话 `hideChrome=blank`；返回学习工作台时优先切到最新非 blank 会话，`await openSession` 后 `selectPanel(null)`，失败/无目标 fallback；仅保留 `conversation.header.leading` 常驻「学习工作台」按钮，不修改 DSH 源码。 |
+| 滚动复位（v0.21.0） | 从作答/结果页点击「返回测验首页」时复位 `.dsl-main`、所有可滚动祖先、`scrollingElement` 与 `window`；Setup/Taking/Review 挂载都调用 `scrollPageTop`；`.dsl-shellbar` 增加 `position:sticky;top:0;z-index:var(--dsl-z-sticky)` 视觉保底；移动 `.dsl-mobile-top` 原 sticky 保留。 |
 | 题库 | 题目内容（Markdown + `$LaTeX$` + 图片）、选项、答案/可接受答案、解析、题型、主题、标签、难度、知识点、来源会话/文件/AI 父题；AI 题型判定、查重、待确认状态；每道题的卡片与详情都明确标注来源身份「原题」或「AI 生成」（AI 变式、AI 提取/生成 vs 手动、导入、会话原题）；支持归档/恢复与永久删除（作答/测验引用阻断，子变题保留）；v0.12.0 起 file/share/text 来源原题 `ai_generated=0`，AI 相似子题以 `parentQuestionId` 关联原题；v0.14.0 起待确认页支持「AI 一键自动确认」（已校验题免 AI 批量确认 + 可选 AI 复核冲突题，结果 `ai_adjudicated` 显示「AI 复核确认」）。 |
 | 错题库 | 不是题目副本，而是由作答证据派生的视图：答错自动进入，答对可恢复为「已攻克」；红色身份主题；支持待攻克/已攻克筛选与错题小测；v0.15.0 起错误定稿自动归类知识点并显示（见「错题知识点（v0.15.0）」）。 |
 | 错题知识点（v0.15.0） | 错误定稿（客观 code、AI 批改、人工改判、练习）自动入队 `question_knowledge_runs`；后台 worker 用 AI `classifyWrongKnowledge` 提炼高置信知识点，节点/别名统一去重（同 space、NFKC），写 `question_nodes`（origin=ai）；高置信 primary 自动建/复用并关联；改判正确不写入并取消队列；`questions.backfillWrongKnowledge` 可回填；Bank/今日/报告/知识树自动可见。 |
@@ -57,7 +58,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组；v0.18.0 标签全局管理；v0.19.0 导入相似题开关与多选顺序；v0.20.0 删除导入内容时硬删除相关作答/测验条目（错题历史不保留）并修复顶栏/退出导航（本轮未执行真实删除，仅只读 impact；见「删除导入内容与顶部导航（v0.20.0）」）。runtime probe version=0.20.0，页面刷新后生效。
+> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组；v0.18.0 标签全局管理；v0.19.0 导入相似题开关与多选顺序；v0.20.0 导入内容硬删除相关作答/测验条目与顶栏/退出导航；v0.21.0 修复从作答/结果页返回测验首页后的滚动残留（复位 main/祖先/scrollingElement/window + shellbar sticky 防御；见「测验首页返回与滚动复位（v0.21.0）」）。本轮未写真实内容；runtime probe version=0.21.0，页面刷新后生效（必要时重启 DSH）。
 
 ### 关键路径（已启用）
 
@@ -354,6 +355,24 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - 真实库只读：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；**本轮未删除任何真实导入**。
 - 已知边界：`importContentBlockers` 仍可能因共享知识点外部引用阻止整批（当前两批次 nodes=0 无此 blocker）；删除有作答/测验引用的题会删除相关作答与错题，旧测验分数会重算/删除（不可恢复）；active quiz 去除被删题目并清 draft；不保留错题历史（用户明确）。
 
+## 测验首页返回与滚动复位（v0.21.0）
+
+> 用户澄清：是**作答/结果页点击「返回测验首页」**后，测验首页顶部菜单消失，不是返回 DSH。本轮修复滚动容器覆盖与 sticky 视觉保底；真实库本轮只读、未写真实内容。
+
+### 根因与修复
+
+- 路径：`ReviewView.onHome → resetToSetup → stage=setup → SetupView`；不调用 `exitLearn` / `selectPanel`，Learn shellbar 本来无条件渲染。之前两次只复位 `.dsl-main.scrollTop`，但实际滚动在 DSH 外层容器/window，`window` / `document.scrollingElement` / 外层祖先从未复位，且 `.dsl-shellbar` 非 sticky；返回较短测验首页时保留结果页滚动位置，顶栏看似消失。
+- `Quiz.scrollPageTop` 与 `LearnFrame` `useLayoutEffect` 现在复位 main + 向上所有 scrollable ancestors（`parentElement` chain，guard 64）+ `ownerDocument.scrollingElement` + `window.scrollTo({top:0,left:0,behavior:'auto'})`（try / typeof window，兼容 SSR）。
+- SetupView / TakingView / ReviewView mount 都调用 `scrollPageTop`（3 处）→ 返回测验首页时归零所有滚动。
+- `.dsl-shellbar` 增加 `position:sticky; top:0; z-index:var(--dsl-z-sticky)` 防御；移动 `.dsl-mobile-top` 原 sticky。
+- 不改 DSH 源码；v0.20 的 native 非空会话/leading 入口仍在（用于真正的返回 DSH 路径），不是这次根因。
+
+### 验证与边界
+
+- 离线：`tsc --noEmit` exit 0；`node --test` **512/512**；build 成功；`check` 45/45。新增 `test/client-viewport-scroll-reset.test.mjs`（3：`scrollPageTop` 与 `LearnFrame` effect 执行，main/outer/scrollingElement/window 全归零；shellbar sticky）并更新既有导航测试（`test/client-navigation-reset.test.mjs` 10）。
+- 真实库只读：600 题 / 5 quizzes / 24 attempts / 12 wrong / 460 ai_jobs / pending 0；今日 AI 1 次、estimatedCost 0.001475（新一天探针）；**本轮未写真实内容**。
+- 边界：需刷新页面/必要时重启 DSH 看 UI；若仍复现才查根组件/宿主异常；本次已覆盖实际滚动容器与 sticky 视觉保底；v0.20 历史修复保留。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -375,7 +394,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用；v0.16.0 起不再有每日 AI 次数上限，`dailyAiLimit`（含 0）不再关闭/限额 AI；模型不可用时页面如实提示，不回退本地文本识别、不生成假题目。`ai.budget`/设置「今日 AI 花费」只提供今日调用次数与估算人民币花费（按当前模型价格估算，实际账单以服务商为准）。单纯代码判分的客观题仍可正常作答；智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.20.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **509/509** 通过（新增 `test/import-delete-history.test.mjs`、`test/quiz-analyze-stale.test.mjs` 并更新 navigation/deletion/import-state 等）。**v0.20.0 只读快照（未执行真实删除）**：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；只读 impact：高数批 canDeleteContent=true、history attempts5/wrong5/quizItems5/quizzes1，政治经济学批 17/7/17/4；runtime probe 0.20.0（本轮未写真实数据），页面刷新后生效。**v0.19 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.21.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **512/512** 通过（新增 `test/client-viewport-scroll-reset.test.mjs`、更新 `test/client-navigation-reset.test.mjs`）。**v0.21.0 只读快照（未写真实内容）**：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；今日 AI 1 次、estimatedCost 0.001475（新一天探针）；runtime probe 0.21.0，页面刷新（必要时重启 DSH）后生效。**v0.20 导入硬删除/顶栏与 v0.19 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

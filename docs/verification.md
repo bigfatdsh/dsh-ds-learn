@@ -1,6 +1,33 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-28，v0.20.0）**：当前版本是「导入内容硬删除相关作答/测验历史 + 顶栏/退出导航修复」（`package.json` / `APP_VERSION` = 0.20.0），离线 **509/509** 通过；删除导入内容时硬删除 attempts/quiz_items（错题历史不保留），受影响测验重算/删除；确认 DSH 空会话 `hideChrome=blank`，保留 `conversation.header.leading` 常驻学习工作台按钮。**本轮未执行真实删除、未写真实数据**：真实库 600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；只读 impact：高数批 history 5/5/5/1、政治经济学批 17/7/17/4；runtime probe 0.20.0，页面刷新后生效；本文件旧章节保留。
+> **当前状态指引（2026-12-28，v0.21.0）**：当前版本是「测验首页返回滚动复位 + 顶栏 sticky 防御」（`package.json` / `APP_VERSION` = 0.21.0），离线 **512/512** 通过；用户澄清是**作答/结果页点击「返回测验首页」**后顶部菜单消失，不是返回 DSH。修复复位 main + 可滚动外层祖先 + `scrollingElement` + `window`，`.dsl-shellbar` 增 sticky；v0.20 的 native 退出/leading 修复保留（用于真正返回 DSH 路径）。**本轮真实库只读、未写真实内容**：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；今日 AI 1 次 / estimatedCost 0.001475；runtime probe 0.21.0，页面刷新（必要时重启 DSH）后生效；本文件旧章节保留。
+
+## v0.21.0 — 2026-12-28（测验首页返回滚动复位 + 顶栏 sticky 防御；`package.json` / `APP_VERSION` = 0.21.0）
+
+**结论先行**：离线 **512/512** 通过；用户澄清的是作答/结果页点击「返回测验首页」后顶部菜单消失，不是返回 DSH。根因：`ReviewView.onHome → resetToSetup → stage=setup → SetupView` 不调用 `exitLearn`/`selectPanel`（Learn shellbar 无条件渲染），但实际滚动在 DSH 外层容器/window，之前的 `.dsl-main.scrollTop` 复位未覆盖外层祖先/`scrollingElement`/`window`，且 `.dsl-shellbar` 非 sticky；返回较短测验首页时保留结果页滚动位置，顶栏看似消失。**本轮真实库只读、未写真实内容**：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；今日 AI 1 次 / estimatedCost 0.001475；runtime probe 0.21.0。
+
+### 已执行离线证据（2026-12-28 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test "test/*.test.mjs"` | **512/512** 通过；fail 0 / cancelled 0 / skipped 0 / todo 0，约 24.9s |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 45`、`failures: []` |
+
+- 512 项均为离线测试（fake AI / 协议回放 / SQLite / 客户端状态与契约，0 次真实 provider 调用）。新增 `test/client-viewport-scroll-reset.test.mjs`（3：`scrollPageTop` 与 `LearnFrame` effect 执行，main/outer/scrollingElement/window 全归零；shellbar sticky）并更新 `test/client-navigation-reset.test.mjs`（10）。
+
+### 修复摘要
+
+- `Quiz.scrollPageTop` 与 `LearnFrame` `useLayoutEffect` 现在复位 main + 向上所有 scrollable ancestors（`parentElement` chain，guard 64）+ `ownerDocument.scrollingElement` + `window.scrollTo({top:0,left:0,behavior:'auto'})`（try / typeof window，兼容 SSR）。
+- SetupView / TakingView / ReviewView mount 都调用 `scrollPageTop`（3 处）→ 点击返回测验首页后归零所有滚动。
+- `.dsl-shellbar` 增加 `position:sticky; top:0; z-index:var(--dsl-z-sticky)` 防御；移动 `.dsl-mobile-top` 原 sticky。
+- 不改 DSH 源码；v0.20 的 native 非空会话/leading 入口仍在（用于真正的返回 DSH 路径），不是这次根因。
+
+### 真实只读与边界
+
+- 真实库只读：600 题 / 5 quizzes / 24 attempts / 12 wrong attempts / 460 ai_jobs / pending 0；今日 AI 1 次、estimatedCost 0.001475（新一天探针）；**本轮未写真实内容**。
+- 边界：需刷新页面/必要时重启 DSH 看 UI；若仍复现才查根组件/宿主异常，但本次已覆盖实际滚动容器与 sticky 视觉保底；v0.20 及更早历史保留。
 
 ## v0.20.0 — 2026-12-28（导入内容硬删除相关作答/测验历史 + 顶栏/退出导航修复；`package.json` / `APP_VERSION` = 0.20.0）
 

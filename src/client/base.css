@@ -83,7 +83,7 @@
 .dsl-root.dsl-embedded { position: relative; flex: 1; width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--dsl-bg); }
 .dsl-embedded .dsl-app { position: relative; inset: auto; flex: 1; height: auto; min-height: 0; width: 100%; display: flex; flex-direction: column; overflow: hidden; pointer-events: auto; background: var(--dsl-bg); background-image: var(--dsl-mist); background-attachment: fixed; }
 .dsl-embedded .dsl-main-shell { flex: 1; height: auto; min-height: 0; width: 100%; min-width: 0; display: flex; flex-direction: column; position: relative; }
-.dsl-shellbar { flex: none; display: flex; flex-direction: column; background: color-mix(in srgb, var(--dsl-surface) 94%, transparent); border-bottom: 1px solid var(--dsl-border); }
+.dsl-shellbar { flex: none; display: flex; flex-direction: column; position: sticky; top: 0; z-index: var(--dsl-z-sticky); background: color-mix(in srgb, var(--dsl-surface) 94%, transparent); border-bottom: 1px solid var(--dsl-border); }
 .dsl-shellbar-top { display: flex; align-items: center; gap: 16px; padding: 12px 22px 8px; min-width: 0; }
 .dsl-shellbrand { display: flex; align-items: center; gap: 9px; flex: none; }
 .dsl-shellbrand-text { display: flex; flex-direction: column; line-height: 1.15; }

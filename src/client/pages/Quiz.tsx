@@ -512,8 +512,19 @@ function useNow(enabled: boolean, intervalMs = 1000): number {
 }
 
 function scrollPageTop(root: HTMLElement | null): void {
-  const scroller = root?.closest('.dsl-main') as HTMLElement | null
+  const scroller = root?.closest('.dsl-main')
   if (scroller) scroller.scrollTop = 0
+  let node = root?.parentElement ?? null
+  let guard = 0
+  while (node && guard++ < 64) {
+    if (node.scrollTop) node.scrollTop = 0
+    node = node.parentElement
+  }
+  const scrolling = root?.ownerDocument?.scrollingElement
+  if (scrolling) scrolling.scrollTop = 0
+  try {
+    if (typeof window !== 'undefined') window.scrollTo({ top: 0, left: 0, behavior: 'auto' })
+  } catch { /* non-browser environment */ }
 }
 
 export function QuizPage() {
