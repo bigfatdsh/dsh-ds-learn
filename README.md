@@ -409,7 +409,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 跨平台导入与移动端兼容（v0.23.0）
 
-> v0.22 的文件上传强制页面渲染，但 PDF 写死 `/usr/bin/osascript`（PDFKit）、Office 写死 macOS app LibreOfficeKit、HEIC/BMP/TIFF 用 `/usr/bin/sips`；Android/Windows 出现“解析 PDF 工具不存在”。v0.23.0 改为纯 WASM/JS/宿主 officeKit，不依赖系统命令；engines 扩到 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`（当前 DSH 0.4.0-rc.1）。**本轮未写真实数据/AI、未做认证 RPC probe、未在 Windows/Android 真机运行、CI 未在 GitHub 跑。**
+> v0.22 的文件上传强制页面渲染，但 PDF 写死 `/usr/bin/osascript`（PDFKit）、Office 写死 macOS app LibreOfficeKit、HEIC/BMP/TIFF 用 `/usr/bin/sips`；Android/Windows 出现“解析 PDF 工具不存在”。v0.23.0 改为纯 WASM/JS/宿主 officeKit，不依赖系统命令；engines 扩到 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`（当前 DSH 0.4.0-rc.1）。**本轮未写真实数据/AI、未做认证 RPC probe、未在 Windows/Android 真机运行；GitHub Actions 已实际运行（Ubuntu、Windows 通过；macOS 见 Actions 结果）。**
 
 ### 导入渲染（`src/host/render.ts`）
 
@@ -436,7 +436,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 ### 依赖 / CI / 验证
 
 - 新依赖：`@hyzyla/pdfium` 3.0.1（MIT WASM）、pngjs 7.0.0、heic-decode 2.1.0（libheif-js WASM）、bmp-js 0.1.0、utif 3.1.0（全纯 JS/WASM，无原生安装）；build host external 已补；运行时仍需以依赖形式安装（非单文件独立运行）。
-- `.github/workflows/ci.yml`：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check；**尚未在 GitHub 运行，不能声称 CI 已通过**。
+- `.github/workflows/ci.yml`：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check。**已在 GitHub 实际运行**：Ubuntu 与 Windows 通过（提交 447acb3）；macOS 在较早运行 52287401108 通过，之后一次（运行 52288147075）因 runner 排队 15 分钟超时被 GitHub 取消（非测试失败），以最新 Actions 结果为准。
 - 本机复跑：tsc exit 0；`node --test --test-timeout=180000 test/*.test.mjs` **584/584**（0 skipped）；build 成功；check **56/56**。新增 `import-cross-platform` 12、`import-cross-platform-source-mode` 14、`client-import-platform` 14、`client-mobile-compat` 17（共 57）；client-navigation-reset +2；旧 5 条 mac-only 测试解除 darwin skip。纯 WASM/JS 引擎与 fixture（PDF/HEIC/BMP/TIFF）在本机 macOS Node 24 实测通过；fake officeKit 契约 + PDFium 集成测试通过；**未在 Windows/Android 真机运行；未做带认证 RPC live probe；DSH 0.4.0-rc.1 的 officeKit.convert 未 live 调用；legacy darwin kit 未真实转换**。插件重装 applied 0.23.0。
 - 真实库只读：601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0（与 v0.22 快照一致，本轮未写真实数据/AI）。
 - 已知边界：文本模式会丢公式/版式/图片/表格/扫描内容；能力加载中“已发请求后能力返回”的剩余理论竞态未取消请求；纯空白 TXT/按类别文本可用性/低端机 42MB 内存/Canvas 压缩真机/旧 WebView 焦点禁用 :has 仍有退化；CI 未跑；未真机验证 Android/Windows；BMP/TIFF 不在前端选择器；`@deepseek-ai/*` runtime hosts、依赖必须安装。
@@ -462,7 +462,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用；v0.16.0 起不再有每日 AI 次数上限，`dailyAiLimit`（含 0）不再关闭/限额 AI；模型不可用时页面如实提示，不回退本地文本识别、不生成假题目。`ai.budget`/设置「今日 AI 花费」只提供今日调用次数与估算人民币花费（按当前模型价格估算，实际账单以服务商为准）。单纯代码判分的客观题仍可正常作答；智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.23.0 离线证据**：tsc、build、56 项静态门禁、`node --test --test-timeout=180000 test/*.test.mjs` **584/584**（0 skipped）通过（新增 `import-cross-platform` 12、`import-cross-platform-source-mode` 14、`client-import-platform` 14、`client-mobile-compat` 17，共 57；旧 5 条 mac-only 解除 skip）。**v0.23.0 真实范围**：纯 WASM/JS 引擎 + fixture（PDF/HEIC/BMP/TIFF）在本机 macOS Node 24 实测；fake officeKit + PDFium 集成；**未做 Windows/Android 真机、未做带认证 RPC probe、未 live 调用 officeKit.convert/legacy kit、CI 未在 GitHub 运行**；本轮未写真实数据/AI；真实库只读 601/10/39/11/563 / pending 0；插件重装 applied 0.23.0；engines 已扩到 DSH 0.4.0-rc.1。**v0.22 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.23.0 离线证据**：tsc、build、56 项静态门禁、`node --test --test-timeout=180000 test/*.test.mjs` **584/584**（0 skipped）通过（新增 `import-cross-platform` 12、`import-cross-platform-source-mode` 14、`client-import-platform` 14、`client-mobile-compat` 17，共 57；旧 5 条 mac-only 解除 skip）。**v0.23.0 真实范围**：纯 WASM/JS 引擎 + fixture（PDF/HEIC/BMP/TIFF）在本机 macOS Node 24 实测；fake officeKit + PDFium 集成；**未做 Windows/Android 真机、未做带认证 RPC probe、未 live 调用 officeKit.convert/legacy kit；GitHub Actions 已实际运行（Ubuntu、Windows 通过，macOS 见 Actions）**；本轮未写真实数据/AI；真实库只读 601/10/39/11/563 / pending 0；插件重装 applied 0.23.0；engines 已扩到 DSH 0.4.0-rc.1。**v0.22 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

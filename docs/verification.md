@@ -1,10 +1,10 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-28，v0.23.0）**：当前版本是「跨平台导入引擎与移动端兼容」（`package.json` / `APP_VERSION` = 0.23.0），离线 **584/584**（0 skipped）通过、build 成功、check **56/56**；PDF 改 `@hyzyla/pdfium` WASM、Office 优先 `officeKit.convert` + PDFium、HEIC/BMP/TIFF 纯 JS/WASM，移除系统命令依赖；新增 `imports.capabilities` 与 `sourceMode` auto/page/text；移动端下载分享/剪贴板/作答图片压缩/布局兼容；`engines` 扩到 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`。本机重装 applied / 0.23.0；纯 WASM fixture 在 macOS Node 24 实测通过，**未在 Windows/Android 真机运行、未做带认证 RPC probe、未 live 调用 officeKit.convert/legacy kit、CI 未在 GitHub 运行**；本轮未写真实数据/AI；真实库只读 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0；本文件旧章节保留。
+> **当前状态指引（2026-12-28，v0.23.0）**：当前版本是「跨平台导入引擎与移动端兼容」（`package.json` / `APP_VERSION` = 0.23.0），离线 **584/584**（0 skipped）通过、build 成功、check **56/56**；PDF 改 `@hyzyla/pdfium` WASM、Office 优先 `officeKit.convert` + PDFium、HEIC/BMP/TIFF 纯 JS/WASM，移除系统命令依赖；新增 `imports.capabilities` 与 `sourceMode` auto/page/text；移动端下载分享/剪贴板/作答图片压缩/布局兼容；`engines` 扩到 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`。本机重装 applied / 0.23.0；纯 WASM fixture 在 macOS Node 24 实测通过，**未在 Windows/Android 真机运行、未做带认证 RPC probe、未 live 调用 officeKit.convert/legacy kit；GitHub Actions 已实际运行（Ubuntu、Windows 通过；macOS 在较早运行通过、最新一次 runner 排队超时，见 Actions）**；本轮未写真实数据/AI；真实库只读 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0；本文件旧章节保留。
 
 ## v0.23.0 — 2026-12-28（跨平台导入引擎与移动端兼容；`package.json` / `APP_VERSION` = 0.23.0）
 
-**结论先行**：离线 **584/584**（0 skipped）、tsc exit 0、build 成功、check **56/56**。PDF/Office/HEIC/BMP/TIFF 导入不再依赖 macOS 系统命令/原生模块（PDFium WASM、officeKit.convert 优先、纯 JS/WASM 图片转换）；新增能力探测与 `sourceMode`；移动端下载分享/剪贴板/作答图片/布局兼容；engines 扩到 DSH 0.4.0-rc.1。**未做 Windows/Android 真机、未做带认证 RPC live probe、未 live 调用 officeKit.convert/legacy kit、CI 未在 GitHub 运行；本轮未写真实数据/AI。**
+**结论先行**：离线 **584/584**（0 skipped）、tsc exit 0、build 成功、check **56/56**。PDF/Office/HEIC/BMP/TIFF 导入不再依赖 macOS 系统命令/原生模块（PDFium WASM、officeKit.convert 优先、纯 JS/WASM 图片转换）；新增能力探测与 `sourceMode`；移动端下载分享/剪贴板/作答图片/布局兼容；engines 扩到 DSH 0.4.0-rc.1。**未做 Windows/Android 真机、未做带认证 RPC live probe、未 live 调用 officeKit.convert/legacy kit；GitHub Actions 已实际运行（Ubuntu、Windows 通过，macOS 见 Actions）；本轮未写真实数据/AI。**
 
 ### 已执行离线证据（2026-12-28 复跑，macOS，Node v24.22.3）
 
@@ -29,7 +29,7 @@
 ### 依赖 / CI / 真实库与边界
 
 - 新依赖 `@hyzyla/pdfium` 3.0.1（MIT WASM）、pngjs 7.0.0、heic-decode 2.1.0（libheif-js WASM）、bmp-js 0.1.0、utif 3.1.0（纯 JS/WASM，无原生安装）；build host external 已补；运行时需以依赖安装，不是单文件独立运行。engines：`>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`。
-- `.github/workflows/ci.yml` 已加：ubuntu/windows/macos + Node 24 + pnpm 11.28.5 → `pnpm install --frozen-lockfile --config.auto-install-peers=false` → tsc → tests → build → check；**尚未在 GitHub 运行，不能声称 CI 已通过**。
+- `.github/workflows/ci.yml` 已在 GitHub 实际运行：ubuntu/windows/macos + Node 24 + pnpm 11.28.5 → `pnpm install --frozen-lockfile --config.auto-install-peers=false` → tsc → tests → build → check。Ubuntu 与 Windows 通过（提交 447acb3）；macOS 在较早运行 52287401108 通过，之后一次（运行 52288147075）因 runner 排队 15 分钟超时被取消（非测试失败），以最新 Actions 结果为准。
 - 插件 remove/install → applied、version 0.23.0；**未做带认证 RPC probe**；真实库只读 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0（与 v0.22 快照一致，本轮未写真实数据/AI）。
 - 审查修复：backend P1 .bin/.tmp+MIME 规范扩展名、P1 officeKit/legacy 能力误报（discoverRuntime/实际 loader）、P2 PDF_TOO_LONG 被吞、PDF 魔数前 1024 字节、失败 uploadDir 清理、5000 万像素上限；client P1 MIME 带参数、P2 90s 超时/onabort、能力 loading guard。已知残留：能力加载中已发请求后的理论竞态未取消；纯空白 TXT/按类别文本可用性/低端机 42MB 内存/Canvas 真机/旧 WebView 焦点/禁用 :has 退化；文本模式会丢公式/版式/图片/表格/扫描；BMP/TIFF 不在前端选择器；CI、Windows/Android 真机、带认证 RPC、officeKit.convert/legacy 真转换均未验证；v0.22 及更早历史保留。
 

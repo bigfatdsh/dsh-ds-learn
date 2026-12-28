@@ -2,7 +2,7 @@
 
 ## 0.23.0 — 2026-12-28
 
-跨平台导入与移动端兼容：PDF/Office/HEIC/BMP/TIFF 改为纯 WASM/JS/宿主 `officeKit`，移除系统命令依赖；导入新增 `imports.capabilities` 与 `sourceMode`（auto/page/text）；移动端上传/下载分享/剪贴板/作答图片/布局兼容；`engines` 扩到 DSH 0.4.0-rc.1。**离线 584/584、check 56/56；未真机验证 Android/Windows、CI 尚未在 GitHub 运行、未写真实数据。**
+跨平台导入与移动端兼容：PDF/Office/HEIC/BMP/TIFF 改为纯 WASM/JS/宿主 `officeKit`，移除系统命令依赖；导入新增 `imports.capabilities` 与 `sourceMode`（auto/page/text）；移动端上传/下载分享/剪贴板/作答图片/布局兼容；`engines` 扩到 DSH 0.4.0-rc.1。**离线 584/584、check 56/56；未做 Android 真机（Windows 由 GitHub Actions Windows runner 验证通过）；GitHub Actions 已实际运行，Ubuntu、Windows 通过，macOS 见 Actions；未写真实数据。**
 
 ### 根因
 
@@ -35,7 +35,7 @@
 
 - 新依赖 `@hyzyla/pdfium` 3.0.1（MIT WASM）、pngjs 7.0.0、heic-decode 2.1.0（libheif-js WASM）、bmp-js 0.1.0、utif 3.1.0（全纯 JS/WASM，无原生安装）；build host external 已补；运行时仍需以依赖形式安装（非单文件独立运行）。
 - `engines.dsh` 改为 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`（当前 0.4.0-rc.1）。
-- 新增 `.github/workflows/ci.yml`：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check；**尚未在 GitHub 运行**。
+- 新增 `.github/workflows/ci.yml`：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check。**已在 GitHub 实际运行**：Ubuntu 与 Windows 通过（提交 447acb3）；macOS 在较早运行 52287401108 通过，之后一次因 runner 排队 15 分钟超时被取消（非测试失败），以最新 Actions 结果为准。
 
 ### 验证与审查
 
@@ -48,7 +48,7 @@
 
 - 文本模式可能丢公式/版式/图片/扫描/版式；纯图片/扫描 PDF 仍受 OCR/文本可用性限制。
 - 剩余“已发请求后能力返回”理论竞态只保护 UI、未取消进行中请求；按类别文本可用性、纯空白 TXT、低端机 42MB 内存/Canvas 压缩真机表现、旧 WebView 焦点/禁用 `:has` 未完全验证。
-- 未做 Windows/Android 真机、未做带认证 RPC live probe、officeKit.convert 未 live 调用、legacy darwin kit 未真实转换、CI 未在 GitHub 运行；BMP/TIFF 后端支持但不在前端选择器；运行时依赖必须安装。
+- 未做 Windows/Android 真机、未做带认证 RPC live probe、officeKit.convert 未 live 调用、legacy darwin kit 未真实转换；GitHub Actions 已实际运行（Ubuntu、Windows 通过，macOS 见 Actions）；BMP/TIFF 后端支持但不在前端选择器；运行时依赖必须安装。
 - v0.22 及更早历史边界保留。
 
 ## 0.22.0 — 2026-12-28
