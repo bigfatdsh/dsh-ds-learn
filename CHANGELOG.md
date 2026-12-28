@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.23.0 — 2026-12-28
+
+跨平台导入与移动端兼容：PDF/Office/HEIC/BMP/TIFF 改为纯 WASM/JS/宿主 `officeKit`，移除系统命令依赖；导入新增 `imports.capabilities` 与 `sourceMode`（auto/page/text）；移动端上传/下载分享/剪贴板/作答图片/布局兼容；`engines` 扩到 DSH 0.4.0-rc.1。**离线 584/584、check 56/56；未真机验证 Android/Windows、CI 尚未在 GitHub 运行、未写真实数据。**
+
+### 根因
+
+- v0.22 的文件上传（base64）强制页面渲染：PDF 渲染写死 `/usr/bin/osascript`（PDFKit），Office 写死 `/Applications/DeepSeek Harness.app/.../libreoffice-kit` + PDFKit，HEIC/BMP/TIFF 用 `/usr/bin/sips`；非 macOS 必然失败（用户 Android/Windows 报“解析 PDF 工具不存在”）。另测试 mac-only 跳过、无 CI、engines 不匹配。
+- 目标：跨平台导入可用，不依赖系统命令/原生模块。
+
+### 后端渲染（`src/host/render.ts`）
+
+- **PDF**：`@hyzyla/pdfium` WASM + pngjs，逐页 `page-0001.png…`，白色不透明底，scale [0.25,4]（默认 2），最多 1000 页（`PDF_TOO_LONG`“PDF 超过 1000 页，请拆分后再导入。”）；魔数允许前 1024 字节；page/doc/lib finally 释放；模块/初始化失败 `AI_RENDER_UNAVAILABLE`，坏文件/渲染失败 `AI_RENDER_FAILED`；全平台统一（含 macOS），不再用 PDFKit/osascript。
+- **Office**：优先 `ctx.get('officeKit').convert({ extension, priority:'foreground', source:{key:'ds-learn:office:'+resolve(inputPath), version: sha256(file), bytes, read(signal,maxBytes)} })`（read 检查 abort、独立 Uint8Array、maxBytes+1 哨兵）→ office.pdf → PDFium。convert 错/无 PDF → `AI_RENDER_FAILED`“Word/Excel 页面渲染失败…可改用文本提取模式”。仅 darwin 保留旧 `@deepseek-ai/libreoffice-kit` legacy fallback（最终仍 PDFium）；非 darwin 不碰 `/Applications`；无引擎 → `AI_RENDER_UNAVAILABLE`“…可改用文本提取模式。”
+- **图片**：HEIC/HEIF→heic-decode；BMP→bmp-js（修 macOS sips 32 位 V4/BI_BITFIELDS 偏移：40 字节 DIB 头 + 标准 BGRA mask；无 alpha 的 32 位 BI_RGB 视为不透明；ABGR→RGBA）；TIF/TIFF→utif（decode/decodeImage/toRGBA8）；pngjs 写 PNG；>2400px 最近邻下采样；5000 万像素上限；PNG/JPG/JPEG/WebP/GIF 直传；错误友好化；无系统命令。
+- `getImportCapabilities(ctx?, platform)` → `ImportCapabilities {platform, page{pdf,office,images}, text{pdf,office}, imageConvert{heic,bmp,tiff}, engines{pdf,office,images}, notes}`。office 仅当 `officeKit.convert` 存在且 `await discoverRuntime()` 真（darwin 旧 loader 实际检查）；图片按模块实际可加载；text 固定 true；notes 说明 pdfium/文本降级/Office 缺失。
+
+### RPC / sourceMode / 兼容
+
+- `imports.capabilities`（校验 space）；`imports.start`/`imports.preview` 支持 `sourceMode: 'auto'|'page'|'text'`（默认 auto；非法写文件前 `BAD_REQUEST`；非 base64 也校验）。
+- base64：textLike 原逻辑；图片 sourceMode=text → `IMAGE_IMPORT_UNSUPPORTED`；PDF/Office：page 强制渲染、失败不降级；text 强制 textFromBuffer + warning；auto 先渲染，失败尝试文本降级并写 preview.warnings“页面渲染不可用（<code>: <reason>），已改用文本提取模式：公式、版式、图片、表格和扫描内容可能无法还原。”；成功 pageMode=false、sourceKind=file、原字节保留、sourceHash 按规范化文本重算。扫描/空文本 PDF → EMPTY_TEXT；保留 PDF_PARSE_FAILED/DOCX_PARSE_FAILED/XLSX_PARSE_FAILED/PDF_TOO_LONG，其余 IMPORT_TEXT_FALLBACK_FAILED；importer 不再包 LearnError；PDF_TOO_LONG 在 auto/page 重抛不降级；page AI_RENDER_FAILED 原样，仅 AI_RENDER_UNAVAILABLE/未知追加文本建议。
+- Android content URI：rawMime 统一 `split(';')[0].trim().toLowerCase()`；未知/无扩展名/.bin/.tmp 按 MIME 推规范扩展名并保存（`photo.bin`+image/heic→`photo.heic`）；officeKit extension 与图片转换从最终路径取；direct 图片 MIME 从最终扩展名映射；textFromBuffer 用规范文件名+MIME；rawMime 也传非 base64 resolveInputText。
+- 失败清理：base64 在写/渲染/提取期间抛错清 uploadDir（尚未 createImportJob）；constructor 第 5 可选 `renderer` 供测试注入，旧 4 参兼容。
+
+### 前端 / 移动端
+
+- Import：挂载/spaceId 变化调 `api.importCapabilities`；loading/error/重试；seq+spaceId 防旧响应；失败/未知默认 auto 且不阻断；capabilities 加载中解析提示稍候；能力到达后重新校验已选文件（移除不支持 HEIC）。能力提示/文本降级风险/HEIC 不支持移除；accept 含扩展名+MIME；受限时 radio「自动（优先页面渲染）」「文本提取（兼容）」；图片/纯文本永远 auto，仅 PDF/Office 传 sourceMode；错误建议覆盖各 code 与 HEIC；validateFile 大小写不敏感/MIME 兜底/42MB/空文件/HEIC。
+- 上传改 `file.arrayBuffer()`（fallback FileReader，90s 超时/onabort/error）→ `bytesToBase64` 分块（96KiB 3 字节对齐 / 32KiB btoa）→ `normalizeImportMime`（剥参数）；preview.warnings 保留；前端扩展名仍 14 种（BMP/TIFF 仅后端支持）。
+- `platform-compat.ts`：`saveBlobFile` 优先 navigator.share（canShare files/File；AbortError=cancelled；其他分享失败回退）→ anchor download（Blob URL 60s revoke）；toast 仅“已发起下载/已通过系统分享发送”，不谎称已保存；Settings 备份/Reports 导出/Knowledge 讲义下载接入，不支持给可读错误。`copyTextToClipboard` clipboard.writeText → 隐藏 textarea execCommand 兜底（清焦点/选区），错误分 insecure/unsupported/denied/security/failed；Settings 诊断接入。
+- Quiz 作答图片：单张 10MB 上限（FileReader 前），≤10MB 的 jpeg/png/webp 且 >1.5MB 或最长边 >2000 → Canvas 最长边 2000、JPEG 0.85（透明填白；失败/不支持/压缩更大/15s 超时回退原图；GIF/HEIC 不压缩）；仍最多 4 张。
+- CSS：关键表面 color-mix 前加 var fallback；safe-area-inset-top；移动 select 42px、图标按钮 40px、tag chip × 28px；Modal 88/92vh+dvh、quiz sheet 100dvh、graph 3 处 vh+dvh；`:has` 测验外层保留但加 `.dsl-page--quiz` 回退；旧 WebView 的 hover/禁用 :has 仍仅视觉退化。
+
+### 依赖 / CI
+
+- 新依赖 `@hyzyla/pdfium` 3.0.1（MIT WASM）、pngjs 7.0.0、heic-decode 2.1.0（libheif-js WASM）、bmp-js 0.1.0、utif 3.1.0（全纯 JS/WASM，无原生安装）；build host external 已补；运行时仍需以依赖形式安装（非单文件独立运行）。
+- `engines.dsh` 改为 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`（当前 0.4.0-rc.1）。
+- CI 配置保存在 `docs/ci-workflow.yml`（启用时复制到 `.github/workflows/ci.yml`）：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check。**当前 GitHub 推送凭据缺少 `workflow` 权限，尚未启用/运行**。
+
+### 验证与审查
+
+- 已执行：`tsc --noEmit` exit 0；`node --test --test-timeout=180000 test/*.test.mjs` **584/584**（0 skipped）通过；build 成功；check **56/56**。新增 `test/import-cross-platform.test.mjs`（12）、`test/import-cross-platform-source-mode.test.mjs`（14）、`test/client-import-platform.test.mjs`（14）、`test/client-mobile-compat.test.mjs`（17），共 57；`client-navigation-reset` +2；旧 5 条 mac-only 测试解除 darwin skip。
+- 纯 WASM/JS 引擎与 fixture（PDF/HEIC/BMP/TIFF）在本机 macOS Node 24 实测通过；fake officeKit 契约 + PDFium 集成测试；**未在 Windows/Android 真机运行；未做带认证 RPC live probe；DSH 0.4.0-rc.1 的 officeKit.convert 未 live 调用；legacy darwin kit 未真实转换；CI 未跑**。
+- 安装：插件 remove/install → `application:"applied"`、version 0.23.0；真实库只读 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0（与 v0.22 快照一致；本轮未写真实数据/AI）。
+- 审查修复：backend P1 伪扩展名 .bin/.tmp+MIME（按 MIME 规范扩展名）、P1 officeKit/legacy 能力误报（discoverRuntime/实际加载）、P2 PDF_TOO_LONG 被吞/误导建议、PDF 魔数前 1024 字节、base64 失败残留目录、5000 万像素上限；B1 哈希测试改自洽、旧 manifest 仍用于 protocol replay。client P1 MIME 带参数（后端剥参数 + 前端 canonical MIME）、P2 读取超时/onabort、能力加载中解析竞态 guard；旧 WebView `:has` 布局已加回退，焦点/禁用 :has 仍可能仅视觉退化。
+
+### 已知边界
+
+- 文本模式可能丢公式/版式/图片/扫描/版式；纯图片/扫描 PDF 仍受 OCR/文本可用性限制。
+- 剩余“已发请求后能力返回”理论竞态只保护 UI、未取消进行中请求；按类别文本可用性、纯空白 TXT、低端机 42MB 内存/Canvas 压缩真机表现、旧 WebView 焦点/禁用 `:has` 未完全验证。
+- 未做 Windows/Android 真机、未做带认证 RPC live probe、officeKit.convert 未 live 调用、legacy darwin kit 未真实转换、CI 未在 GitHub 运行；BMP/TIFF 后端支持但不在前端选择器；运行时依赖必须安装。
+- v0.22 及更早历史边界保留。
+
 ## 0.22.0 — 2026-12-28
 
 DSH 工作区绑定：设置新增「DSH 工作区」面板、工作区状态/选项/手动关联 RPC 与延迟解析 registry；解决新装插件不知道关联 DSH 工作区、工作台没有关联入口。**离线 527/527；运行时只读 probe，未执行真实 attach/ensure 写操作。**

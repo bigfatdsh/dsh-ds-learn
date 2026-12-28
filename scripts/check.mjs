@@ -46,9 +46,15 @@ if (fs.existsSync(path.join(root, 'client.js'))) {
   must(client.includes('window.__ModuleLoader__.load') && client.includes("id: 'dsh-ds-learn'"), 'client uses DSH module loader with matching id')
   must(!/require\(["']react-dom/.test(client), 'client does not bundle react-dom')
 }
+const macOnlyCommands = ['/usr/bin/osascript', '/usr/bin/sips']
+for (const file of fs.readdirSync(path.join(root, 'src', 'host')).filter(name => name.endsWith('.ts'))) {
+  const source = fs.readFileSync(path.join(root, 'src', 'host', file), 'utf8')
+  must(!macOnlyCommands.some(command => source.includes(command)), `host source ${file} does not call macOS-only system commands`)
+}
 if (fs.existsSync(path.join(root, 'index.js'))) {
   const hostBundle = fs.readFileSync(path.join(root, 'index.js'), 'utf8')
   must(hostBundle.includes(`'${pkg.version}'`) || hostBundle.includes(`"${pkg.version}"`), 'host bundle contains package version')
+  must(!macOnlyCommands.some(command => hostBundle.includes(command)), 'host bundle does not call macOS-only system commands')
 }
 
 const data = { root, ok: ok.length, failures }

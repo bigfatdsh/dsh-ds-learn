@@ -24,7 +24,7 @@ function generateKatexCss() {
 async function buildHost(entry, outfile) {
   const result = await build({
     entryPoints: [path.join(src, entry)], outfile: path.join(root, outfile), bundle: true, write: true,
-    platform: 'node', format: 'esm', target: ['node24'], external: ['@deepseek-ai/*'],
+    platform: 'node', format: 'esm', target: ['node24'], external: ['@deepseek-ai/*', '@hyzyla/pdfium', 'heic-decode', 'libheif-js'],
     sourcemap: false, legalComments: 'none', logLevel: 'warning', logOverride: { 'ignored-bare-import': 'silent' },
   })
   if (result.errors.length) throw new Error(`host build failed: ${outfile}`)

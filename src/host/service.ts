@@ -13,11 +13,11 @@ import type {
 } from '../shared/types.ts'
 import type { LearnRpc, RpcMethod, SessionOrganizeResult } from '../shared/rpc.ts'
 import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
-import { renderPdfPages, renderOfficePages, convertImageToPng } from './render.ts'
+import { renderPdfPages, renderOfficePages, convertImageToPng, getImportCapabilities, type ImportRenderer } from './render.ts'
 import { clamp, normalizeTags, nowIso, pickSubjectColor } from '../shared/util.ts'
 import { LearnError, LearnStore } from './store.ts'
 import { LearnAI } from './ai.ts'
-import { resolveInputText } from './importer.ts'
+import { resolveInputText, textFromBuffer } from './importer.ts'
 import { chunkSourceText, type TextChunk } from './chunking.ts'
 import {
   extractImportSourceText, matchSourceQuestion, normalizeSourceStem, parseSourceQuestions,
@@ -40,7 +40,32 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.22.0'
+export const APP_VERSION = '0.23.0'
+/** Canonical extensions for MIME-typed uploads whose file name has no usable extension. */
+const IMPORT_MIME_EXTENSIONS: Record<string, string> = {
+  'application/pdf': '.pdf',
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/heic': '.heic',
+  'image/heif': '.heic',
+  'image/bmp': '.bmp',
+  'image/tiff': '.tiff',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'text/csv': '.csv',
+  'application/csv': '.csv',
+  'text/markdown': '.md',
+  'text/x-markdown': '.md',
+  'text/plain': '.txt',
+  'application/json': '.json',
+  'text/json': '.json',
+}
+const IMPORT_KNOWN_EXTENSIONS = new Set([
+  '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.heif', '.bmp', '.tif', '.tiff',
+  '.docx', '.xlsx', '.csv', '.txt', '.md', '.markdown', '.json',
+])
 const QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric', 'short', 'calculation', 'essay']
 const OBJECTIVE_QUIZ_TYPES: QuestionType[] = ['single', 'multiple', 'true_false', 'fill', 'numeric']
 const SUBJECTIVE_QUESTION_TYPES: QuestionType[] = ['short', 'calculation', 'essay']
@@ -313,6 +338,7 @@ export class LearnService {
   readonly store: LearnStore
   readonly ai: LearnAI
   readonly dataDir: string
+  private readonly importRenderer: ImportRenderer
   readonly workspaceErrors = new Map<string, string>()
   private workspaceErrorStates = new Map<string, 'registry_unavailable' | 'unlinked'>()
   private bridge?: WorkspaceBridge
@@ -327,12 +353,13 @@ export class LearnService {
   private wrongKnowledgeWorkers = new Map<string, Promise<{ processed: number; applied: number; failed: number; skipped: number }>>()
   private sessionOrganizeTasks = new Map<string, Promise<SessionOrganizeResult>>()
 
-  constructor(ctx: any, store: LearnStore, dataDir: string, bridge?: WorkspaceBridge) {
+  constructor(ctx: any, store: LearnStore, dataDir: string, bridge?: WorkspaceBridge, renderer?: Partial<ImportRenderer>) {
     this.ctx = ctx
     this.store = store
     this.dataDir = dataDir
     this.ai = new LearnAI(ctx, store, dataDir)
     this.bridge = bridge
+    this.importRenderer = { renderPdfPages, renderOfficePages, convertImageToPng, getImportCapabilities, ...(renderer ?? {}) }
   }
 
   setBridge(bridge: WorkspaceBridge): void {
@@ -2405,41 +2432,103 @@ export class LearnService {
     let pageFiles: string[] = []
     let originalFile: string | null = null
     const rawExt = path.extname(sourceName).toLowerCase()
-    const rawMime = String(p.mime || '').toLowerCase()
+    const rawMime = String(p.mime || '').split(';')[0]!.trim().toLowerCase()
+    // Android content URIs may omit the extension or use a placeholder (.bin/.tmp)
+    // while keeping a useful MIME type. Only trust known extensions.
+    const mimeExt = IMPORT_MIME_EXTENSIONS[rawMime] || ''
+    const effectiveExt = IMPORT_KNOWN_EXTENSIONS.has(rawExt) ? rawExt : (mimeExt || rawExt)
+    const rawSourceMode = p.sourceMode === undefined || p.sourceMode === null || p.sourceMode === '' ? 'auto' : p.sourceMode
+    if (rawSourceMode !== 'auto' && rawSourceMode !== 'page' && rawSourceMode !== 'text') {
+      throw new LearnError('BAD_REQUEST', 'sourceMode 必须是 auto、page 或 text。')
+    }
+    const sourceMode: 'auto' | 'page' | 'text' = rawSourceMode
     if (p.base64) {
-      // AI-native file import: save bytes + render pages only. Never extract text / classify locally.
+      // Save original bytes; page rendering is preferred, with explicit/local text extraction as compatibility fallback.
       const buffer = Buffer.from(String(p.base64).replace(/^data:[^,]*,/, ''), 'base64')
       if (buffer.length > MAX_IMPORT_FILE_BYTES) throw new LearnError('FILE_TOO_LARGE', '文件超过 42MB，请拆分后再导入。')
       if (buffer.length === 0) throw new LearnError('EMPTY_FILE', '文件为空。')
       const uploadDir = path.join(this.dataDir, 'imports', batchId)
       const pagesDir = path.join(uploadDir, 'pages')
       fs.mkdirSync(uploadDir, { recursive: true })
-      const safeName = path.basename(sourceName).replace(/[\\/:*?"<>|]/g, '_').slice(0, 160) || 'upload'
+      try {
+      const baseName = path.basename(sourceName).replace(/[\\/:*?"<>|]/g, '_') || 'upload'
+      let safeName = baseName.slice(0, 160)
+      if (!IMPORT_KNOWN_EXTENSIONS.has(rawExt) && mimeExt) {
+        const stem = rawExt ? (baseName.slice(0, -rawExt.length) || 'upload') : baseName
+        safeName = `${stem.slice(0, Math.max(1, 160 - mimeExt.length))}${mimeExt}`
+      }
       originalFile = path.join(uploadDir, safeName)
       fs.writeFileSync(originalFile, buffer)
       sourceHash = createHash('sha256').update(buffer).digest('hex')
-      const pdfLike = rawExt === '.pdf' || rawMime === 'application/pdf'
-      const officeLike = ['.docx', '.xlsx'].includes(rawExt) ||
+      const pdfLike = effectiveExt === '.pdf' || rawMime === 'application/pdf'
+      const officeLike = ['.docx', '.xlsx'].includes(effectiveExt) ||
         rawMime.includes('wordprocessingml.document') || rawMime.includes('spreadsheetml.sheet')
-      const imageExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.bmp', '.tif', '.tiff']
-      const imageLike = rawMime.startsWith('image/') || imageExts.includes(rawExt)
+      const imageExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.heif', '.bmp', '.tif', '.tiff']
+      const imageLike = rawMime.startsWith('image/') || imageExts.includes(effectiveExt)
       const textLikeExts = ['.csv', '.txt', '.md', '.markdown', '.json']
-      if (pdfLike) {
-        pageMode = true
-        pageFiles = await renderPdfPages(originalFile, pagesDir, 2)
-      } else if (officeLike) {
-        pageMode = true
-        pageFiles = await renderOfficePages(originalFile, pagesDir)
+      const extractTextFile = async (pageError?: unknown): Promise<void> => {
+        const pageDetail = pageError ? importErrorMessage(pageError).replace(/[。.\s]+$/, '') : ''
+        try {
+          const extracted = await textFromBuffer(safeName, rawMime, buffer)
+          const text = String(extracted.text ?? '')
+          const meaningful = text.replace(/第\s*\d+\s*页/g, '').trim()
+          if (!meaningful) throw new LearnError('EMPTY_TEXT', '未从文件中提取到可用文字，可能是扫描件、图片或特殊版式。')
+          sourceText = text
+          const modeWarning = pageDetail
+            ? `页面渲染不可用（${pageDetail}），已改用文本提取模式：公式、版式、图片、表格和扫描内容可能无法还原。`
+            : '已使用文本提取模式：公式、版式、图片、表格和扫描内容可能无法还原。'
+          warnings = [...warnings, ...extracted.warnings, modeWarning]
+          pageMode = false
+          pageFiles = []
+        } catch (error:any) {
+          if (error instanceof LearnError && error.code === 'PDF_TOO_LONG') throw error
+          if (sourceMode === 'text') {
+            if (error instanceof LearnError && error.code === 'EMPTY_TEXT') throw error
+            const passthrough = error instanceof LearnError && ['PDF_PARSE_FAILED', 'DOCX_PARSE_FAILED', 'XLSX_PARSE_FAILED', 'PDF_TOO_LONG'].includes(error.code)
+            throw new LearnError(passthrough ? error.code : 'IMPORT_TEXT_FALLBACK_FAILED', `文本提取失败：${importErrorMessage(error)}`)
+          }
+          const pageMessage = pageDetail ? `页面渲染不可用（${pageDetail}）；` : ''
+          if (error instanceof LearnError && error.code === 'EMPTY_TEXT') {
+            throw new LearnError('EMPTY_TEXT', `${pageMessage}文本提取也未获得可用文字，可能是扫描件或格式不支持。`)
+          }
+          throw new LearnError('IMPORT_TEXT_FALLBACK_FAILED', `${pageMessage}文本提取也失败：${importErrorMessage(error)}`)
+        }
+      }
+      if (pdfLike || officeLike) {
+        const kind = pdfLike ? 'PDF' : 'Word/Excel'
+        if (sourceMode === 'text') {
+          await extractTextFile()
+        } else {
+          try {
+            pageFiles = pdfLike
+              ? await this.importRenderer.renderPdfPages(originalFile, pagesDir, 2, this.ctx)
+              : await this.importRenderer.renderOfficePages(originalFile, pagesDir, this.ctx)
+            pageMode = true
+          } catch (error:any) {
+            if (error instanceof LearnError && error.code === 'PDF_TOO_LONG') throw error
+            if (sourceMode === 'page') {
+              if (error instanceof LearnError && error.code === 'AI_RENDER_FAILED') throw error
+              const code = error instanceof LearnError ? error.code : 'AI_RENDER_FAILED'
+              const detail = importErrorMessage(error).replace(/[。.\s]+$/, '')
+              const hint = code === 'AI_RENDER_UNAVAILABLE' || !(error instanceof LearnError) ? '。请改用“文本提取模式”' : ''
+              throw new LearnError(code, `当前宿主无法将 ${kind} 渲染为页面：${detail}${hint}。`)
+            }
+            await extractTextFile(error)
+          }
+        }
       } else if (imageLike) {
+        if (sourceMode === 'text') {
+          throw new LearnError('IMAGE_IMPORT_UNSUPPORTED', '图片文件没有可提取文本，不能使用文本提取模式；请改用页面模式或导入 PDF/Word/文本。')
+        }
         pageMode = true
         const imageMimeByExt: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
-        const directMime = imageMimeByExt[rawExt] || (['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(rawMime) ? rawMime : '')
+        const directMime = imageMimeByExt[effectiveExt] || ''
         if (directMime) pageFiles = [originalFile]
         else {
           const converted = path.join(pagesDir, 'page-0001.png')
-          pageFiles = [await convertImageToPng(originalFile, converted)]
+          pageFiles = [await this.importRenderer.convertImageToPng(originalFile, converted)]
         }
-      } else if (textLikeExts.includes(rawExt) || rawMime.startsWith('text/')) {
+      } else if (textLikeExts.includes(effectiveExt) || rawMime.startsWith('text/')) {
         // Container is already plain text: hand the original text to AI untouched (no CSV/Markdown parsing).
         sourceText = buffer.toString('utf8')
         if (!sourceText.trim()) throw new LearnError('EMPTY_TEXT', '没有可解析的文本内容。')
@@ -2447,8 +2536,13 @@ export class LearnService {
       } else {
         throw new LearnError('UNSUPPORTED_FILE', '暂不支持这种文件。支持 PDF、图片、DOCX、XLSX、CSV、Markdown、TXT、JSON。')
       }
+      } catch (error) {
+        // The import job has not been created yet; do not leave an orphan upload/pages tree behind.
+        try { fs.rmSync(uploadDir, { recursive: true, force: true }) } catch { /* ignore cleanup failure */ }
+        throw error
+      }
     } else {
-      const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: p.mime })
+      const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: rawMime })
       sourceName = src.name
       sourceKind = src.kind
       sourceText = src.text
@@ -4583,6 +4677,10 @@ export class LearnService {
         const spaceId = this.getSpaceId(p)
         const page = this.store.listImportBatchesPage(spaceId, { limit: p.limit, cursor: p.cursor })
         return { ...page, items: page.items.map(job => this.importJobView(spaceId, job)) }
+      }
+      case 'imports.capabilities': {
+        this.getSpaceId(p)
+        return this.importRenderer.getImportCapabilities(this.ctx)
       }
       case 'imports.start': return this.startImportJob(this.getSpaceId(p), p)
       case 'imports.job': return this.getImportJob(this.getSpaceId(p), String(p.jobId ?? ''))

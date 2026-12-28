@@ -1,6 +1,37 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-28，v0.22.0）**：当前版本是「DSH 工作区绑定」（`package.json` / `APP_VERSION` = 0.22.0），离线 **527/527** 通过；设置 → 学习区新增「DSH 工作区」面板（四态 `linked`/`unlinked`/`missing`/`registry_unavailable`、重新检测、自动创建、选择已有工作区、手动关联）；新增 `spaces.workspaceStatus`/`workspaceOptions`/`attachWorkspace` RPC；root cause 修复（懒查 registry、ensure 竞态先写者保留、错误不再静默）。**本轮运行时 probe 只读，未执行真实 attach/ensure、未改真实绑定**：插件重装 applied / 0.22.0；`app.bootstrap` 0.22.0；`workspaceStatus` → linked（workspaceId 731d487e…、title DS Learn · 我的学习区，无 path）；`workspaceOptions` 6 个；真实库 601 题 / 10 quizzes / 39 attempts / 11 wrong attempts / 563 ai_jobs / pending 0（用户继续使用，非本轮写入）；页面刷新后生效；本文件旧章节保留。
+> **当前状态指引（2026-12-28，v0.23.0）**：当前版本是「跨平台导入引擎与移动端兼容」（`package.json` / `APP_VERSION` = 0.23.0），离线 **584/584**（0 skipped）通过、build 成功、check **56/56**；PDF 改 `@hyzyla/pdfium` WASM、Office 优先 `officeKit.convert` + PDFium、HEIC/BMP/TIFF 纯 JS/WASM，移除系统命令依赖；新增 `imports.capabilities` 与 `sourceMode` auto/page/text；移动端下载分享/剪贴板/作答图片压缩/布局兼容；`engines` 扩到 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`。本机重装 applied / 0.23.0；纯 WASM fixture 在 macOS Node 24 实测通过，**未在 Windows/Android 真机运行、未做带认证 RPC probe、未 live 调用 officeKit.convert/legacy kit、CI 未在 GitHub 运行**；本轮未写真实数据/AI；真实库只读 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0；本文件旧章节保留。
+
+## v0.23.0 — 2026-12-28（跨平台导入引擎与移动端兼容；`package.json` / `APP_VERSION` = 0.23.0）
+
+**结论先行**：离线 **584/584**（0 skipped）、tsc exit 0、build 成功、check **56/56**。PDF/Office/HEIC/BMP/TIFF 导入不再依赖 macOS 系统命令/原生模块（PDFium WASM、officeKit.convert 优先、纯 JS/WASM 图片转换）；新增能力探测与 `sourceMode`；移动端下载分享/剪贴板/作答图片/布局兼容；engines 扩到 DSH 0.4.0-rc.1。**未做 Windows/Android 真机、未做带认证 RPC live probe、未 live 调用 officeKit.convert/legacy kit、CI 未在 GitHub 运行；本轮未写真实数据/AI。**
+
+### 已执行离线证据（2026-12-28 复跑，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test --test-timeout=180000 test/*.test.mjs` | **584/584** 通过；0 skipped（本轮约 31.5s） |
+| 构建 | `node scripts/build.mjs`（仓库临时副本） | exit 0；esbuild 成功生成 `index.js` / `tools.js` / `client.js`（KaTeX CSS 内嵌） |
+| 静态门禁 | `node scripts/check.mjs` | `ok: 56`、`failures: []` |
+
+- 新增测试共 57 项：`test/import-cross-platform.test.mjs`（12）、`test/import-cross-platform-source-mode.test.mjs`（14）、`test/client-import-platform.test.mjs`（14）、`test/client-mobile-compat.test.mjs`（17）；`client-navigation-reset` 增 2 条断言；旧 5 条 mac-only 测试解除 darwin skip（0 skipped）。
+- 纯 WASM/JS 引擎与 fixture（PDF/HEIC/BMP/TIFF）在本机 macOS Node 24 实测通过；fake officeKit 契约 + PDFium 集成测试；**未在 Windows/Android 真机运行；未做带认证 RPC live probe；DSH 0.4.0-rc.1 的 officeKit.convert 未 live 调用；legacy darwin kit 未真实转换；CI 未运行。**
+
+### 行为摘要
+
+- PDF：`@hyzyla/pdfium` WASM + pngjs，page-0001.png、白底、scale [0.25,4] 默认2、最多1000页（`PDF_TOO_LONG`）、魔数前1024字节、finally 释放、错误 `AI_RENDER_UNAVAILABLE`/`AI_RENDER_FAILED`，全平台统一不再用 PDFKit/osascript。Office：`officeKit.convert`（abort-aware read、sha256 source version、maxBytes+1 哨兵）→ office.pdf → PDFium；仅 darwin legacy LibreOfficeKit fallback；无引擎/失败有明确错误与文本模式建议。图片：HEIC/HEIF heic-decode、BMP bmp-js（修 32 位 V4/BI_BITFIELDS 偏移、BGRA mask、ABGR→RGBA）、TIFF utif；pngjs 输出；>2400px 最近邻；5000 万像素上限；PNG/JPG/WebP/GIF 直传。
+- `getImportCapabilities(ctx?, platform)` 返回 platform/page/pdf/office/images/text/imageConvert/engines/notes；office 需 officeKit.convert 存在且 `await discoverRuntime()` 为真；text 固定 true；`imports.capabilities` RPC。
+- `sourceMode: auto|page|text`（start/preview，非法 BAD_REQUEST）：page 强制渲染不降级；text 强制文本 + warning；auto 渲染失败文本降级并 preview.warnings；成功 pageMode=false、保留原字节、sourceHash 按规范化文本重算；EMPTY_TEXT/PDF_PARSE_FAILED/DOCX_PARSE_FAILED/XLSX_PARSE_FAILED/PDF_TOO_LONG 等分类；PDF_TOO_LONG 重抛不吞；importer 不再包 LearnError；MIME `;` 参数剥离 + Android .bin/.tmp/无扩展名按 MIME 规范扩展名保存；base64 失败清 uploadDir。
+- Import UI：capabilities loading/error/重试、seq+spaceId 防旧响应、失败默认 auto 不阻断、加载中解析 guard、到达后重新校验文件/移除不支持 HEIC；能力提示与文本降级风险；受限时 radio auto/text；仅 PDF/Office 传 sourceMode；错误建议全覆盖；上传 arrayBuffer/FileReader 90s 超时+onabort → 分块 base64 → 规范 MIME。
+- 移动端：`saveBlobFile` share→anchor download 回退、状态 shared/downloadTriggered/cancelled/unsupported、toast 不谎称已保存；Settings 备份/Reports 导出/Knowledge 讲义接入；`copyTextToClipboard` clipboard→textarea execCommand 兜底与细分错误；作答图片 10MB 上限 + Canvas 最长边2000/JPEG0.85（失败/超时回退原图）；CSS color-mix fallback、safe-area、dvh、控制尺寸、`.dsl-page--quiz` 的 `:has` 回退。
+
+### 依赖 / CI / 真实库与边界
+
+- 新依赖 `@hyzyla/pdfium` 3.0.1（MIT WASM）、pngjs 7.0.0、heic-decode 2.1.0（libheif-js WASM）、bmp-js 0.1.0、utif 3.1.0（纯 JS/WASM，无原生安装）；build host external 已补；运行时需以依赖安装，不是单文件独立运行。engines：`>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`。
+- CI 配置保存在 `docs/ci-workflow.yml`（启用时复制到 `.github/workflows/ci.yml`）：ubuntu/windows/macos + Node 24 + pnpm 11.28.5 → `pnpm install --frozen-lockfile --config.auto-install-peers=false` → tsc → tests → build → check。**当前 GitHub 推送凭据缺少 `workflow` 权限，尚未启用/运行，不能声称 CI 已通过**。
+- 插件 remove/install → applied、version 0.23.0；**未做带认证 RPC probe**；真实库只读 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0（与 v0.22 快照一致，本轮未写真实数据/AI）。
+- 审查修复：backend P1 .bin/.tmp+MIME 规范扩展名、P1 officeKit/legacy 能力误报（discoverRuntime/实际 loader）、P2 PDF_TOO_LONG 被吞、PDF 魔数前 1024 字节、失败 uploadDir 清理、5000 万像素上限；client P1 MIME 带参数、P2 90s 超时/onabort、能力 loading guard。已知残留：能力加载中已发请求后的理论竞态未取消；纯空白 TXT/按类别文本可用性/低端机 42MB 内存/Canvas 真机/旧 WebView 焦点/禁用 :has 退化；文本模式会丢公式/版式/图片/表格/扫描；BMP/TIFF 不在前端选择器；CI、Windows/Android 真机、带认证 RPC、officeKit.convert/legacy 真转换均未验证；v0.22 及更早历史保留。
 
 ## v0.22.0 — 2026-12-28（DSH 工作区绑定；`package.json` / `APP_VERSION` = 0.22.0）
 

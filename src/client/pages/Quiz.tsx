@@ -12,6 +12,7 @@ import { MathText, plainPreview } from '../math.tsx'
 import { formatMs } from '../../shared/util.ts'
 import quizCss from './quiz.css'
 import { groupQuestionsByType, orderChoiceKeys } from './quiz-sheet.ts'
+import { ANSWER_IMAGE_MAX_MB, answerImageSizeError } from '../platform-compat.ts'
 
 type Difficulty = NonNullable<QuizConfig['difficulty']>
 type QuestionOrigin = NonNullable<QuizConfig['questionOrigin']>
@@ -45,6 +46,96 @@ const MAX_PER_TYPE = 20
 const MAX_IMAGES = 4
 const DRAFT_DELAY_MS = 900
 const MAX_AUTO_SUBMIT_RETRIES = 2
+const ANSWER_IMAGE_COMPRESS_THRESHOLD_BYTES = 1.5 * 1024 * 1024
+const ANSWER_IMAGE_MAX_EDGE = 2000
+const ANSWER_IMAGE_JPEG_QUALITY = 0.85
+const ANSWER_IMAGE_DECODE_TIMEOUT_MS = 15_000
+const ANSWER_IMAGE_COMPRESSIBLE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
+
+function canCompressAnswerImage(file: File): boolean {
+  return ANSWER_IMAGE_COMPRESSIBLE_TYPES.has(file.type)
+    && typeof URL !== 'undefined'
+    && typeof URL.createObjectURL === 'function'
+    && typeof URL.revokeObjectURL === 'function'
+    && typeof File !== 'undefined'
+    && typeof document !== 'undefined'
+}
+
+function loadAnswerImage(objectUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = document.createElement('img')
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      image.onload = null
+      image.onerror = null
+      reject(new Error('图片解码超时'))
+    }, ANSWER_IMAGE_DECODE_TIMEOUT_MS)
+    const finish = (callback: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      callback()
+    }
+    image.decoding = 'async'
+    image.onload = () => finish(() => resolve(image))
+    image.onerror = () => finish(() => reject(new Error('图片解码失败')))
+    image.src = objectUrl
+  })
+}
+
+async function prepareAnswerImage(file: File): Promise<File> {
+  if (!canCompressAnswerImage(file)) return file
+  let objectUrl = ''
+  try {
+    objectUrl = URL.createObjectURL(file)
+    const image = await loadAnswerImage(objectUrl)
+    const width = image.naturalWidth || image.width
+    const height = image.naturalHeight || image.height
+    if (!width || !height) return file
+    const longestSide = Math.max(width, height)
+    if (file.size <= ANSWER_IMAGE_COMPRESS_THRESHOLD_BYTES && longestSide <= ANSWER_IMAGE_MAX_EDGE) return file
+    const scale = Math.min(1, ANSWER_IMAGE_MAX_EDGE / longestSide)
+    const targetWidth = Math.max(1, Math.round(width * scale))
+    const targetHeight = Math.max(1, Math.round(height * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = targetWidth
+    canvas.height = targetHeight
+    if (typeof canvas.toBlob !== 'function') return file
+    const context = canvas.getContext('2d')
+    if (!context) return file
+    // JPEG has no alpha channel: fill white so transparent PNG answer images
+    // do not turn black after conversion.
+    context.fillStyle = '#ffffff'
+    context.fillRect(0, 0, targetWidth, targetHeight)
+    context.imageSmoothingEnabled = true
+    context.imageSmoothingQuality = 'high'
+    context.drawImage(image, 0, 0, targetWidth, targetHeight)
+    const compressed = await new Promise<Blob | null>(resolve => {
+      try {
+        canvas.toBlob(resolve, 'image/jpeg', ANSWER_IMAGE_JPEG_QUALITY)
+      } catch {
+        resolve(null)
+      }
+    })
+    if (!compressed || compressed.size >= file.size) return file
+    const baseName = file.name.replace(/\.[^./\\]+$/, '') || 'answer'
+    return new File([compressed], `${baseName}.jpg`, { type: 'image/jpeg', lastModified: Date.now() })
+  } catch {
+    // Compression is best-effort. A decodable image within the size limit
+    // still uploads in its original format if canvas conversion is unavailable.
+    return file
+  } finally {
+    if (objectUrl) {
+      try {
+        URL.revokeObjectURL(objectUrl)
+      } catch {
+        // Best-effort cleanup only.
+      }
+    }
+  }
+}
 
 const TYPE_LABEL: Record<QuestionType, string> = {
   single: '单选题', multiple: '多选题', true_false: '判断题', fill: '填空题', numeric: '数值题',
@@ -1869,10 +1960,17 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
             toast(`“${file.name}”不是支持的图片格式。`, 'error')
             continue
           }
+          const sizeError = answerImageSizeError(file)
+          if (sizeError) {
+            toast(sizeError, 'error')
+            continue
+          }
           try {
-            const info = await api.uploadFile(spaceId, file, 'answer')
+            const prepared = await prepareAnswerImage(file)
             if (!mountedRef.current || submittedRef.current) break
-            setFileNames(previous => ({ ...previous, [info.id]: info.name || file.name }))
+            const info = await api.uploadFile(spaceId, prepared, 'answer')
+            if (!mountedRef.current || submittedRef.current) break
+            setFileNames(previous => ({ ...previous, [info.id]: info.name || prepared.name }))
             const current = answersRef.current[qid] ?? {}
             const images = current.images ?? []
             if (images.includes(info.id)) continue
@@ -2247,7 +2345,7 @@ function TakingView({ quiz, spaceId, reducedMotion, onSubmitted, onExit }: Takin
                     <div className="dsl-quiz-upload-head">
                       <div>
                         <div className="dsl-quiz-upload-title">作答图片</div>
-                        <p className="dsl-quiz-upload-hint">可上传解题过程或草稿，最多 {MAX_IMAGES} 张；图片会随作答一起保存。</p>
+                        <p className="dsl-quiz-upload-hint">可上传解题过程或草稿，单张不超过 {ANSWER_IMAGE_MAX_MB} MB，最多 {MAX_IMAGES} 张；图片会随作答一起保存。</p>
                       </div>
                       <span className="dsl-quiz-upload-count">已上传 {uploadedCount} / {MAX_IMAGES} 张</span>
                     </div>

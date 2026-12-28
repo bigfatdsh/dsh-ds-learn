@@ -8,7 +8,6 @@ import { LearnService } from '../src/host/service.ts'
 import { LearnAI } from '../src/host/ai.ts'
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
-const macOnly = { skip: process.platform !== 'darwin' }
 
 function makeService() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-learn-truncation-'))
@@ -212,7 +211,7 @@ test('text import marks a truncated chunk failed, keeps its error, and previews 
   } finally { cleanup() }
 })
 
-test('page import sends one questions-only call per page window and builds a question-index transcript', macOnly, async () => {
+test('page import sends one questions-only call per page window and builds a question-index transcript', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = makePageAi()
@@ -245,7 +244,7 @@ test('page import sends one questions-only call per page window and builds a que
   } finally { cleanup() }
 })
 
-test('page truncation keeps successful pages in a partial preview without silently splitting or retrying', macOnly, async () => {
+test('page truncation keeps successful pages in a partial preview without silently splitting or retrying', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = makePageAi({ truncatePageIndices: [0] })
@@ -312,7 +311,7 @@ test('all chunks failing ends the job as failed with failedChunks, and retry can
   } finally { cleanup() }
 })
 
-test('page questions truncation fails the page chunk and keeps the truncation error', macOnly, async () => {
+test('page questions truncation fails the page chunk and keeps the truncation error', async () => {
   const { service, cleanup } = makeService()
   try {
     const calls = []

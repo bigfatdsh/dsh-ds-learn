@@ -44,6 +44,34 @@
 .dsl-import-dropzone-cta { margin-top: 8px; pointer-events: none; }
 .dsl-import-file-input { display: none; }
 
+/* ── Cross-platform capability preflight & source mode (v0.23) */
+.dsl-import-capability { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dsl-import-capability-loading { display: flex; align-items: center; gap: 8px; padding: 2px 0; font-size: 12px; line-height: 1.55; color: var(--dsl-muted); }
+.dsl-import-capability-loading .dsl-spinner { flex: none; width: 14px; height: 14px; }
+.dsl-import-capability-fallback { display: block; margin-top: 3px; font-weight: 600; }
+.dsl-import-capability-warn { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dsl-import-capability-warn > strong { font-weight: 650; }
+.dsl-import-capability-list { margin: 0; padding-left: 1.25em; display: flex; flex-direction: column; gap: 2px; }
+.dsl-import-capability-list li { overflow-wrap: anywhere; }
+.dsl-import-capability-ok { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 12px; line-height: 1.6; color: var(--dsl-muted); }
+.dsl-import-capability-ok > svg { flex: none; margin-top: 2px; color: var(--dsl-success); }
+.dsl-import-capability-ok > span { min-width: 0; overflow-wrap: anywhere; }
+.dsl-import-mode { display: flex; flex-direction: column; gap: 9px; padding: 11px 12px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-md); background: var(--dsl-surface-2); min-width: 0; }
+.dsl-import-mode-head { display: flex; align-items: baseline; gap: 4px 10px; flex-wrap: wrap; min-width: 0; }
+.dsl-import-mode-title { font-size: 12.5px; font-weight: 650; color: var(--dsl-ink); }
+.dsl-import-mode-scope { font-size: 11.5px; line-height: 1.55; color: var(--dsl-muted); }
+.dsl-import-mode-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.dsl-import-mode-option { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 9px 10px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-sm); background: var(--dsl-surface); color: var(--dsl-ink-2); cursor: pointer; transition: border-color .16s ease, background .16s ease, box-shadow .16s ease; }
+.dsl-import-mode-option.is-active { border-color: var(--dsl-accent); background: color-mix(in srgb, var(--dsl-accent-soft) 58%, var(--dsl-surface)); box-shadow: 0 0 0 1px var(--dsl-accent); }
+.dsl-import-mode-option.is-disabled { cursor: not-allowed; opacity: .68; }
+.dsl-import-mode-option:focus-within { outline: 2px solid var(--dsl-focus); outline-offset: 2px; }
+.dsl-import-mode-option input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; padding: 0; accent-color: var(--dsl-accent); cursor: inherit; }
+.dsl-import-mode-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dsl-import-mode-option-title { font-size: 12.5px; font-weight: 650; line-height: 1.5; color: var(--dsl-ink); }
+.dsl-import-mode-option-hint { font-size: 11.5px; line-height: 1.55; color: var(--dsl-muted); overflow-wrap: anywhere; }
+.dsl-import-mode-option-hint.is-warning { color: var(--dsl-warning); font-weight: 600; }
+.dsl-import-mode-warning { margin: 0; padding: 7px 9px; border-radius: var(--dsl-radius-sm); background: var(--dsl-warning-soft); color: var(--dsl-warning); font-size: 11.5px; line-height: 1.6; }
+
 .dsl-import-filecard { display: flex; align-items: center; gap: 11px; flex-wrap: wrap; padding: 11px 12px 11px 14px; border: 1px solid var(--dsl-border); border-radius: var(--dsl-radius-md); background: var(--dsl-surface); }
 .dsl-import-filecard-icon { flex: none; width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; background: var(--dsl-surface-2); color: var(--dsl-accent); }
 .dsl-import-filecard-info { flex: 1 1 200px; min-width: 0; }
@@ -311,4 +339,9 @@
 @media (max-width: 560px) {
   .dsl-import-pick-actions { padding-left: 27px; }
   .dsl-import-explain-btn { width: 100%; }
+}
+@media (max-width: 560px) {
+  .dsl-import-mode { padding: 10px; }
+  .dsl-import-mode-options { grid-template-columns: minmax(0, 1fr); }
+  .dsl-import-mode-option { padding: 10px; }
 }

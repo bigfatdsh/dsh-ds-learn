@@ -62307,7 +62307,7 @@ ${patch.contentMarkdown.trim()}` : patch.contentMarkdown.trim();
 // src/host/service.ts
 import fs8 from "node:fs";
 import path5 from "node:path";
-import { createHash as createHash2, randomUUID as randomUUID3 } from "node:crypto";
+import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
 
 // src/shared/types.ts
 var MAX_IMPORT_FILE_BYTES = 42 * 1024 * 1024;
@@ -62315,48 +62315,162 @@ var MAX_IMPORT_FILE_BYTES = 42 * 1024 * 1024;
 // src/host/render.ts
 import fs2 from "node:fs";
 import path2 from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { createHash as createHash2 } from "node:crypto";
 import { pathToFileURL } from "node:url";
-var execFileAsync = promisify(execFile);
-var PDF_RENDER_JXA = `
-ObjC.import('Foundation');
-ObjC.import('AppKit');
-ObjC.import('PDFKit');
-function run(argv) {
-  var input = argv[0], outDir = argv[1], scale = parseFloat(argv[2] || '2');
-  var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(input));
-  if (!doc || doc.isNil()) throw new Error('cannot open pdf');
-  $.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(outDir, true, $(), null);
-  var count = doc.pageCount;
-  for (var i = 0; i < count; i++) {
-    var page = doc.pageAtIndex(i);
-    var box = page.boundsForBox($.PDFDisplayBoxMediaBox);
-    var w = Math.max(1, Math.round(box.size.width * scale)), h = Math.max(1, Math.round(box.size.height * scale));
-    var img = page.thumbnailOfSizeForBox($.NSMakeSize(w, h), $.PDFDisplayBoxMediaBox);
-    var tiff = img.TIFFRepresentation;
-    var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
-    var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
-    var p = outDir + '/page-' + ('0000' + (i + 1)).slice(-4) + '.png';
-    if (!png.writeToFileAtomically(p, true)) throw new Error('cannot write ' + p);
-  }
-  return String(count);
+var MAX_PDF_PAGES = 1e3;
+var MAX_IMAGE_DIMENSION = 2400;
+var MAX_IMAGE_PIXELS = 5e7;
+function messageOf(error) {
+  const err2 = error;
+  return String(err2?.stderr || err2?.message || error || "").trim().slice(0, 300);
 }
-`;
-async function renderPdfPages(inputPath, outDir, scale = 2) {
-  fs2.mkdirSync(outDir, { recursive: true });
-  const scriptPath = path2.join(outDir, ".render-pdf.js");
-  fs2.writeFileSync(scriptPath, PDF_RENDER_JXA, "utf8");
+function assertPixelBudget(width, height) {
+  const w2 = Math.trunc(Number(width));
+  const h2 = Math.trunc(Number(height));
+  if (!(w2 > 0) || !(h2 > 0)) return;
+  if (!Number.isSafeInteger(w2 * h2) || w2 * h2 > MAX_IMAGE_PIXELS) {
+    throw new Error(`\u56FE\u7247\u50CF\u7D20\u8FC7\u5927\uFF08${w2}\xD7${h2}\uFF09\uFF0C\u65E0\u6CD5\u5B89\u5168\u8F6C\u6362\u3002`);
+  }
+}
+function bytesFromImageData(value) {
+  const width = Math.trunc(Number(value?.width));
+  const height = Math.trunc(Number(value?.height));
+  const raw = value?.data;
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    throw new Error("\u56FE\u50CF\u5C3A\u5BF8\u65E0\u6548\u3002");
+  }
+  assertPixelBudget(width, height);
+  if (!(raw instanceof Uint8Array) && !(raw instanceof Uint8ClampedArray) && !Buffer.isBuffer(raw)) {
+    throw new Error("\u56FE\u50CF\u50CF\u7D20\u6570\u636E\u65E0\u6548\u3002");
+  }
+  const data = Buffer.from(raw);
+  if (data.length < width * height * 4) throw new Error("\u56FE\u50CF\u50CF\u7D20\u6570\u636E\u4E0D\u5B8C\u6574\u3002");
+  return { width, height, data };
+}
+function abgrToRgba(image) {
+  const out = Buffer.alloc(image.width * image.height * 4);
+  for (let i3 = 0; i3 + 3 < image.data.length; i3 += 4) {
+    out[i3] = image.data[i3 + 3];
+    out[i3 + 1] = image.data[i3 + 2];
+    out[i3 + 2] = image.data[i3 + 1];
+    out[i3 + 3] = image.data[i3];
+  }
+  return { width: image.width, height: image.height, data: out };
+}
+function normalizeBmpForDecoder(raw) {
+  if (raw.length < 54 || raw.toString("ascii", 0, 2) !== "BM") return raw;
+  const offset = raw.readUInt32LE(10);
+  const headerSize = raw.readUInt32LE(14);
+  const width = raw.readInt32LE(18);
+  const height = raw.readInt32LE(22);
+  const bitPP = raw.readUInt16LE(28);
+  const compression = raw.readUInt32LE(30);
+  if (headerSize < 40 || width <= 0 || height === 0 || offset > raw.length) return raw;
+  if (bitPP === 24) {
+    if (compression !== 0) return raw;
+  } else if (bitPP === 32) {
+    if (compression !== 0 && compression !== 3) return raw;
+    if (compression === 3) {
+      if (raw.length < 70) return raw;
+      const rMask = raw.readUInt32LE(54);
+      const gMask = raw.readUInt32LE(58);
+      const bMask = raw.readUInt32LE(62);
+      const aMask = raw.readUInt32LE(66);
+      if (rMask !== 16711680 || gMask !== 65280 || bMask !== 255 || aMask !== 0 && aMask !== 4278190080) return raw;
+    }
+  } else {
+    return raw;
+  }
+  const rowBytes = bitPP === 24 ? Math.ceil(width * 3 / 4) * 4 : width * 4;
+  const pixelBytes = rowBytes * Math.abs(height);
+  if (offset + pixelBytes > raw.length) return raw;
+  const out = Buffer.alloc(54 + pixelBytes);
+  raw.copy(out, 0, 0, 14);
+  out.writeUInt32LE(54 + pixelBytes, 2);
+  out.writeUInt32LE(54, 10);
+  out.writeUInt32LE(40, 14);
+  raw.copy(out, 18, 18, 54);
+  out.writeUInt32LE(0, 30);
+  raw.copy(out, 54, offset, offset + pixelBytes);
+  if (bitPP === 32) {
+    let hasAlpha = false;
+    for (let i3 = 57; i3 < out.length; i3 += 4) {
+      if (out[i3] !== 0) {
+        hasAlpha = true;
+        break;
+      }
+    }
+    if (!hasAlpha) for (let i3 = 57; i3 < out.length; i3 += 4) out[i3] = 255;
+  }
+  return out;
+}
+function downsampleRgba(image, maxDimension = MAX_IMAGE_DIMENSION) {
+  const longest = Math.max(image.width, image.height);
+  if (longest <= maxDimension) return image;
+  const ratio = maxDimension / longest;
+  const width = Math.max(1, Math.round(image.width * ratio));
+  const height = Math.max(1, Math.round(image.height * ratio));
+  const out = Buffer.alloc(width * height * 4);
+  for (let y2 = 0; y2 < height; y2++) {
+    const sy = Math.min(image.height - 1, Math.floor(y2 * image.height / height));
+    for (let x3 = 0; x3 < width; x3++) {
+      const sx = Math.min(image.width - 1, Math.floor(x3 * image.width / width));
+      const from = (sy * image.width + sx) * 4;
+      const to2 = (y2 * width + x3) * 4;
+      out[to2] = image.data[from];
+      out[to2 + 1] = image.data[from + 1];
+      out[to2 + 2] = image.data[from + 2];
+      out[to2 + 3] = image.data[from + 3];
+    }
+  }
+  return { width, height, data: out };
+}
+async function importOptional(specifier) {
+  return import(specifier);
+}
+async function writePng(outPath, value) {
+  let pngModule;
   try {
-    await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", scriptPath, inputPath, outDir, String(scale)], { maxBuffer: 2 * 1024 * 1024 });
+    pngModule = await importOptional("pngjs");
   } catch (error) {
-    throw new LearnError("AI_RENDER_FAILED", `PDF \u9875\u9762\u6E32\u67D3\u5931\u8D25\uFF1A${String(error?.stderr || error?.message || error).slice(0, 300)}`);
+    throw new LearnError("AI_RENDER_UNAVAILABLE", "PNG \u7F16\u7801\u6A21\u5757\u4E0D\u53EF\u7528\uFF0C\u65E0\u6CD5\u751F\u6210\u53EF\u4EA4\u7ED9 AI \u7684\u9875\u9762\u56FE\u7247\u3002");
   }
-  const pages = fs2.readdirSync(outDir).filter((f2) => /^page-\d+\.png$/.test(f2)).sort();
-  if (pages.length === 0) throw new LearnError("AI_RENDER_FAILED", "PDF \u672A\u80FD\u6E32\u67D3\u51FA\u4EFB\u4F55\u9875\u9762\u3002");
-  return pages.map((f2) => path2.join(outDir, f2));
+  const PNG = pngModule.PNG ?? pngModule.default?.PNG ?? pngModule.default;
+  if (!PNG?.sync?.write) throw new LearnError("AI_RENDER_UNAVAILABLE", "PNG \u7F16\u7801\u6A21\u5757\u4E0D\u53EF\u7528\uFF0C\u65E0\u6CD5\u751F\u6210\u9875\u9762\u56FE\u7247\u3002");
+  let image;
+  try {
+    image = downsampleRgba(bytesFromImageData(value));
+    const png = new PNG({ width: image.width, height: image.height });
+    png.data = image.data;
+    const encoded = PNG.sync.write(png);
+    fs2.mkdirSync(path2.dirname(outPath), { recursive: true });
+    fs2.writeFileSync(outPath, encoded);
+  } catch (error) {
+    if (error instanceof LearnError) throw error;
+    throw new LearnError("AI_RENDER_FAILED", `PNG \u56FE\u7247\u5199\u5165\u5931\u8D25\uFF1A${messageOf(error)}`);
+  }
 }
-async function loadLibreOfficeKit() {
+async function loadPdfium() {
+  let pdfiumModule;
+  try {
+    pdfiumModule = await import("@hyzyla/pdfium");
+  } catch (error) {
+    throw new LearnError("AI_RENDER_UNAVAILABLE", "PDF \u9875\u9762\u6E32\u67D3\u5F15\u64CE\uFF08pdfium\uFF09\u4E0D\u53EF\u7528\uFF0C\u5F53\u524D\u5BBF\u4E3B\u65E0\u6CD5\u6E32\u67D3 PDF\uFF1B\u53EF\u6539\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u3002");
+  }
+  const PDFiumLibrary = pdfiumModule.PDFiumLibrary ?? pdfiumModule.default?.PDFiumLibrary;
+  if (!PDFiumLibrary?.init) {
+    throw new LearnError("AI_RENDER_UNAVAILABLE", "PDF \u9875\u9762\u6E32\u67D3\u5F15\u64CE\uFF08pdfium\uFF09\u4E0D\u53EF\u7528\uFF0C\u5F53\u524D\u5BBF\u4E3B\u65E0\u6CD5\u6E32\u67D3 PDF\uFF1B\u53EF\u6539\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u3002");
+  }
+  try {
+    return await PDFiumLibrary.init();
+  } catch (error) {
+    throw new LearnError("AI_RENDER_UNAVAILABLE", `PDF \u9875\u9762\u6E32\u67D3\u5F15\u64CE\u521D\u59CB\u5316\u5931\u8D25\uFF1A${messageOf(error)}`);
+  }
+}
+async function loadLegacyLibreOfficeKit() {
+  if (process.platform !== "darwin") {
+    throw new LearnError("AI_RENDER_UNAVAILABLE", "\u5F53\u524D\u5BBF\u4E3B\u65E0\u6CD5\u5C06 Word/Excel \u6E32\u67D3\u4E3A\u9875\u9762\uFF0C\u53EF\u6539\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u3002");
+  }
   const candidates = [
     "@deepseek-ai/libreoffice-kit",
     "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/libreoffice-kit/lib/index.js"
@@ -62367,18 +62481,116 @@ async function loadLibreOfficeKit() {
     } catch {
     }
   }
-  throw new LearnError("AI_RENDER_UNAVAILABLE", "Office \u9875\u9762\u6E32\u67D3\u5F15\u64CE\u4E0D\u53EF\u7528\uFF0C\u65E0\u6CD5\u628A Word/Excel \u8F6C\u6210\u9875\u9762\u56FE\u7247\u4EA4\u7ED9 AI\u3002");
+  throw new LearnError("AI_RENDER_UNAVAILABLE", "\u5F53\u524D\u5BBF\u4E3B\u65E0\u6CD5\u5C06 Word/Excel \u6E32\u67D3\u4E3A\u9875\u9762\uFF0C\u53EF\u6539\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u3002");
 }
-async function renderOfficePages(inputPath, outDir) {
+async function renderPdfPages(inputPath, outDir, scale = 2, _ctx) {
   fs2.mkdirSync(outDir, { recursive: true });
-  const kit = await loadLibreOfficeKit();
+  const raw = fs2.readFileSync(inputPath);
+  if (raw.length === 0 || raw.subarray(0, 1024).indexOf(Buffer.from("%PDF-", "ascii")) < 0) {
+    throw new LearnError("AI_RENDER_FAILED", "PDF \u9875\u9762\u6E32\u67D3\u5931\u8D25\uFF1A\u8F93\u5165\u6587\u4EF6\u4E0D\u662F\u6709\u6548\u7684 PDF\u3002");
+  }
+  let lib;
+  let doc;
+  const pages = [];
+  try {
+    lib = await loadPdfium();
+    try {
+      doc = await lib.loadDocument(new Uint8Array(raw));
+    } catch (error) {
+      throw new LearnError("AI_RENDER_FAILED", `PDF \u9875\u9762\u6E32\u67D3\u5931\u8D25\uFF1A\u65E0\u6CD5\u6253\u5F00 PDF\uFF08${messageOf(error)}\uFF09\u3002`);
+    }
+    const count = typeof doc.getPageCount === "function" ? Number(doc.getPageCount()) : [...doc.pages()].length;
+    if (!Number.isFinite(count) || count <= 0) throw new LearnError("AI_RENDER_FAILED", "PDF \u672A\u80FD\u6E32\u67D3\u51FA\u4EFB\u4F55\u9875\u9762\u3002");
+    if (count > MAX_PDF_PAGES) throw new LearnError("PDF_TOO_LONG", "PDF \u8D85\u8FC7 1000 \u9875\uFF0C\u8BF7\u62C6\u5206\u540E\u518D\u5BFC\u5165\u3002");
+    const safeScale = Math.max(0.25, Math.min(4, Number.isFinite(Number(scale)) ? Number(scale) : 2));
+    for (let i3 = 0; i3 < count; i3++) {
+      let page;
+      try {
+        page = typeof doc.getPage === "function" ? doc.getPage(i3) : [...doc.pages()][i3];
+        if (!page) throw new Error("page missing");
+        const img = await page.render({ scale: safeScale });
+        const outPath = path2.join(outDir, `page-${String(i3 + 1).padStart(4, "0")}.png`);
+        await writePng(outPath, img);
+        pages.push(outPath);
+      } catch (error) {
+        if (error instanceof LearnError) throw error;
+        throw new LearnError("AI_RENDER_FAILED", `PDF \u9875\u9762\u6E32\u67D3\u5931\u8D25\uFF1A\u7B2C ${i3 + 1} \u9875\u65E0\u6CD5\u6E32\u67D3\uFF08${messageOf(error)}\uFF09\u3002`);
+      } finally {
+        try {
+          page?.close?.();
+        } catch {
+        }
+      }
+    }
+    if (pages.length === 0) throw new LearnError("AI_RENDER_FAILED", "PDF \u672A\u80FD\u6E32\u67D3\u51FA\u4EFB\u4F55\u9875\u9762\u3002");
+    return pages;
+  } catch (error) {
+    if (error instanceof LearnError) throw error;
+    throw new LearnError("AI_RENDER_FAILED", `PDF \u9875\u9762\u6E32\u67D3\u5931\u8D25\uFF1A${messageOf(error)}`);
+  } finally {
+    try {
+      doc?.destroy?.();
+    } catch {
+    }
+    try {
+      lib?.destroy?.();
+    } catch {
+    }
+  }
+}
+function officeExtension(inputPath) {
+  return path2.extname(inputPath).replace(/^\./, "").toLowerCase();
+}
+async function renderOfficePages(inputPath, outDir, ctx) {
+  fs2.mkdirSync(outDir, { recursive: true });
+  const bytes = fs2.readFileSync(inputPath);
+  if (bytes.length === 0) throw new LearnError("AI_RENDER_FAILED", "Office \u6E90\u6587\u4EF6\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u6E32\u67D3\u3002");
+  const version = createHash2("sha256").update(bytes).digest("hex");
+  const extension = officeExtension(inputPath);
   const pdfPath = path2.join(outDir, "office.pdf");
+  let officeKit;
+  try {
+    officeKit = ctx?.get?.("officeKit");
+  } catch {
+    officeKit = void 0;
+  }
+  if (typeof officeKit?.convert === "function") {
+    let result;
+    try {
+      const source = {
+        key: `ds-learn:office:${path2.resolve(inputPath)}`,
+        version,
+        bytes: bytes.length,
+        read: async (signal, maxBytes) => {
+          if (signal?.aborted) throw new Error("Office \u8F6C\u6362\u5DF2\u53D6\u6D88\u3002");
+          const limit = Math.max(1, Number(maxBytes) || bytes.length + 1);
+          return { version, bytes: new Uint8Array(bytes.subarray(0, Math.min(bytes.length, limit + 1))) };
+        }
+      };
+      result = await officeKit.convert({ extension, priority: "foreground", source });
+    } catch (error) {
+      throw new LearnError("AI_RENDER_FAILED", `Word/Excel \u9875\u9762\u6E32\u67D3\u5931\u8D25\uFF1A${messageOf(error) || "\u5F53\u524D\u5BBF\u4E3B Office \u5F15\u64CE\u8F6C\u6362\u5931\u8D25"}\u3002\u53EF\u6539\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u3002`);
+    }
+    const pdf = result?.pdf;
+    if (!(pdf instanceof Uint8Array) || pdf.length === 0) {
+      throw new LearnError("AI_RENDER_FAILED", "Word/Excel \u9875\u9762\u6E32\u67D3\u5931\u8D25\uFF1AOffice \u5F15\u64CE\u6CA1\u6709\u8FD4\u56DE PDF\u3002\u53EF\u6539\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u3002");
+    }
+    fs2.writeFileSync(pdfPath, Buffer.from(pdf));
+    return renderPdfPages(pdfPath, outDir, 2, ctx);
+  }
+  let kit;
+  try {
+    kit = await loadLegacyLibreOfficeKit();
+  } catch (error) {
+    throw new LearnError("AI_RENDER_UNAVAILABLE", "\u5F53\u524D\u5BBF\u4E3B\u65E0\u6CD5\u5C06 Word/Excel \u6E32\u67D3\u4E3A\u9875\u9762\uFF0C\u53EF\u6539\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u3002");
+  }
   let converter;
   try {
-    converter = await kit.createConverter({ timeoutMs: 24e4 });
+    converter = await kit.createConverter?.({ timeoutMs: 24e4 });
+    if (!converter?.render) throw new Error("LibreOffice kit \u672A\u63D0\u4F9B\u6E32\u67D3\u5668\u3002");
     await converter.render({ inputPath, outputPath: pdfPath });
   } catch (error) {
-    throw new LearnError("AI_RENDER_FAILED", `Office \u9875\u9762\u6E32\u67D3\u5931\u8D25\uFF1A${String(error?.message ?? error).slice(0, 300)}`);
+    throw new LearnError("AI_RENDER_FAILED", `Office \u9875\u9762\u6E32\u67D3\u5931\u8D25\uFF1A${messageOf(error)}`);
   } finally {
     try {
       await converter?.dispose?.();
@@ -62386,16 +62598,123 @@ async function renderOfficePages(inputPath, outDir) {
     }
   }
   if (!fs2.existsSync(pdfPath)) throw new LearnError("AI_RENDER_FAILED", "Office \u6587\u6863\u672A\u80FD\u8F6C\u6210\u9875\u9762\u3002");
-  return renderPdfPages(pdfPath, outDir, 2);
+  return renderPdfPages(pdfPath, outDir, 2, ctx);
 }
 async function convertImageToPng(inputPath, outPath) {
+  const ext = path2.extname(inputPath).toLowerCase();
+  let image;
   try {
-    await execFileAsync("/usr/bin/sips", ["-s", "format", "png", "-Z", "2400", inputPath, "--out", outPath], { maxBuffer: 2 * 1024 * 1024 });
+    const raw = fs2.readFileSync(inputPath);
+    if (ext === ".heic" || ext === ".heif") {
+      const mod = await importOptional("heic-decode");
+      const decode = mod.default?.default ?? mod.default ?? mod;
+      if (typeof decode !== "function") throw new Error("HEIC \u89E3\u7801\u5668\u4E0D\u53EF\u7528\u3002");
+      image = bytesFromImageData(await decode({ buffer: raw }));
+    } else if (ext === ".bmp") {
+      if (raw.length >= 26 && raw.toString("ascii", 0, 2) === "BM") {
+        assertPixelBudget(raw.readInt32LE(18), raw.readInt32LE(22));
+      }
+      const mod = await importOptional("bmp-js");
+      const decoder = mod.default ?? mod;
+      const decoded = decoder.decode(normalizeBmpForDecoder(raw));
+      image = abgrToRgba(bytesFromImageData(decoded));
+    } else if (ext === ".tif" || ext === ".tiff") {
+      const mod = await importOptional("utif");
+      const UTIF = mod.default ?? mod;
+      const ifds = UTIF.decode(raw);
+      if (!Array.isArray(ifds) || ifds.length === 0) throw new Error("TIFF \u6CA1\u6709\u53EF\u8BFB\u53D6\u7684\u56FE\u50CF\u5E27\u3002");
+      assertPixelBudget(ifds[0]?.width, ifds[0]?.height);
+      UTIF.decodeImage(raw, ifds[0]);
+      const rgba = UTIF.toRGBA8(ifds[0]);
+      image = bytesFromImageData({ width: ifds[0]?.width, height: ifds[0]?.height, data: rgba });
+    } else {
+      throw new LearnError("AI_RENDER_UNAVAILABLE", `\u5F53\u524D\u5BBF\u4E3B\u4E0D\u652F\u6301\u5C06 ${ext || "\u8BE5\u683C\u5F0F"} \u56FE\u7247\u8F6C\u6362\u4E3A PNG\u3002`);
+    }
   } catch (error) {
-    throw new LearnError("AI_RENDER_FAILED", `\u56FE\u7247\u683C\u5F0F\u8F6C\u6362\u5931\u8D25\uFF1A${String(error?.stderr || error?.message || error).slice(0, 300)}`);
+    if (error instanceof LearnError) throw error;
+    throw new LearnError("AI_RENDER_FAILED", `\u56FE\u7247\u683C\u5F0F\u8F6C\u6362\u5931\u8D25\uFF1A${messageOf(error) || "\u5F53\u524D\u5BBF\u4E3B\u7F3A\u5C11\u5BF9\u5E94\u7684\u56FE\u7247\u89E3\u7801\u6A21\u5757"}`);
   }
+  await writePng(outPath, image);
   if (!fs2.existsSync(outPath)) throw new LearnError("AI_RENDER_FAILED", "\u56FE\u7247\u683C\u5F0F\u8F6C\u6362\u5931\u8D25\u3002");
   return outPath;
+}
+async function canImport(specifier) {
+  try {
+    await import(specifier);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function probeWithTimeout(probe, fallback, ms2 = 6e3) {
+  let timer;
+  const attempt = Promise.resolve().then(probe).then((value) => value === void 0 ? fallback : value, () => fallback);
+  try {
+    return await Promise.race([
+      attempt,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(fallback), ms2);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function getImportCapabilities(ctx, platform = process.platform) {
+  const [pdfiumModule, pngModule, heic, bmp, tiff] = await Promise.all([
+    importOptional("@hyzyla/pdfium").catch(() => null),
+    importOptional("pngjs").catch(() => null),
+    canImport("heic-decode"),
+    canImport("bmp-js"),
+    canImport("utif")
+  ]);
+  const pdfLib = pdfiumModule?.PDFiumLibrary ?? pdfiumModule?.default?.PDFiumLibrary;
+  const pngOk = Boolean(pngModule?.PNG ?? pngModule?.default?.PNG);
+  const pdf = Boolean(pdfLib?.init) && pngOk;
+  let officeKit;
+  try {
+    officeKit = ctx?.get?.("officeKit");
+  } catch {
+    officeKit = void 0;
+  }
+  let officeKitOk = false;
+  if (typeof officeKit?.convert === "function" && typeof officeKit?.discoverRuntime === "function") {
+    officeKitOk = Boolean(await probeWithTimeout(() => officeKit.discoverRuntime(), void 0));
+  }
+  let legacyOffice = false;
+  if (platform === "darwin" && !officeKitOk) {
+    try {
+      const kit = await probeWithTimeout(() => loadLegacyLibreOfficeKit(), void 0);
+      if (typeof kit?.createConverter === "function") {
+        if (typeof kit.discoverRuntime === "function") {
+          legacyOffice = Boolean(await probeWithTimeout(() => kit.discoverRuntime(), void 0));
+        } else {
+          legacyOffice = true;
+        }
+      }
+    } catch {
+      legacyOffice = false;
+    }
+  }
+  const office = officeKitOk || legacyOffice;
+  const engines = {
+    pdf: pdf ? ["pdfium"] : [],
+    office: officeKitOk ? ["dsh-office-kit"] : legacyOffice ? ["libreoffice-kit"] : [],
+    images: [heic ? "heic-decode" : "", bmp ? "bmp-js" : "", tiff ? "utif" : ""].filter(Boolean)
+  };
+  const notes = [];
+  notes.push("PDF \u9875\u9762\u4F7F\u7528\u7EAF WASM \u7684 pdfium \u6E32\u67D3\uFF1B\u6587\u672C\u63D0\u53D6\u662F\u8DE8\u5E73\u53F0\u517C\u5BB9\u964D\u7EA7\uFF0C\u53EF\u80FD\u4E22\u5931\u516C\u5F0F\u3001\u7248\u5F0F\u3001\u56FE\u7247\u6216\u626B\u63CF\u5185\u5BB9\u3002");
+  if (!office) notes.push("\u5F53\u524D\u5BBF\u4E3B\u65E0\u6CD5\u5C06 Word/Excel \u6E32\u67D3\u4E3A\u9875\u9762\uFF0C\u53EF\u6539\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u3002");
+  if (!pdf) notes.push("PDF \u9875\u9762\u6E32\u67D3\u5F15\u64CE\u4E0D\u53EF\u7528\uFF0CPDF \u53EA\u80FD\u5C1D\u8BD5\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u3002");
+  if (!heic || !bmp || !tiff) notes.push("\u90E8\u5206 HEIC/BMP/TIFF \u56FE\u7247\u8F6C\u6362\u5668\u4E0D\u53EF\u7528\uFF0C\u4EC5 PNG/JPG/WebP/GIF \u53EF\u76F4\u4F20\u3002");
+  return {
+    platform,
+    page: { pdf, office, images: true },
+    text: { pdf: true, office: true },
+    imageConvert: { heic, bmp, tiff },
+    engines,
+    notes
+  };
 }
 
 // src/host/ai.ts
@@ -65255,6 +65574,7 @@ ${t5}`).join("\n").replace(/\n{3,}/g, "\n\n").trim();
       }
       return { text, warnings };
     } catch (error) {
+      if (error instanceof LearnError) throw error;
       throw new LearnError("PDF_PARSE_FAILED", `PDF \u89E3\u6790\u5931\u8D25\uFF1A${error?.message ?? "\u672A\u77E5\u9519\u8BEF"}`);
     }
   }
@@ -65437,7 +65757,47 @@ function chunkSourceText(text, targetChars = 2500, overlapChars = 250) {
 }
 
 // src/host/service.ts
-var APP_VERSION = "0.22.0";
+var APP_VERSION = "0.23.0";
+var IMPORT_MIME_EXTENSIONS = {
+  "application/pdf": ".pdf",
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/heic": ".heic",
+  "image/heif": ".heic",
+  "image/bmp": ".bmp",
+  "image/tiff": ".tiff",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "text/csv": ".csv",
+  "application/csv": ".csv",
+  "text/markdown": ".md",
+  "text/x-markdown": ".md",
+  "text/plain": ".txt",
+  "application/json": ".json",
+  "text/json": ".json"
+};
+var IMPORT_KNOWN_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".pdf",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".heic",
+  ".heif",
+  ".bmp",
+  ".tif",
+  ".tiff",
+  ".docx",
+  ".xlsx",
+  ".csv",
+  ".txt",
+  ".md",
+  ".markdown",
+  ".json"
+]);
 var QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric", "short", "calculation", "essay"];
 var OBJECTIVE_QUIZ_TYPES = ["single", "multiple", "true_false", "fill", "numeric"];
 var SUBJECTIVE_QUESTION_TYPES = ["short", "calculation", "essay"];
@@ -65637,6 +65997,7 @@ var LearnService = class {
   store;
   ai;
   dataDir;
+  importRenderer;
   workspaceErrors = /* @__PURE__ */ new Map();
   workspaceErrorStates = /* @__PURE__ */ new Map();
   bridge;
@@ -65650,12 +66011,13 @@ var LearnService = class {
   explanationTasks = /* @__PURE__ */ new Map();
   wrongKnowledgeWorkers = /* @__PURE__ */ new Map();
   sessionOrganizeTasks = /* @__PURE__ */ new Map();
-  constructor(ctx, store, dataDir, bridge) {
+  constructor(ctx, store, dataDir, bridge, renderer) {
     this.ctx = ctx;
     this.store = store;
     this.dataDir = dataDir;
     this.ai = new LearnAI(ctx, store, dataDir);
     this.bridge = bridge;
+    this.importRenderer = { renderPdfPages, renderOfficePages, convertImageToPng, getImportCapabilities, ...renderer ?? {} };
   }
   setBridge(bridge) {
     this.bridge = bridge;
@@ -65973,7 +66335,7 @@ var LearnService = class {
       turn = parsedTurn;
     }
     const rawSessionId = String(input.sessionId ?? "").trim().slice(0, 200);
-    const textHash = createHash2("sha256").update(text).digest("hex").slice(0, 16);
+    const textHash = createHash3("sha256").update(text).digest("hex").slice(0, 16);
     const sessionId = rawSessionId || `manual_${textHash}`;
     const sessionTitle = this.sessionTitleFor(spaceId, sessionId, input.sessionTitle);
     const dedupeKey = rawSessionId && turn !== void 0 ? `space:${spaceId}:session:${rawSessionId}:turn:${turn}` : `space:${spaceId}:text:${sessionId}:${textHash}${turn !== void 0 ? `:turn:${turn}` : ""}`;
@@ -66769,7 +67131,7 @@ var LearnService = class {
       tags: [...new Set(snapshot.tags.map((tag) => String(tag).trim()).filter(Boolean))].sort(),
       reference: snapshot.reference ?? null
     };
-    const cacheKey = createHash2("sha256").update(explanationStableJson({
+    const cacheKey = createHash3("sha256").update(explanationStableJson({
       promptVersion: EXPLANATION_PROMPT_VERSION,
       schemaVersion: EXPLANATION_SCHEMA_VERSION,
       ...normalized
@@ -67410,7 +67772,7 @@ var LearnService = class {
     return { summary, nodes, edges, questions, coverage, warnings };
   }
   importSourceHash(text) {
-    return createHash2("sha256").update(text).digest("hex");
+    return createHash3("sha256").update(text).digest("hex");
   }
   countImportAnswerStates(questions) {
     return {
@@ -67950,7 +68312,14 @@ var LearnService = class {
     let pageFiles = [];
     let originalFile = null;
     const rawExt = path5.extname(sourceName).toLowerCase();
-    const rawMime = String(p.mime || "").toLowerCase();
+    const rawMime = String(p.mime || "").split(";")[0].trim().toLowerCase();
+    const mimeExt = IMPORT_MIME_EXTENSIONS[rawMime] || "";
+    const effectiveExt = IMPORT_KNOWN_EXTENSIONS.has(rawExt) ? rawExt : mimeExt || rawExt;
+    const rawSourceMode = p.sourceMode === void 0 || p.sourceMode === null || p.sourceMode === "" ? "auto" : p.sourceMode;
+    if (rawSourceMode !== "auto" && rawSourceMode !== "page" && rawSourceMode !== "text") {
+      throw new LearnError("BAD_REQUEST", "sourceMode \u5FC5\u987B\u662F auto\u3001page \u6216 text\u3002");
+    }
+    const sourceMode = rawSourceMode;
     if (p.base64) {
       const buffer = Buffer.from(String(p.base64).replace(/^data:[^,]*,/, ""), "base64");
       if (buffer.length > MAX_IMPORT_FILE_BYTES) throw new LearnError("FILE_TOO_LARGE", "\u6587\u4EF6\u8D85\u8FC7 42MB\uFF0C\u8BF7\u62C6\u5206\u540E\u518D\u5BFC\u5165\u3002");
@@ -67958,39 +68327,95 @@ var LearnService = class {
       const uploadDir = path5.join(this.dataDir, "imports", batchId);
       const pagesDir = path5.join(uploadDir, "pages");
       fs8.mkdirSync(uploadDir, { recursive: true });
-      const safeName = path5.basename(sourceName).replace(/[\\/:*?"<>|]/g, "_").slice(0, 160) || "upload";
-      originalFile = path5.join(uploadDir, safeName);
-      fs8.writeFileSync(originalFile, buffer);
-      sourceHash = createHash2("sha256").update(buffer).digest("hex");
-      const pdfLike = rawExt === ".pdf" || rawMime === "application/pdf";
-      const officeLike = [".docx", ".xlsx"].includes(rawExt) || rawMime.includes("wordprocessingml.document") || rawMime.includes("spreadsheetml.sheet");
-      const imageExts = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".bmp", ".tif", ".tiff"];
-      const imageLike = rawMime.startsWith("image/") || imageExts.includes(rawExt);
-      const textLikeExts = [".csv", ".txt", ".md", ".markdown", ".json"];
-      if (pdfLike) {
-        pageMode = true;
-        pageFiles = await renderPdfPages(originalFile, pagesDir, 2);
-      } else if (officeLike) {
-        pageMode = true;
-        pageFiles = await renderOfficePages(originalFile, pagesDir);
-      } else if (imageLike) {
-        pageMode = true;
-        const imageMimeByExt = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
-        const directMime = imageMimeByExt[rawExt] || (["image/png", "image/jpeg", "image/webp", "image/gif"].includes(rawMime) ? rawMime : "");
-        if (directMime) pageFiles = [originalFile];
-        else {
-          const converted = path5.join(pagesDir, "page-0001.png");
-          pageFiles = [await convertImageToPng(originalFile, converted)];
+      try {
+        const baseName = path5.basename(sourceName).replace(/[\\/:*?"<>|]/g, "_") || "upload";
+        let safeName = baseName.slice(0, 160);
+        if (!IMPORT_KNOWN_EXTENSIONS.has(rawExt) && mimeExt) {
+          const stem = rawExt ? baseName.slice(0, -rawExt.length) || "upload" : baseName;
+          safeName = `${stem.slice(0, Math.max(1, 160 - mimeExt.length))}${mimeExt}`;
         }
-      } else if (textLikeExts.includes(rawExt) || rawMime.startsWith("text/")) {
-        sourceText = buffer.toString("utf8");
-        if (!sourceText.trim()) throw new LearnError("EMPTY_TEXT", "\u6CA1\u6709\u53EF\u89E3\u6790\u7684\u6587\u672C\u5185\u5BB9\u3002");
-        sourceHash = this.importSourceHash(sourceText);
-      } else {
-        throw new LearnError("UNSUPPORTED_FILE", "\u6682\u4E0D\u652F\u6301\u8FD9\u79CD\u6587\u4EF6\u3002\u652F\u6301 PDF\u3001\u56FE\u7247\u3001DOCX\u3001XLSX\u3001CSV\u3001Markdown\u3001TXT\u3001JSON\u3002");
+        originalFile = path5.join(uploadDir, safeName);
+        fs8.writeFileSync(originalFile, buffer);
+        sourceHash = createHash3("sha256").update(buffer).digest("hex");
+        const pdfLike = effectiveExt === ".pdf" || rawMime === "application/pdf";
+        const officeLike = [".docx", ".xlsx"].includes(effectiveExt) || rawMime.includes("wordprocessingml.document") || rawMime.includes("spreadsheetml.sheet");
+        const imageExts = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".tif", ".tiff"];
+        const imageLike = rawMime.startsWith("image/") || imageExts.includes(effectiveExt);
+        const textLikeExts = [".csv", ".txt", ".md", ".markdown", ".json"];
+        const extractTextFile = async (pageError) => {
+          const pageDetail = pageError ? importErrorMessage(pageError).replace(/[。.\s]+$/, "") : "";
+          try {
+            const extracted = await textFromBuffer(safeName, rawMime, buffer);
+            const text = String(extracted.text ?? "");
+            const meaningful = text.replace(/第\s*\d+\s*页/g, "").trim();
+            if (!meaningful) throw new LearnError("EMPTY_TEXT", "\u672A\u4ECE\u6587\u4EF6\u4E2D\u63D0\u53D6\u5230\u53EF\u7528\u6587\u5B57\uFF0C\u53EF\u80FD\u662F\u626B\u63CF\u4EF6\u3001\u56FE\u7247\u6216\u7279\u6B8A\u7248\u5F0F\u3002");
+            sourceText = text;
+            const modeWarning = pageDetail ? `\u9875\u9762\u6E32\u67D3\u4E0D\u53EF\u7528\uFF08${pageDetail}\uFF09\uFF0C\u5DF2\u6539\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\uFF1A\u516C\u5F0F\u3001\u7248\u5F0F\u3001\u56FE\u7247\u3001\u8868\u683C\u548C\u626B\u63CF\u5185\u5BB9\u53EF\u80FD\u65E0\u6CD5\u8FD8\u539F\u3002` : "\u5DF2\u4F7F\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\uFF1A\u516C\u5F0F\u3001\u7248\u5F0F\u3001\u56FE\u7247\u3001\u8868\u683C\u548C\u626B\u63CF\u5185\u5BB9\u53EF\u80FD\u65E0\u6CD5\u8FD8\u539F\u3002";
+            warnings = [...warnings, ...extracted.warnings, modeWarning];
+            pageMode = false;
+            pageFiles = [];
+          } catch (error) {
+            if (error instanceof LearnError && error.code === "PDF_TOO_LONG") throw error;
+            if (sourceMode === "text") {
+              if (error instanceof LearnError && error.code === "EMPTY_TEXT") throw error;
+              const passthrough = error instanceof LearnError && ["PDF_PARSE_FAILED", "DOCX_PARSE_FAILED", "XLSX_PARSE_FAILED", "PDF_TOO_LONG"].includes(error.code);
+              throw new LearnError(passthrough ? error.code : "IMPORT_TEXT_FALLBACK_FAILED", `\u6587\u672C\u63D0\u53D6\u5931\u8D25\uFF1A${importErrorMessage(error)}`);
+            }
+            const pageMessage = pageDetail ? `\u9875\u9762\u6E32\u67D3\u4E0D\u53EF\u7528\uFF08${pageDetail}\uFF09\uFF1B` : "";
+            if (error instanceof LearnError && error.code === "EMPTY_TEXT") {
+              throw new LearnError("EMPTY_TEXT", `${pageMessage}\u6587\u672C\u63D0\u53D6\u4E5F\u672A\u83B7\u5F97\u53EF\u7528\u6587\u5B57\uFF0C\u53EF\u80FD\u662F\u626B\u63CF\u4EF6\u6216\u683C\u5F0F\u4E0D\u652F\u6301\u3002`);
+            }
+            throw new LearnError("IMPORT_TEXT_FALLBACK_FAILED", `${pageMessage}\u6587\u672C\u63D0\u53D6\u4E5F\u5931\u8D25\uFF1A${importErrorMessage(error)}`);
+          }
+        };
+        if (pdfLike || officeLike) {
+          const kind = pdfLike ? "PDF" : "Word/Excel";
+          if (sourceMode === "text") {
+            await extractTextFile();
+          } else {
+            try {
+              pageFiles = pdfLike ? await this.importRenderer.renderPdfPages(originalFile, pagesDir, 2, this.ctx) : await this.importRenderer.renderOfficePages(originalFile, pagesDir, this.ctx);
+              pageMode = true;
+            } catch (error) {
+              if (error instanceof LearnError && error.code === "PDF_TOO_LONG") throw error;
+              if (sourceMode === "page") {
+                if (error instanceof LearnError && error.code === "AI_RENDER_FAILED") throw error;
+                const code = error instanceof LearnError ? error.code : "AI_RENDER_FAILED";
+                const detail = importErrorMessage(error).replace(/[。.\s]+$/, "");
+                const hint = code === "AI_RENDER_UNAVAILABLE" || !(error instanceof LearnError) ? "\u3002\u8BF7\u6539\u7528\u201C\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\u201D" : "";
+                throw new LearnError(code, `\u5F53\u524D\u5BBF\u4E3B\u65E0\u6CD5\u5C06 ${kind} \u6E32\u67D3\u4E3A\u9875\u9762\uFF1A${detail}${hint}\u3002`);
+              }
+              await extractTextFile(error);
+            }
+          }
+        } else if (imageLike) {
+          if (sourceMode === "text") {
+            throw new LearnError("IMAGE_IMPORT_UNSUPPORTED", "\u56FE\u7247\u6587\u4EF6\u6CA1\u6709\u53EF\u63D0\u53D6\u6587\u672C\uFF0C\u4E0D\u80FD\u4F7F\u7528\u6587\u672C\u63D0\u53D6\u6A21\u5F0F\uFF1B\u8BF7\u6539\u7528\u9875\u9762\u6A21\u5F0F\u6216\u5BFC\u5165 PDF/Word/\u6587\u672C\u3002");
+          }
+          pageMode = true;
+          const imageMimeByExt = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
+          const directMime = imageMimeByExt[effectiveExt] || "";
+          if (directMime) pageFiles = [originalFile];
+          else {
+            const converted = path5.join(pagesDir, "page-0001.png");
+            pageFiles = [await this.importRenderer.convertImageToPng(originalFile, converted)];
+          }
+        } else if (textLikeExts.includes(effectiveExt) || rawMime.startsWith("text/")) {
+          sourceText = buffer.toString("utf8");
+          if (!sourceText.trim()) throw new LearnError("EMPTY_TEXT", "\u6CA1\u6709\u53EF\u89E3\u6790\u7684\u6587\u672C\u5185\u5BB9\u3002");
+          sourceHash = this.importSourceHash(sourceText);
+        } else {
+          throw new LearnError("UNSUPPORTED_FILE", "\u6682\u4E0D\u652F\u6301\u8FD9\u79CD\u6587\u4EF6\u3002\u652F\u6301 PDF\u3001\u56FE\u7247\u3001DOCX\u3001XLSX\u3001CSV\u3001Markdown\u3001TXT\u3001JSON\u3002");
+        }
+      } catch (error) {
+        try {
+          fs8.rmSync(uploadDir, { recursive: true, force: true });
+        } catch {
+        }
+        throw error;
       }
     } else {
-      const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: p.mime });
+      const src = await resolveInputText({ text: p.text, url: p.url, fileName: p.fileName, mime: rawMime });
       sourceName = src.name;
       sourceKind = src.kind;
       sourceText = src.text;
@@ -68008,14 +68433,14 @@ var LearnService = class {
       const windowSize = 1;
       for (let i3 = 0; i3 < pageFiles.length; i3 += windowSize) {
         const attachments = pageFiles.slice(i3, i3 + windowSize);
-        const hashes = attachments.map((f2) => createHash2("sha1").update(fs8.readFileSync(f2)).digest("hex"));
+        const hashes = attachments.map((f2) => createHash3("sha1").update(fs8.readFileSync(f2)).digest("hex"));
         chunks.push({
           index: chunks.length,
           start: 0,
           end: 0,
           kind: "pages",
           attachments,
-          textHash: createHash2("sha1").update(`import-pages-v2
+          textHash: createHash3("sha1").update(`import-pages-v2
 ${hashes.join("\n")}`).digest("hex")
         });
       }
@@ -68024,7 +68449,7 @@ ${hashes.join("\n")}`).digest("hex")
       chunks = chunkSourceText(sourceText).map((c2) => ({
         ...c2,
         kind: "text",
-        textHash: createHash2("sha1").update("import-text-v2\n" + c2.text).digest("hex")
+        textHash: createHash3("sha1").update("import-text-v2\n" + c2.text).digest("hex")
       }));
     }
     const docPlan = {
@@ -68968,7 +69393,7 @@ ${q2.subject ?? ""}`);
     const nodes = this.store.listNodes(spaceId, tag, false).map((n2) => [n2.id, n2.updatedAt, n2.tags]);
     const listed = this.store.listQuestions(spaceId, { limit: 8 }, tag);
     const questions = listed.items.map((q2) => [q2.id, q2.updatedAt, q2.version]);
-    return createHash2("sha1").update(JSON.stringify({ docs, nodes, questions, total: listed.total })).digest("hex");
+    return createHash3("sha1").update(JSON.stringify({ docs, nodes, questions, total: listed.total })).digest("hex");
   }
   handoutHasSourceCitation(markdown) {
     return /\[来源\s*[：:]\s*[^\]]+\]/.test(markdown) || /(?:^|\r?\n)[ \t]{0,3}#{1,6}[ \t]*参考来源[ \t]*(?:\r?\n|$)/.test(markdown) || /(?:^|\r?\n)[ \t]*参考来源[ \t]*[：:]/.test(markdown);
@@ -70356,6 +70781,10 @@ ${lines.join("\n")}
         const spaceId = this.getSpaceId(p);
         const page = this.store.listImportBatchesPage(spaceId, { limit: p.limit, cursor: p.cursor });
         return { ...page, items: page.items.map((job) => this.importJobView(spaceId, job)) };
+      }
+      case "imports.capabilities": {
+        this.getSpaceId(p);
+        return this.importRenderer.getImportCapabilities(this.ctx);
       }
       case "imports.start":
         return this.startImportJob(this.getSpaceId(p), p);

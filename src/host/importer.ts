@@ -116,6 +116,7 @@ export async function textFromBuffer(name: string, mime: string, buffer: Buffer)
       }
       return { text, warnings }
     } catch (error: any) {
+      if (error instanceof LearnError) throw error
       throw new LearnError('PDF_PARSE_FAILED', `PDF 解析失败：${error?.message ?? '未知错误'}`)
     }
   }

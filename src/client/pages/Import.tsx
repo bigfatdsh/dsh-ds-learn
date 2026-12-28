@@ -1,8 +1,9 @@
 import React from 'react'
 import { MAX_IMPORT_FILE_BYTES } from '../../shared/types.ts'
 import type {
-  AiBudgetInfo, ExplanationTarget, ImportBatch, ImportCommitResult, ImportDeleteImpact, ImportJobState, ImportPreview,
+  AiBudgetInfo, ExplanationTarget, ImportBatch, ImportCapabilities, ImportCommitResult, ImportDeleteImpact, ImportJobState, ImportPreview,
   ImportProposalEdge, ImportProposalNode, ImportProposalQuestion,
+  ImportSourceMode,
 } from '../../shared/types.ts'
 import { api } from '../api.ts'
 import { useDsl } from '../app.tsx'
@@ -25,6 +26,8 @@ import {
   MAX_EMPTY_IMPORT_PAGES, mergeImportBatches, mergeImportPage, nextBatchMutationVersion,
   orderedChunkFailures, partialCoverageSummary, previewCoverageInfo, shouldContinueImportPaging,
   statusMeta, upsertImportBatch,
+  bytesToBase64, importAcceptValue, importCapabilityView, importFailureAdvice, importFileHint, normalizeImportMime,
+  importSourceModeForFile, validateImportFileFormat,
 } from './import-state.ts'
 
 type ImportTab = 'file' | 'text' | 'link'
@@ -37,9 +40,6 @@ interface PreviewSelection {
 }
 
 const MAX_FILE_BYTES = MAX_IMPORT_FILE_BYTES
-const FILE_EXTENSIONS = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'heic', 'docx', 'xlsx', 'csv', 'md', 'markdown', 'txt', 'json']
-const FILE_ACCEPT = FILE_EXTENSIONS.map(ext => `.${ext}`).join(',')
-const FILE_HINT = FILE_EXTENSIONS.map(ext => `.${ext}`).join('、')
 
 const TEXT_PLACEHOLDER = [
   '1. 题干……',
@@ -91,7 +91,7 @@ function errorText(error: unknown, fallback: string): string {
 function importControlErrorText(error: unknown, fallback: string): string {
   const code = (error as { code?: unknown } | null | undefined)?.code
   if (code === 'IMPORT_BUSY') return '上一轮任务仍在收尾，请稍后重试；已刷新任务状态。'
-  return errorText(error, fallback)
+  return importFailureAdvice(error, fallback).message
 }
 
 function formatBytes(bytes: number): string {
@@ -112,13 +112,9 @@ function formatDateTime(iso?: string): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`
 }
 
-function validateFile(file: File): string | null {
-  const lower = file.name.toLowerCase()
-  const dot = lower.lastIndexOf('.')
-  const ext = dot >= 0 ? lower.slice(dot + 1) : ''
-  if (!ext || !FILE_EXTENSIONS.includes(ext)) {
-    return `不支持这种文件格式。请选择 ${FILE_HINT} 文件。`
-  }
+function validateFile(file: File, capabilities?: ImportCapabilities | null): string | null {
+  const formatProblem = validateImportFileFormat(file, capabilities)
+  if (formatProblem) return formatProblem
   if (file.size > MAX_FILE_BYTES) {
     return `文件大小 ${formatBytes(file.size)}，超过 42 MB 上限，请拆分后再导入。`
   }
@@ -126,18 +122,52 @@ function validateFile(file: File): string | null {
   return null
 }
 
-function readFileAsBase64(file: File): Promise<string> {
+const FILE_READ_TIMEOUT_MS = 90_000
+
+function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onerror = () => reject(new Error('读取本地文件失败，请重试。'))
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : ''
-      const comma = result.indexOf(',')
-      if (comma < 0) reject(new Error('读取本地文件失败，请重试。'))
-      else resolve(result.slice(comma + 1))
+    let settled = false
+    let reader: FileReader | undefined
+    const done = (fn: (value: ArrayBuffer) => void, value: ArrayBuffer): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn(value)
     }
-    reader.readAsDataURL(file)
+    const fail = (message: string): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(new Error(message))
+    }
+    const timer = setTimeout(() => {
+      fail('读取本地文件超时，请重试或换一个更小的文件。')
+      try { reader?.abort() } catch { /* ignore */ }
+    }, FILE_READ_TIMEOUT_MS)
+    if (typeof file.arrayBuffer === 'function') {
+      file.arrayBuffer().then(
+        buffer => done(resolve, buffer),
+        () => fail('读取本地文件失败，请重试。'),
+      )
+      return
+    }
+    try { reader = new FileReader() } catch { fail('当前环境无法读取本地文件，请更换浏览器或宿主。'); return }
+    reader.onerror = () => fail('读取本地文件失败，请重试。')
+    reader.onabort = () => fail('读取本地文件中止，请重试。')
+    reader.onload = () => {
+      if (reader?.result instanceof ArrayBuffer) done(resolve, reader.result)
+      else fail('读取本地文件失败，请重试。')
+    }
+    try { reader.readAsArrayBuffer(file) } catch { fail('读取本地文件失败，请重试。') }
   })
+}
+
+async function readFileAsBase64(file: File): Promise<string> {
+  try {
+    return bytesToBase64(new Uint8Array(await readFileAsArrayBuffer(file)))
+  } catch (error) {
+    throw error instanceof Error ? error : new Error('读取本地文件失败，请重试。')
+  }
 }
 
 function sourceKindMeta(kind: string): { label: string; icon: IconName } {
@@ -251,6 +281,8 @@ function PreviewBody({ preview, selection, onChange, batch, onExplainQuestion, e
   const blockedOrFailed = effectiveStatus === 'failed' || effectiveStatus === 'blocked'
   const noAnalyzedChunks = coverage.known && coverage.analyzed === 0
   const nodeTitles = new Map<string, string>(preview.nodes.map(node => [node.key, node.title || node.key] as [string, string]))
+  // Text fallback imports may only provide the transcript; keep the excerpt visible either way.
+  const previewExcerpt = preview.textPreview || (preview.transcript ?? '').slice(0, 1800)
 
   const withGroup = (group: keyof PreviewSelection, value: Set<string>): PreviewSelection => {
     if (group === 'questions') return { ...selection, questions: value }
@@ -339,10 +371,10 @@ function PreviewBody({ preview, selection, onChange, batch, onExplainQuestion, e
         </InlineNotice>
       ) : null}
 
-      {preview.textPreview ? (
+      {previewExcerpt ? (
         <details className="dsl-import-origin">
-          <summary>查看原文片段<span className="dsl-import-origin-meta">前 {preview.textPreview.length} 个字符</span></summary>
-          <pre className="dsl-import-origin-pre">{preview.textPreview}</pre>
+          <summary>查看原文片段<span className="dsl-import-origin-meta">前 {previewExcerpt.length} 个字符</span></summary>
+          <pre className="dsl-import-origin-pre">{previewExcerpt}</pre>
         </details>
       ) : null}
 
@@ -885,6 +917,11 @@ export function ImportPage() {
   const [busy, setBusy] = React.useState<ImportTab | null>(null)
   const [busyLabel, setBusyLabel] = React.useState('')
   const [jobState, setJobState] = React.useState<ImportJobState | null>(null)
+  const [capabilities, setCapabilities] = React.useState<ImportCapabilities | null>(null)
+  const [capabilitiesLoading, setCapabilitiesLoading] = React.useState(true)
+  const [capabilitiesError, setCapabilitiesError] = React.useState<string | null>(null)
+  const [sourceMode, setSourceMode] = React.useState<ImportSourceMode>('auto')
+  const [modeSuggestion, setModeSuggestion] = React.useState<ImportSourceMode | null>(null)
 
   const [preview, setPreview] = React.useState<ImportPreview | null>(null)
   const [previewBatch, setPreviewBatch] = React.useState<ImportBatch | null>(null)
@@ -947,6 +984,7 @@ export function ImportPage() {
   const resultRef = React.useRef<HTMLDivElement>(null)
   const spaceIdRef = React.useRef(activeSpace.id)
   const previewSeqRef = React.useRef(0)
+  const capabilitiesSeqRef = React.useRef(0)
   const listSeqRef = React.useRef(0)
   const moreSeqRef = React.useRef(0)
   const budgetSeqRef = React.useRef(0)
@@ -1056,6 +1094,56 @@ export function ImportPage() {
       if (seq === budgetSeqRef.current) setBudgetLoading(false)
     }
   }, [])
+
+  const loadCapabilities = React.useCallback(async () => {
+    const requestSpaceId = spaceIdRef.current
+    const seq = ++capabilitiesSeqRef.current
+    setCapabilitiesLoading(true)
+    setCapabilitiesError(null)
+    try {
+      const next = await api.importCapabilities(requestSpaceId)
+      if (seq !== capabilitiesSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      setCapabilities(next)
+      setCapabilitiesError(null)
+    } catch (error) {
+      if (seq !== capabilitiesSeqRef.current || spaceIdRef.current !== requestSpaceId) return
+      setCapabilities(null)
+      setCapabilitiesError(errorText(error, '读取当前设备的解析能力失败，请重试。'))
+      setSourceMode('auto')
+      setModeSuggestion(null)
+    } finally {
+      if (seq === capabilitiesSeqRef.current && spaceIdRef.current === requestSpaceId) setCapabilitiesLoading(false)
+    }
+  }, [])
+
+  // Capability preflight: reset on space change, ignore stale responses, and never block the
+  // import flow — without an answer the UI stays on `auto` and lets the backend decide.
+  React.useEffect(() => {
+    capabilitiesSeqRef.current += 1
+    setCapabilities(null)
+    setCapabilitiesError(null)
+    setCapabilitiesLoading(true)
+    setSourceMode('auto')
+    setModeSuggestion(null)
+    void loadCapabilities()
+    return () => { capabilitiesSeqRef.current += 1 }
+  }, [activeSpace.id, loadCapabilities])
+
+  // If capabilities arrive after a file was picked (e.g. an unsupported HEIC), drop it and
+  // explain why instead of letting the picker look valid until submission.
+  React.useEffect(() => {
+    if (!capabilities || !file) return
+    const problem = validateFile(file, capabilities)
+    if (!problem) return
+    setFile(null)
+    setEntryError(problem)
+  }, [capabilities, file])
+
+  React.useEffect(() => {
+    if (!capabilities) return
+    if (importCapabilityView(capabilities).textModeAvailable) return
+    setSourceMode(previous => (previous === 'text' ? 'auto' : previous))
+  }, [capabilities])
 
   const batchVersion = (batchId: string): number => batchMutationVersionRef.current.get(batchId) ?? 0
 
@@ -1313,6 +1401,7 @@ export function ImportPage() {
     setAllowPartialImport(false)
     setGenerateAiSimilar(true)
     setCommitError(null)
+    setModeSuggestion(null)
     setPreviewOpen(true)
   }
 
@@ -1481,7 +1570,7 @@ export function ImportPage() {
   const acceptPickedFile = (picked: File, count: number) => {
     setEntryError(null)
     setEntryNotice(null)
-    const problem = validateFile(picked)
+    const problem = validateFile(picked, capabilities)
     if (problem) {
       setFile(null)
       setEntryError(problem)
@@ -1596,13 +1685,19 @@ export function ImportPage() {
       setEntryError('请先选择要导入的文件。')
       return
     }
-    const problem = validateFile(file)
+    const problem = validateFile(file, capabilities)
     if (problem) {
       setEntryError(problem)
       setEntryNotice(null)
       return
     }
+    if (capabilitiesLoading) {
+      setEntryError('正在检测当前设备的解析能力，请稍候再试。')
+      setEntryNotice(null)
+      return
+    }
     const current = file
+    const effectiveSourceMode = importSourceModeForFile(sourceMode, current.name, current.type, capabilities)
     const seq = ++previewSeqRef.current
     const requestSpaceId = spaceIdRef.current
     setEntryError(null)
@@ -1624,7 +1719,12 @@ export function ImportPage() {
     if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
     setBusyLabel('正在解析文档…')
     try {
-      const started = await api.startImport(requestSpaceId, { fileName: current.name, mime: current.type || '', base64 })
+      const started = await api.startImport(requestSpaceId, {
+        fileName: current.name,
+        mime: normalizeImportMime(current.type),
+        base64,
+        sourceMode: effectiveSourceMode,
+      })
       if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
       const finished = await waitForImportJob(requestSpaceId, started, seq)
       if (!finished) return
@@ -1640,7 +1740,9 @@ export function ImportPage() {
     } catch (error) {
       if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
         setLastResult(null)
-        setEntryError(errorText(error, '文档解析失败，请重试。'))
+        const advice = importFailureAdvice(error, '文档解析失败，请重试。', { sourceMode: effectiveSourceMode, capabilities })
+        setEntryError(advice.message)
+        if (advice.suggestedMode) setModeSuggestion(advice.suggestedMode)
       }
     } finally {
       if (seq === previewSeqRef.current) {
@@ -1684,7 +1786,7 @@ export function ImportPage() {
     } catch (error) {
       if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
         setLastResult(null)
-        setEntryError(errorText(error, kind === 'link' ? '分享链接分析失败，请重试或改用粘贴正文。' : '解析失败，请重试。'))
+        setEntryError(importFailureAdvice(error, kind === 'link' ? '分享链接分析失败，请重试或改用粘贴正文。' : '解析失败，请重试。').message)
       }
     } finally {
       if (seq === previewSeqRef.current) {
@@ -2140,6 +2242,11 @@ export function ImportPage() {
       previewBlocked: previewOpen || openingPreviewIds.size > 0,
     })
     : null
+  const capabilityView = importCapabilityView(capabilities)
+  // Computed per render: HEIC drops out of both the picker and the hint when unsupported.
+  const FILE_ACCEPT = importAcceptValue(capabilities)
+  const FILE_HINT = importFileHint(capabilities)
+  const showSourceModeControl = capabilityView.showModeControl || modeSuggestion !== null
 
   return (
     <>
@@ -2148,7 +2255,7 @@ export function ImportPage() {
         <PageHeader
           eyebrow="IMPORT"
           title="导入中心"
-          description="支持文字版/扫描版 PDF、图片、Word、Excel、CSV、Markdown、TXT、粘贴文本与 DeepSeek 分享链接。PDF/图片/Office 直接渲染成页面图片交给视觉 AI 阅读与识别（不做本地文本抽取）；先预览、再入库，导入后仍可撤销；资料只进入当前学习区。"
+          description="支持文字版/扫描版 PDF、图片、Word、Excel、CSV、Markdown、TXT、粘贴文本与 DeepSeek 分享链接。导入时优先把 PDF/图片/Office 渲染成页面图片交给视觉 AI；当前宿主不支持页面渲染时，PDF/Word/Excel 会自动改用文本提取（公式、图片、版式可能丢失），也可在文件导入区手动选择导入方式。先预览、再入库，导入后仍可撤销；资料只进入当前学习区。"
           actions={(
             <IconButton
               icon="refresh"
@@ -2305,6 +2412,91 @@ export function ImportPage() {
             <Card className="dsl-import-panel" role="tabpanel" id="dsl-import-panel" aria-labelledby={`dsl-import-tab-${tab}`}>
               {tab === 'file' ? (
                 <>
+                  <div className="dsl-import-capability" aria-live="polite">
+                    {capabilitiesLoading ? (
+                      <div className="dsl-import-capability-loading" role="status">
+                        <span className="dsl-spinner" aria-hidden="true" />
+                        <span>正在检测当前宿主的文件解析能力…</span>
+                      </div>
+                    ) : capabilitiesError ? (
+                      <InlineNotice
+                        tone="warn"
+                        icon="alert"
+                        action={(
+                          <Button variant="secondary" size="sm" icon="refresh" onClick={() => void loadCapabilities()}>
+                            重试检测
+                          </Button>
+                        )}
+                      >
+                        <span>无法读取当前宿主的解析能力：{capabilitiesError}</span>
+                        <span className="dsl-import-capability-fallback">文件导入将按「自动（优先页面渲染）」处理，页面渲染不可用时会尝试文本提取降级。</span>
+                      </InlineNotice>
+                    ) : capabilityView.warning ? (
+                      <InlineNotice tone="warn" icon="alert">
+                        <div className="dsl-import-capability-warn">
+                          <strong>当前宿主的部分解析能力受限：</strong>
+                          <ul className="dsl-import-capability-list">
+                            {capabilityView.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+                          </ul>
+                        </div>
+                      </InlineNotice>
+                    ) : capabilityView.summary ? (
+                      <p className="dsl-import-capability-ok">
+                        <Icon name="check" size={14} aria-hidden="true" />
+                        <span>{capabilityView.summary}</span>
+                      </p>
+                    ) : null}
+                  </div>
+                  {showSourceModeControl ? (
+                    <div className="dsl-import-mode" role="radiogroup" aria-labelledby="dsl-import-mode-title">
+                      <div className="dsl-import-mode-head">
+                        <span id="dsl-import-mode-title" className="dsl-import-mode-title">导入方式</span>
+                        <span className="dsl-import-mode-scope">仅作用于 PDF / Word / Excel：图片始终页面识别，纯文本按原文导入。</span>
+                      </div>
+                      <div className="dsl-import-mode-options">
+                        <label className={cx('dsl-import-mode-option', sourceMode === 'auto' && 'is-active', busy !== null && 'is-disabled')}>
+                          <input
+                            type="radio"
+                            name="dsl-import-source-mode"
+                            value="auto"
+                            checked={sourceMode === 'auto'}
+                            disabled={busy !== null}
+                            onChange={() => setSourceMode('auto')}
+                          />
+                          <span className="dsl-import-mode-body">
+                            <span className="dsl-import-mode-option-title">自动（优先页面渲染）</span>
+                            <span className="dsl-import-mode-option-hint">优先页面视觉识别；当前宿主不支持时由后台尝试文本提取。</span>
+                          </span>
+                        </label>
+                        <label className={cx(
+                          'dsl-import-mode-option',
+                          sourceMode === 'text' && 'is-active',
+                          (busy !== null || !capabilityView.textModeAvailable) && 'is-disabled',
+                        )}>
+                          <input
+                            type="radio"
+                            name="dsl-import-source-mode"
+                            value="text"
+                            checked={sourceMode === 'text'}
+                            disabled={busy !== null || !capabilityView.textModeAvailable}
+                            onChange={() => setSourceMode('text')}
+                          />
+                          <span className="dsl-import-mode-body">
+                            <span className="dsl-import-mode-option-title">文本提取（兼容）</span>
+                            <span className="dsl-import-mode-option-hint">直接抽取文字，可能丢失公式、图片、扫描内容与版式。</span>
+                            {!capabilityView.textModeAvailable ? (
+                              <span className="dsl-import-mode-option-hint is-warning">当前宿主不支持文本提取，暂不可选。</span>
+                            ) : null}
+                          </span>
+                        </label>
+                      </div>
+                      {sourceMode === 'text' ? (
+                        <p className="dsl-import-mode-warning" role="note">
+                          当前使用文本提取：只对当前宿主支持文本提取的 PDF / Word / Excel 生效；图片与纯文本仍按自动模式处理，扫描件可能提取不到文字。
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
                   <div
                     ref={dropzoneRef}
                     className={cx('dsl-import-dropzone', dragOver && 'is-dragover', busy === 'file' && 'is-busy')}

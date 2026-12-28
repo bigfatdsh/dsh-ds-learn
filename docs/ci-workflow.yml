@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      # @deepseek-ai/* packages are supplied by the DSH host at runtime. Installing the
+      # optional peers here would shadow that runtime and change host-plugin typings.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --config.auto-install-peers=false
+
+      - name: Type-check
+        run: pnpm exec tsc --noEmit
+
+      - name: Run tests
+        run: pnpm test
+        env:
+          CI: '1'
+
+      - name: Build
+        run: node scripts/build.mjs
+
+      - name: Static checks
+        run: node scripts/check.mjs

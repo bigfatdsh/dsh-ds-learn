@@ -1,6 +1,6 @@
 import type {
   AiBudgetInfo, ImportBatch, ImportBatchStatus, ImportChunkFailure, ImportDeleteImpact, ImportDeleteResult,
-  ImportEnrichment, ImportEnrichmentState, ImportPreview, ImportSourceRepairResult,
+  ImportCapabilities, ImportEnrichment, ImportEnrichmentState, ImportPreview, ImportSourceMode, ImportSourceRepairResult,
 } from '../../shared/types.ts'
 
 export type StatusTone = 'neutral' | 'info' | 'warning' | 'error' | 'success' | 'ai'
@@ -811,4 +811,343 @@ export function enrichmentTrigger(
     }
   }
   return { visible: true, allowed: true, label, confirmLabel, reason: '' }
+}
+
+// ── Cross-platform import helpers (v0.23) ───────────────────────────────────
+// Pure helpers shared by Import Center and node:test: file acceptance (extensions + MIME),
+// format capability checks, sourceMode routing, chunked base64 and failure guidance.
+
+export type ImportFileCategory = 'pdf' | 'office' | 'image' | 'text' | 'other'
+
+interface ImportFormatSpec {
+  extensions: string[]
+  mimes: string[]
+  category: ImportFileCategory
+  /** Decoded through the host's HEIC/HEIF converter instead of being sent as-is. */
+  heic?: boolean
+}
+
+// Keep the original order: the accepted extension list is derived from this table.
+const IMPORT_FORMAT_SPECS: ImportFormatSpec[] = [
+  { extensions: ['pdf'], mimes: ['application/pdf'], category: 'pdf' },
+  { extensions: ['png'], mimes: ['image/png'], category: 'image' },
+  { extensions: ['jpg', 'jpeg'], mimes: ['image/jpeg'], category: 'image' },
+  { extensions: ['webp'], mimes: ['image/webp'], category: 'image' },
+  { extensions: ['gif'], mimes: ['image/gif'], category: 'image' },
+  { extensions: ['heic'], mimes: ['image/heic', 'image/heif'], category: 'image', heic: true },
+  { extensions: ['docx'], mimes: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'], category: 'office' },
+  { extensions: ['xlsx'], mimes: ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'], category: 'office' },
+  { extensions: ['csv'], mimes: ['text/csv', 'application/csv'], category: 'text' },
+  { extensions: ['md', 'markdown'], mimes: ['text/markdown', 'text/x-markdown'], category: 'text' },
+  { extensions: ['txt'], mimes: ['text/plain'], category: 'text' },
+  { extensions: ['json'], mimes: ['application/json', 'text/json'], category: 'text' },
+]
+
+export const IMPORT_FILE_EXTENSIONS: string[] = IMPORT_FORMAT_SPECS.flatMap(spec => spec.extensions)
+export const IMPORT_HEIC_UNSUPPORTED_MESSAGE = '当前宿主无法转换 HEIC，请转为 JPG/PNG 后导入'
+const IMPORT_PDF_UNAVAILABLE_MESSAGE = '当前宿主无法解析 PDF（页面渲染与文本提取均不可用），请改用图片或粘贴文本导入。'
+const IMPORT_OFFICE_UNAVAILABLE_MESSAGE = '当前宿主无法解析 Word/Excel（页面渲染与文本提取均不可用），请粘贴文本，或另存为 PDF/图片后导入。'
+const IMPORT_IMAGE_UNAVAILABLE_MESSAGE = '当前宿主无法识别图片，请改用粘贴文本导入。'
+
+function importHeicConvertAvailable(capabilities?: ImportCapabilities | null): boolean {
+  return capabilities?.imageConvert?.heic !== false
+}
+
+export function normalizeImportMime(mime?: string | null): string {
+  return String(mime ?? '').split(';')[0]!.trim().toLowerCase()
+}
+
+function normalizeImportExtension(fileName?: string | null): string {
+  const base = String(fileName ?? '').trim().toLowerCase().replace(/^.*[\\/]/, '')
+  const dot = base.lastIndexOf('.')
+  return dot >= 0 ? base.slice(dot + 1) : ''
+}
+
+function importSpecByExtension(ext: string): ImportFormatSpec | undefined {
+  return ext ? IMPORT_FORMAT_SPECS.find(spec => spec.extensions.includes(ext)) : undefined
+}
+
+function importSpecByMime(mime?: string | null): ImportFormatSpec | undefined {
+  const normalized = normalizeImportMime(mime)
+  return normalized ? IMPORT_FORMAT_SPECS.find(spec => spec.mimes.includes(normalized)) : undefined
+}
+
+function resolveImportSpec(file: { name?: string | null; type?: string | null }): ImportFormatSpec | undefined {
+  // The extension wins when it is recognised; unextended/unknown names fall back to MIME
+  // because Android content:// providers may hand over files without a usable suffix.
+  return importSpecByExtension(normalizeImportExtension(file?.name)) ?? importSpecByMime(file?.type)
+}
+
+/** Accepted extensions, dropping `.heic` once the host reports its converter is unavailable. */
+export function importAcceptedExtensions(capabilities?: ImportCapabilities | null): string[] {
+  const heic = importHeicConvertAvailable(capabilities)
+  return IMPORT_FORMAT_SPECS
+    .filter(spec => !spec.heic || heic)
+    .flatMap(spec => spec.extensions)
+}
+
+/** Value for `<input type="file" accept>`: both extensions and MIME types for mobile pickers. */
+export function importAcceptValue(capabilities?: ImportCapabilities | null): string {
+  const heic = importHeicConvertAvailable(capabilities)
+  const specs = IMPORT_FORMAT_SPECS.filter(spec => !spec.heic || heic)
+  const extensions = specs.flatMap(spec => spec.extensions.map(ext => `.${ext}`))
+  const mimes = specs.flatMap(spec => spec.mimes)
+  return [...extensions, ...mimes].join(',')
+}
+
+export function importFileHint(capabilities?: ImportCapabilities | null): string {
+  return importAcceptedExtensions(capabilities).map(ext => `.${ext}`).join('、')
+}
+
+/** Category of a picked file, preferring its extension when known and MIME otherwise. */
+export function importFileCategory(fileName?: string | null, mime?: string | null): ImportFileCategory {
+  return resolveImportSpec({ name: fileName, type: mime })?.category ?? 'other'
+}
+
+/**
+ * Format-only validation (size/empty checks stay in Import.tsx). Returns a user-facing
+ * message, or null when the file may be sent. Capability checks only fire when the host
+ * explicitly reports a format as unsupported.
+ */
+export function validateImportFileFormat(
+  file: { name?: string | null; type?: string | null },
+  capabilities?: ImportCapabilities | null,
+): string | null {
+  const spec = resolveImportSpec(file)
+  if (!spec) return `不支持这种文件格式。请选择 ${importFileHint(capabilities)} 文件。`
+  if (spec.heic && !importHeicConvertAvailable(capabilities)) return IMPORT_HEIC_UNSUPPORTED_MESSAGE
+  if (capabilities) {
+    if (spec.category === 'pdf' && capabilities.page?.pdf === false && capabilities.text?.pdf === false) {
+      return IMPORT_PDF_UNAVAILABLE_MESSAGE
+    }
+    if (spec.category === 'office' && capabilities.page?.office === false && capabilities.text?.office === false) {
+      return IMPORT_OFFICE_UNAVAILABLE_MESSAGE
+    }
+    if (spec.category === 'image' && capabilities.page?.images === false) {
+      return IMPORT_IMAGE_UNAVAILABLE_MESSAGE
+    }
+  }
+  return null
+}
+
+/**
+ * The explicit import mode only applies to PDF/Word/Excel. Images and plain text keep the
+ * automatic pipeline, and a format without text extraction falls back to auto instead of
+ * being rejected for a host-wide text-mode choice.
+ */
+export function importSourceModeForFile(
+  sourceMode: ImportSourceMode,
+  fileName?: string | null,
+  mime?: string | null,
+  capabilities?: ImportCapabilities | null,
+): ImportSourceMode {
+  if (sourceMode === 'auto') return 'auto'
+  const category = importFileCategory(fileName, mime)
+  if (category !== 'pdf' && category !== 'office') return 'auto'
+  if (sourceMode === 'page') return 'page'
+  if (category === 'pdf') return capabilities?.text?.pdf === false ? 'auto' : 'text'
+  return capabilities?.text?.office === false ? 'auto' : 'text'
+}
+
+export interface ImportCapabilityView {
+  /** Any limitation worth a warning notice (page rendering, images, HEIC conversion). */
+  warning: boolean
+  /** Explicit auto/text control is required when a page renderer is unavailable. */
+  showModeControl: boolean
+  textModeAvailable: boolean
+  heicSupported: boolean
+  warnings: string[]
+  summary: string
+}
+
+export function importCapabilityView(capabilities?: ImportCapabilities | null): ImportCapabilityView {
+  if (!capabilities) {
+    return { warning: false, showModeControl: false, textModeAvailable: true, heicSupported: true, warnings: [], summary: '' }
+  }
+  const pdfPage = capabilities.page?.pdf !== false
+  const officePage = capabilities.page?.office !== false
+  const imagesPage = capabilities.page?.images !== false
+  const pdfText = capabilities.text?.pdf !== false
+  const officeText = capabilities.text?.office !== false
+  const heic = importHeicConvertAvailable(capabilities)
+  const warnings: string[] = []
+  if (!pdfPage) {
+    warnings.push(pdfText
+      ? 'PDF：当前宿主不支持页面视觉识别，自动模式会改用文本提取。扫描版 PDF 可能提取不到文字，公式、图片与版式可能丢失。'
+      : 'PDF：当前宿主既不支持页面视觉识别，也不支持文本提取，暂无法导入 PDF；请改用图片或粘贴文本导入。')
+  }
+  if (!officePage) {
+    warnings.push(officeText
+      ? 'Word/Excel：当前宿主不支持页面视觉识别，自动模式会改用文本提取。公式、图片、表格和版式可能丢失。'
+      : 'Word/Excel：当前宿主既不支持页面视觉识别，也不支持文本提取，暂无法导入 Word/Excel；请粘贴文本，或另存为 PDF/图片后导入。')
+  }
+  if (!imagesPage) warnings.push('图片：当前宿主无法识别图片，请改用粘贴文本导入。')
+  if (!heic) warnings.push('HEIC 图片：当前宿主无法转换，请先转为 JPG/PNG 后导入。')
+  return {
+    warning: warnings.length > 0,
+    showModeControl: !pdfPage || !officePage,
+    textModeAvailable: pdfText || officeText,
+    heicSupported: heic,
+    warnings,
+    summary: warnings.length === 0 ? '当前宿主支持 PDF / Word / Excel 页面识别，可导入图片与常用文本文件。' : '',
+  }
+}
+
+const BASE64_SOURCE_CHUNK_BYTES = 0x8000
+// 3-byte alignment guarantees each non-final chunk encodes without padding, so the
+// per-chunk base64 strings can be concatenated safely.
+const BASE64_ALIGNED_CHUNK_BYTES = BASE64_SOURCE_CHUNK_BYTES * 3
+
+/** Chunked base64 encoding of raw bytes; avoids the extra data-URL copy of readAsDataURL. */
+export function bytesToBase64(bytes: Uint8Array): string {
+  if (!(bytes instanceof Uint8Array)) throw new TypeError('bytesToBase64 expects a Uint8Array')
+  if (bytes.length === 0) return ''
+  const parts: string[] = []
+  for (let offset = 0; offset < bytes.length; offset += BASE64_ALIGNED_CHUNK_BYTES) {
+    const chunk = bytes.subarray(offset, Math.min(offset + BASE64_ALIGNED_CHUNK_BYTES, bytes.length))
+    let binary = ''
+    for (let i = 0; i < chunk.length; i += BASE64_SOURCE_CHUNK_BYTES) {
+      const slice = chunk.subarray(i, Math.min(i + BASE64_SOURCE_CHUNK_BYTES, chunk.length))
+      binary += String.fromCharCode.apply(null, slice as unknown as number[])
+    }
+    parts.push(btoa(binary))
+  }
+  return parts.join('')
+}
+
+export type ImportFailureKind = 'render_unavailable' | 'empty_text' | 'text_mode_unsupported' | 'all_modes_failed' | 'text_extract_failed' | 'image_convert_unavailable'
+
+export interface ImportFailureAdvice {
+  kind: ImportFailureKind | null
+  /** Backend message plus (when needed) an actionable switch-mode/conversion hint. */
+  message: string
+  /** Mode the UI should make available for a retry, when the host can use it. */
+  suggestedMode: ImportSourceMode | null
+}
+
+export interface ImportFailureOptions {
+  sourceMode?: ImportSourceMode
+  capabilities?: ImportCapabilities | null
+}
+
+function importFailureParts(error: unknown, fallback: string): { code: string; message: string } {
+  const record = (error ?? {}) as {
+    code?: unknown
+    message?: unknown
+    rpcError?: { code?: unknown; message?: unknown }
+  }
+  const codeRaw = record.code ?? record.rpcError?.code
+  const messageRaw = record.message ?? record.rpcError?.message
+  return {
+    code: typeof codeRaw === 'string' ? codeRaw : '',
+    message: typeof messageRaw === 'string' && messageRaw.trim() ? messageRaw.trim() : fallback,
+  }
+}
+
+function classifyImportFailure(code: string, message: string, sourceMode: ImportSourceMode): ImportFailureKind | null {
+  if (code === 'TEXT_MODE_UNSUPPORTED' || code === 'IMAGE_IMPORT_UNSUPPORTED') return 'text_mode_unsupported'
+  const imageConvertFailure = /图片转换为 PNG|图片格式转换失败|图片转换失败|不支持将 .+ 图片转换为 PNG/.test(message)
+  if (code === 'AI_RENDER_UNAVAILABLE') return imageConvertFailure ? 'image_convert_unavailable' : 'render_unavailable'
+  if (code === 'EMPTY_TEXT') return 'empty_text'
+  if (code === 'IMPORT_TEXT_FALLBACK_FAILED') return sourceMode === 'text' ? 'text_extract_failed' : 'all_modes_failed'
+  if (/TEXT_MODE_UNSUPPORTED|IMAGE_IMPORT_UNSUPPORTED|不能使用文本提取模式|不支持文本提取|文本提取模式不可用/.test(message)) {
+    return 'text_mode_unsupported'
+  }
+  if (message.includes('文本提取也失败') || message.includes('文本提取均失败') || message.includes('文本提取也未获得')
+    || (message.includes('页面渲染不可用') && message.includes('文本提取'))) {
+    return 'all_modes_failed'
+  }
+  if (message.includes('文本提取失败')) {
+    return sourceMode === 'text' ? 'text_extract_failed' : 'all_modes_failed'
+  }
+  if (imageConvertFailure) return 'image_convert_unavailable'
+  if (/AI_RENDER_UNAVAILABLE|AI_RENDER_FAILED|渲染引擎不可用|渲染为页面|页面渲染不可用/.test(message)) {
+    return 'render_unavailable'
+  }
+  if (/EMPTY_TEXT|未(从文件中)?提取到可用文字|未获得可用文字|没有可解析的文本|没有可提取的文字/.test(message)) {
+    return 'empty_text'
+  }
+  return null
+}
+
+function importFailureGuidance(
+  kind: ImportFailureKind,
+  sourceMode: ImportSourceMode,
+  textAvailable: boolean,
+): { guidance: string; suggestedMode: ImportSourceMode | null } {
+  switch (kind) {
+    case 'render_unavailable':
+      if (sourceMode === 'text') return { guidance: '请稍后重试，或将文件转为图片后导入。', suggestedMode: null }
+      if (!textAvailable) {
+        return { guidance: '当前宿主没有可用的文本提取。请更新宿主，或把文件转为图片、粘贴文字后导入。', suggestedMode: null }
+      }
+      return {
+        guidance: '请切换为「文本提取（兼容）」后重试；扫描件或纯图片内容可先转为图片再导入。',
+        suggestedMode: 'text',
+      }
+    case 'empty_text':
+      if (sourceMode === 'text') {
+        return {
+          guidance: '请切换为「自动（优先页面渲染）」后重试；扫描版文件也可先转为图片后导入。',
+          suggestedMode: 'auto',
+        }
+      }
+      return { guidance: '若文件是扫描件或纯图片，请将页面转为图片后导入，或直接粘贴文字内容。', suggestedMode: null }
+    case 'text_mode_unsupported':
+      if (sourceMode === 'text') {
+        return {
+          guidance: '当前文件不支持文本提取。请切换为「自动（优先页面渲染）」后重试；图片始终按页面模式识别。',
+          suggestedMode: 'auto',
+        }
+      }
+      return { guidance: '当前文件不支持文本提取，请按页面模式重试；图片始终按页面模式识别。', suggestedMode: null }
+    case 'text_extract_failed':
+      return {
+        guidance: '请切换为「自动（优先页面渲染）」后重试，或检查文件是否加密、损坏；也可把页面转为图片后导入。',
+        suggestedMode: 'auto',
+      }
+    case 'all_modes_failed':
+      return {
+        guidance: '页面渲染与文本提取均未成功。请确认文件未加密或损坏，或转为图片、粘贴文本后导入。',
+        suggestedMode: null,
+      }
+    case 'image_convert_unavailable':
+      return {
+        guidance: '请将图片转为 JPG/PNG 后重新导入；HEIC 可在支持图片转换的宿主上导入。',
+        suggestedMode: null,
+      }
+  }
+}
+
+function importFailureMessageHasGuidance(message: string, kind: ImportFailureKind): boolean {
+  if (kind === 'render_unavailable') return /文本提取（兼容）|文本提取模式/.test(message)
+  if (kind === 'text_mode_unsupported' || kind === 'empty_text' || kind === 'text_extract_failed') {
+    return /自动（优先页面渲染）|页面模式|转为图片|图片后导入|粘贴文字|粘贴文本/.test(message)
+  }
+  if (kind === 'image_convert_unavailable') return /转为 JPG\/PNG|JPG\/PNG 后/.test(message)
+  return /转为图片|图片后导入|粘贴文字|粘贴文本/.test(message)
+}
+
+/**
+ * Maps backend import failures (AI_RENDER_UNAVAILABLE, EMPTY_TEXT, TEXT_MODE_UNSUPPORTED, …)
+ * to readable, actionable guidance. Job failures lose their error code, so message
+ * classification is kept as a fallback.
+ */
+export function importFailureAdvice(
+  error: unknown,
+  fallback: string,
+  options: ImportFailureOptions = {},
+): ImportFailureAdvice {
+  const sourceMode = options.sourceMode ?? 'auto'
+  const { code, message } = importFailureParts(error, fallback)
+  const kind = classifyImportFailure(code, message, sourceMode)
+  if (!kind) return { kind: null, message, suggestedMode: null }
+  const capabilities = options.capabilities
+  const textAvailable = capabilities
+    ? capabilities.text?.pdf !== false || capabilities.text?.office !== false
+    : true
+  const { guidance, suggestedMode } = importFailureGuidance(kind, sourceMode, textAvailable)
+  if (importFailureMessageHasGuidance(message, kind)) return { kind, message, suggestedMode }
+  const lead = message.replace(/[。.!！\s]+$/, '')
+  return { kind, message: `${lead}。${guidance}`, suggestedMode }
 }

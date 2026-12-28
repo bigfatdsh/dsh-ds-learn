@@ -6,6 +6,7 @@ import { Icon, type IconName } from '../icons.tsx'
 import { Button, Card, IconButton, InlineNotice, MasteryBadge, PageHeader, SectionHeader, StatTile } from '../ui.tsx'
 import css from './reports.css'
 import { basicQuizUnavailableCopy, buildReportPrefill } from './today-report-state.ts'
+import { saveBlobFile } from '../platform-compat.ts'
 
 const BAND_ORDER: MasteryBand[] = ['none', 'red', 'orange', 'lime', 'green']
 const BAND_LABEL: Record<MasteryBand, string> = {
@@ -64,21 +65,9 @@ function parseDayKey(key: string): Date | null {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
-function downloadJson(filename: string, payload: unknown): void {
+function downloadJson(filename: string, payload: unknown) {
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
-  const url = URL.createObjectURL(blob)
-  try {
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    link.rel = 'noopener'
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-  } finally {
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }
+  return saveBlobFile({ filename, blob, mime: 'application/json' })
 }
 
 function percentValue(ratio: number, available: boolean): React.ReactNode {
@@ -137,8 +126,13 @@ export function ReportsPage() {
       const now = new Date()
       const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`
       const slug = space.name.trim().replace(/[\\/:*?"<>|\s]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'space'
-      downloadJson(`ds-learn-${slug}-${stamp}.json`, payload)
-      toast('学习备份已导出。', 'success')
+      const result = await downloadJson(`ds-learn-${slug}-${stamp}.json`, payload)
+      if (result.status === 'cancelled') {
+        toast(result.message, 'info')
+        return
+      }
+      if (result.status === 'unsupported') throw new Error(result.message)
+      toast(result.message, 'success')
     } catch (error: unknown) {
       toast(`导出失败：${errorMessage(error)}`, 'error')
     } finally {

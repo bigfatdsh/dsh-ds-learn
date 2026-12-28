@@ -7,6 +7,7 @@ import { MathText } from '../math.tsx'
 import { Badge, Button, EmptyState, InlineNotice, Modal, Spinner } from '../ui.tsx'
 import css from './knowledge.css'
 import { knowledgeDeleteGuidance, knowledgeDeleteSuccessToast } from './delete-state.ts'
+import { saveBlobFile } from '../platform-compat.ts'
 
 const KIND_LABEL: Record<string, string> = { file: '文件', share: 'DeepSeek 会话', text: '粘贴文本', handout: 'AI 讲义' }
 
@@ -403,14 +404,20 @@ export function KnowledgePage(): React.ReactElement {
     }
   }, [deleteState, dsl, load, spaceId])
 
-  const download = (doc: KnowledgeDoc) => {
-    const blob = new Blob([doc.text], { type: 'text/markdown;charset=utf-8' })
-    const href = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = href
-    a.download = `${doc.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) || '讲义'}.md`
-    document.body.appendChild(a); a.click(); a.remove()
-    window.setTimeout(() => URL.revokeObjectURL(href), 1000)
+  const download = async (doc: KnowledgeDoc) => {
+    try {
+      const blob = new Blob([doc.text], { type: 'text/markdown;charset=utf-8' })
+      const filename = `${doc.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) || '讲义'}.md`
+      const result = await saveBlobFile({ filename, blob, mime: 'text/markdown;charset=utf-8' })
+      if (result.status === 'cancelled') {
+        dsl.toast(result.message, 'info')
+        return
+      }
+      if (result.status === 'unsupported') throw new Error(result.message)
+      dsl.toast(result.message, 'success')
+    } catch (error) {
+      dsl.toast(`下载讲义失败：${errorText(error, '请重试。')}`, 'error')
+    }
   }
 
   const goImport = () => dsl.navigate('import')
@@ -498,7 +505,7 @@ export function KnowledgePage(): React.ReactElement {
           <Button onClick={closeDetail}>关闭</Button>
           <Button icon="edit" variant="secondary" onClick={beginEdit}>编辑资料</Button>
           <Button icon="trash" variant="danger" onClick={() => openDelete(detail)}>删除资料</Button>
-          <Button icon="download" variant="primary" onClick={() => download(detail)}>下载 Markdown</Button>
+          <Button icon="download" variant="primary" onClick={() => { void download(detail) }}>下载 Markdown</Button>
         </>) : null}>
         {detail ? (
           <div className="dsl-kn-detail">

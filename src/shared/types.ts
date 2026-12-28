@@ -1075,3 +1075,38 @@ export interface WorkspaceOption {
 
 /** Maximum single uploaded material size (42 MiB) for Import Center and legacy knowledge import. */
 export const MAX_IMPORT_FILE_BYTES = 42 * 1024 * 1024
+
+/** How an imported file is prepared for the AI. `auto` prefers page images and falls back to text. */
+export type ImportSourceMode = 'auto' | 'page' | 'text'
+
+/**
+ * Host-side import capabilities, used by Import Center to explain platform limitations
+ * and to decide whether text extraction is available as a compatibility fallback.
+ */
+export interface ImportCapabilities {
+  platform: string
+  /** Page-image rendering (vision AI input). */
+  page: {
+    pdf: boolean
+    office: boolean
+    images: boolean
+  }
+  /** Pure text extraction fallback (no local semantic recognition). */
+  text: {
+    pdf: boolean
+    office: boolean
+  }
+  /** Non-web image formats that can be converted to PNG on this host. */
+  imageConvert: {
+    heic: boolean
+    bmp: boolean
+    tiff: boolean
+  }
+  /** Renderer identifiers in the order they are attempted; for diagnostics and tests. */
+  engines: {
+    pdf: string[]
+    office: string[]
+    images: string[]
+  }
+  notes: string[]
+}

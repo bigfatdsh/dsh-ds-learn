@@ -2,8 +2,8 @@
 
 > DSH 原生学习工作台：让 AI 导师不只回答问题，还把例题、错题、知识点、掌握度与复习串成一个真正能用的学习闭环。
 
-- **适用**：DeepSeek Harness 0.3.0-rc.5（`engines.dsh` 约束 `<0.4.0`）
-- **当前版本**：0.22.0（DSH 工作区绑定：状态检测、自动创建、选择已有工作区与手动关联；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费、v0.17 测验题型顺序与答题卡分组、v0.18 标签全局管理、v0.19 导入相似题开关与多选顺序、v0.20 导入硬删除与顶栏退出导航、v0.21 测验首页滚动复位）
+- **适用**：DeepSeek Harness 当前 **0.4.0-rc.1**（`engines.dsh` 约束 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`）
+- **当前版本**：0.23.0（跨平台导入引擎与移动端兼容；已包含 v0.10 题目优先、v0.10.1 公式规范化渲染、v0.11 删除/归档、v0.12 AI 补全与来源修复、v0.13 测验来源选择与全模块稳定、v0.14 待确认自动确认、v0.15 详细解析与错题知识点、v0.16 原文修复与 AI 花费、v0.17 测验题型顺序与答题卡分组、v0.18 标签全局管理、v0.19 导入相似题开关与多选顺序、v0.20 导入硬删除与顶栏退出导航、v0.21 测验首页滚动复位、v0.22 DSH 工作区绑定）
 - **形态**：DSH 插件（一个 Host 入口 + 一个 Client 界面 + 一个专用 Agent 预设），不是独立 App、不是套壳网页、不接管 DSH 账号。
 - **视觉语言**：晨光书房 × 学习仪表。暖纸白 / 深墨绿双主题，玉青为行动色、朱砂为错误色，系统浅/深色 + 减少动效 + 高对比。
 
@@ -26,6 +26,8 @@
 | 今日学习 | 今日主行动、到期知识、薄弱知识、错题、最近测验、关键统计；从「孩子该练什么」直接进入题单；v0.13.0 起修正到期/预填/真实 quizCount/strongest 等口径。 |
 | 学习报告 | 正确率/独立正确率/延迟保持率、掌握度分布、14 天趋势、薄弱知识、错因分布与下一步建议；v0.13.0 起平均掌握度仅已评估 confirmed（无则空态）、分布排除 pending、独立正确率带样本数/可为 null；归档不丢历史统计。 |
 | 导入中心 | **唯一导入入口**：文件（DOCX / PDF / XLSX / CSV / Markdown / TXT，≤42MB；host RPC body 80MB 容纳 base64）、粘贴文本、DeepSeek 分享链接；旧 `knowledge.import` / `knowledge.generateQuestions` 已禁用。v0.10.0 起关键路径为**题目优先**：PDF / 图片 / Word / Excel 经页面渲染后由 AI 逐页/逐块只提取题目与材料已有答案；预览前不自动执行全文转写、文档分类、知识点/关系抽取、答案区/知识库匹配；缺答案双解验证与相似题在 v0.12.0 提交后由后台 AI 补全（见「AI 补全与来源（v0.12.0）」）。预览显示已分析 x/y 块、失败/阻断块与逐块错误；`partial` 必须显式二次确认（`allowPartial`）才能导入；历史支持真实总数、游标分页与加载更多。v0.10.1 起数学公式经规范化后用 KaTeX 渲染（历史批次无需迁移）。v0.11.0 起导入记录可永久删除（仅删记录保留内容 / 同时删内容，遵守引用阻断与文件清理警告）。v0.16.0 起可从上传原文修复缺题/残题（`imports.repairSource`、提交前自动探测；纯图片/无文本扫描件不保证）；v0.19.0 起预览 footer 可取消「同时生成 AI 相似题」（默认勾选；取消时仅跳过相似题，分类/缺答补全照常）。详见下方「导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）」与「删除与归档（v0.11.0）」。 |
+| 跨平台导入（v0.23.0） | PDF 用 `@hyzyla/pdfium` WASM + pngjs；Office 优先 `officeKit.convert` + PDFium（仅 macOS legacy LibreOfficeKit fallback）；HEIC/BMP/TIFF 纯 JS/WASM 转换，不依赖系统命令/原生模块；`imports.capabilities` + `sourceMode` auto/page/text（page 强制渲染、text 强制文本、auto 可降级并 warning）；MIME+扩展名规范化；engines 扩到 DSH 0.4.0-rc.1；新依赖 pdfium/pngjs/heic-decode/bmp-js/utif。 |
+| 移动端/跨端兼容（v0.23.0） | 能力探测驱动 accept/模式选择；arrayBuffer + 分块 base64 上传；`saveBlobFile` 系统分享/下载回退（Settings 备份/Reports 导出/讲义下载）；剪贴板 fallback；作答图片单张 10MB + Canvas 压缩（最长边 2000/JPEG 0.85）；safe-area/dvh/color-mix fallback 与 `.dsl-page--quiz` 的 `:has` 回退；未真机验证 Windows/Android。 |
 | AI 补全（v0.12.0） | 提交后自动在后台做三阶段补全（不阻塞提交）：题目分类字段（subject / 题型复核 / difficulty / tags / explanation）→ 缺答案双解与验证（一致 `ai_verified`、冲突 `ai_conflict`+draft、`unresolved`）→ 按原题生成相似子题（相似题数量 0–3、默认 1）。可手动 `imports.enrich` 重跑；进度、汇总与失败重试见「AI 补全与来源（v0.12.0）」。 |
 | 知识库 | **已导入资料的浏览/检索/讲义/删除页**，不再提供独立导入入口；所有资料通过导入中心导入并一次保存资料正文+分块+标签+导入批次 id，作为模型参考资料（文本导入正文为完整原文；页面导入为明确标注的题目索引文本，非完整原文）。导师工具 `learn_search_knowledge` 按会话标签检索带出处的片段；支持永久删除资料（清理可确定答案出处引用，不影响题目/知识树/作答）；v0.13.0 起支持 Markdown 正文编辑回写（re-chunk/audit/清 answerRef）、字段级截断提示与 indexOnly 检索标记。 |
 | 生成讲义 | 知识库中的「一键生成讲义」按当前标签汇总资料、知识树知识点和例题，生成带来源引用、可编辑下载 Markdown 的讲义，并保存回知识库；素材覆盖不完整或正文被截断时会明确提示；受后台任务记录约束，AI 调用仍计量（v0.16.0 起无每日次数上限）；v0.13.0 起同范围并发生成共享一次 AI 调用（单飞）、显式 tag、来源引用后验与节点范围约束；顺序重新生成仍可新建。 |
@@ -59,7 +61,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 
 ## 导入中心（v0.10.0 起：题目优先；v0.10.1：公式渲染）
 
-> 当前事实（2026-12-27）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组；v0.18.0 标签全局管理；v0.19.0 导入相似题开关与多选顺序；v0.20.0 导入内容硬删除相关作答/测验条目与顶栏/退出导航；v0.21.0 测验首页滚动复位；v0.22.0 DSH 工作区绑定（设置 → 学习区 → DSH 工作区：查看状态/重新检测/自动创建/选择已有工作区/关联；见「DSH 工作区绑定（v0.22.0）」）。runtime probe version=0.22.0；本轮未改真实绑定。
+> 当前事实（2026-12-28）：v0.10.0 已取得真实 provider 6/6 证据（B1 PDF，6/6 块、71 题，批次 `imp_9714…`）；v0.10.1 修复数学公式渲染；v0.11.0 新增导入内容/记录删除能力；v0.12.0 新增提交后自动 AI 补全并修正原题来源；v0.13.0 全模块稳定与测验来源选择；v0.14.0 待确认 AI 一键自动确认；v0.15.0 详细解析、错题知识点自动归类与 Q5 数据修正；v0.16.0 原文修复、取消每日次数上限与真实 AI 花费估算；v0.17.0 测验题型顺序与答题卡分组；v0.18.0 标签全局管理；v0.19.0 导入相似题开关与多选顺序；v0.20.0 导入内容硬删除相关作答/测验条目与顶栏/退出导航；v0.21.0 测验首页滚动复位；v0.22.0 DSH 工作区绑定；v0.23.0 跨平台导入引擎与移动端兼容（PDFium/officeKit/HEIC/BMP/TIFF 纯 WASM/JS，无系统命令；engines 支持 DSH 0.4.0-rc.1；见「跨平台导入与移动端兼容（v0.23.0）」）。runtime probe 0.23.0；本轮未写真实数据。
 
 ### 关键路径（已启用）
 
@@ -405,6 +407,40 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - 离线：`tsc --noEmit` exit 0；`node --test` **527/527**；build 成功；`check` 45/45；新增 `test/workspace-binding.test.mjs`（8）、`test/client-workspace-binding.test.mjs`（7）。
 - 边界：registry_unavailable 时只能重试/重启 DSH（不提供选择）；真实 DSH 对象不提供 path 时 UI 不显示 path；选择已有工作区仅改绑定不搬数据/不改工作区文件，内容仍属当前学习区按标签聚合；不会重复绑定同一工作区；需刷新页面加载新客户端 UI（未用 GUI 验证）；如新装初始化时 registry 尚未就绪，bootstrap 不崩，进入设置点重新检测/自动创建即可；手动 attach 优先于迟到的自动 ensure。
 
+## 跨平台导入与移动端兼容（v0.23.0）
+
+> v0.22 的文件上传强制页面渲染，但 PDF 写死 `/usr/bin/osascript`（PDFKit）、Office 写死 macOS app LibreOfficeKit、HEIC/BMP/TIFF 用 `/usr/bin/sips`；Android/Windows 出现“解析 PDF 工具不存在”。v0.23.0 改为纯 WASM/JS/宿主 officeKit，不依赖系统命令；engines 扩到 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`（当前 DSH 0.4.0-rc.1）。**本轮未写真实数据/AI、未做认证 RPC probe、未在 Windows/Android 真机运行、CI 未在 GitHub 跑。**
+
+### 导入渲染（`src/host/render.ts`）
+
+- **PDF**：`@hyzyla/pdfium` WASM + pngjs，逐页 `page-0001.png…`，白色不透明底，scale 夹 [0.25,4]（默认 2），最多 1000 页（超过报 `PDF_TOO_LONG`“PDF 超过 1000 页，请拆分后再导入。”）；魔数允许在前 1024 字节；page/doc/lib finally 释放；模块/初始化失败 `AI_RENDER_UNAVAILABLE`、坏文件/渲染失败 `AI_RENDER_FAILED`；全平台统一（含 macOS），不再用 PDFKit/osascript。
+- **Office**：优先 `ctx.get('officeKit').convert({ extension, priority:'foreground', source:{key:'ds-learn:office:'+resolve(inputPath), version: sha256(文件), bytes, read(signal,maxBytes)} })`（read 检查 abort、返回独立 Uint8Array、最多 maxBytes+1 哨兵）→ office.pdf → PDFium。convert 错/无 PDF → `AI_RENDER_FAILED`“Word/Excel 页面渲染失败…可改用文本提取模式”。仅 darwin 保留旧 `@deepseek-ai/libreoffice-kit` legacy fallback（最终仍 PDFium）；非 darwin 不碰 `/Applications`；无引擎 → `AI_RENDER_UNAVAILABLE`“…可改用文本提取模式。”
+- **图片**：HEIC/HEIF→heic-decode；BMP→bmp-js（修 macOS sips 32 位 V4/BI_BITFIELDS 偏移：40 字节 DIB 头 + 标准 BGRA mask；无 alpha 的 32 位 BI_RGB 视为不透明；ABGR→RGBA）；TIF/TIFF→utif（decode/decodeImage/toRGBA8）；pngjs 写 PNG；>2400px 最近邻下采样；5000 万像素上限（解码后/复制前及 BMP/TIFF 解码前）；PNG/JPG/JPEG/WebP/GIF 直传；错误友好化；无系统命令。
+- `getImportCapabilities(ctx?, platform)` → `ImportCapabilities { platform, page{pdf,office,images}, text{pdf,office}, imageConvert{heic,bmp,tiff}, engines{pdf,office,images}, notes }`。office 仅当 `officeKit.convert` 存在且 `await discoverRuntime()` 为真（darwin 旧 loader 也实际检查）；图片按模块实际可加载；text 固定 true；notes 说明 pdfium/文本降级/Office 缺失。
+
+### RPC / sourceMode / 兼容
+
+- `imports.capabilities`（先校验 space）；`imports.start` / `imports.preview` 支持 `sourceMode: 'auto'|'page'|'text'`（默认 auto；非法在写文件前 `BAD_REQUEST`；非 base64 也校验）。
+- base64：textLike 原逻辑；图片 sourceMode=text → `IMAGE_IMPORT_UNSUPPORTED`；PDF/Office：page 强制渲染、失败不降级；text 强制 textFromBuffer + warning；auto 先渲染，失败尝试文本降级并在 preview.warnings 写“页面渲染不可用（<code>: <reason>），已改用文本提取模式：公式、版式、图片、表格和扫描内容可能无法还原。”；成功 pageMode=false、sourceKind=file、原字节保留、sourceHash 按规范化文本重算。扫描/空文本 PDF → EMPTY_TEXT；保留 PDF_PARSE_FAILED/DOCX_PARSE_FAILED/XLSX_PARSE_FAILED/PDF_TOO_LONG 分类，其余 IMPORT_TEXT_FALLBACK_FAILED；importer 不再包 LearnError；PDF_TOO_LONG 在 auto/page 重抛不降级；page AI_RENDER_FAILED 原样，仅 AI_RENDER_UNAVAILABLE/未知追加文本建议。
+- Android content URI：rawMime 统一 `split(';')[0].trim().toLowerCase()`；未知/无扩展名/.bin/.tmp 按 MIME 推规范扩展名并保存（`photo.bin`+image/heic→`photo.heic`）；officeKit extension 与图片转换从最终路径取；direct 图片 MIME 从最终扩展名映射；textFromBuffer 用规范文件名+MIME；rawMime 也传非 base64 resolveInputText。
+- 失败清理：base64 在写/渲染/提取期间抛错时清 uploadDir（尚未 createImportJob）；成功路径不变。constructor 第 5 可选 `renderer` 供测试注入；旧 4 参兼容。
+
+### 前端 / 移动端
+
+- Import：挂载与 spaceId 变化调 `api.importCapabilities`；loading/error/重试；seq+spaceId 防旧响应；失败/未知默认 auto 且不阻断；capabilities 加载中解析提示稍候；能力到达后重新校验已选文件（移除不支持 HEIC）。能力提示 + page pdf/office false 时说明文本降级风险；text 不可用标示；HEIC 不支持从 accept/提示移除；accept 含扩展名+MIME；受限时显示 radio「自动（优先页面渲染）」「文本提取（兼容）」；图片/纯文本永远 auto，仅 PDF/Office 传 sourceMode；错误建议覆盖 AI_RENDER_UNAVAILABLE/EMPTY_TEXT/TEXT_MODE_UNSUPPORTED/IMAGE_IMPORT_UNSUPPORTED/IMPORT_TEXT_FALLBACK_FAILED 与 HEIC 转换失败；validateFile 大小写不敏感/MIME 兜底/42MB/空文件/HEIC 能力。
+- 上传改 `file.arrayBuffer()`（fallback FileReader，90s 超时/onabort/error）→ `bytesToBase64` 分块（96KiB 3 字节对齐 / 32KiB btoa）→ `normalizeImportMime`（剥参数）；preview.warnings 保留；前端扩展名列表仍 14 种（BMP/TIFF 仅后端支持）。
+- `platform-compat.ts`：`saveBlobFile` 优先 navigator.share（canShare files/File；AbortError=cancelled；其他分享失败回退）→ anchor download（append/click/remove，Blob URL 60s revoke）；toast 仅“已发起下载/已通过系统分享发送”，不谎称已保存；Settings 备份、Reports 导出、Knowledge 讲义下载均接入，不支持给可读错误。`copyTextToClipboard` 安全上下文 clipboard.writeText → 隐藏 readonly textarea execCommand 兜底（清焦点/选区）；错误分 insecure/unsupported/denied/security/failed；Settings 诊断接入。
+- Quiz 作答图片：单张 10MB 上限（FileReader 前），≤10MB 的 jpeg/png/webp 且 >1.5MB 或最长边 >2000 → Canvas 最长边 2000、JPEG 0.85（透明填白；失败/不支持/压缩更大/15s 超时回退原图；GIF/HEIC 不压缩）；仍最多 4 张。
+- CSS：关键表面 color-mix 前加 var 背景 fallback；shellbar-top/mobile-top safe-area-inset-top；移动 select 42px、图标按钮 40px、tag chip × 28px；Modal 88/92vh+dvh、quiz sheet 100vh→100dvh、graph 3 处 vh+dvh；测验外层 `:has` 保留，但 index.tsx 加 `.dsl-page--quiz` + quiz.css 回退选择器；旧 WebView 的 hover/禁用 :has 仍仅视觉退化。
+
+### 依赖 / CI / 验证
+
+- 新依赖：`@hyzyla/pdfium` 3.0.1（MIT WASM）、pngjs 7.0.0、heic-decode 2.1.0（libheif-js WASM）、bmp-js 0.1.0、utif 3.1.0（全纯 JS/WASM，无原生安装）；build host external 已补；运行时仍需以依赖形式安装（非单文件独立运行）。
+- CI 配置保存在 `docs/ci-workflow.yml`（启用时复制到 `.github/workflows/ci.yml`）：ubuntu/windows/macos + Node 24 + pnpm 11.28.5；frozen lockfile/auto-install-peers=false → tsc → tests → build → check。**当前 GitHub 推送凭据缺少 `workflow` 权限，尚未启用/运行，不能声称 CI 已通过**。
+- 本机复跑：tsc exit 0；`node --test --test-timeout=180000 test/*.test.mjs` **584/584**（0 skipped）；build 成功；check **56/56**。新增 `import-cross-platform` 12、`import-cross-platform-source-mode` 14、`client-import-platform` 14、`client-mobile-compat` 17（共 57）；client-navigation-reset +2；旧 5 条 mac-only 测试解除 darwin skip。纯 WASM/JS 引擎与 fixture（PDF/HEIC/BMP/TIFF）在本机 macOS Node 24 实测通过；fake officeKit 契约 + PDFium 集成测试通过；**未在 Windows/Android 真机运行；未做带认证 RPC live probe；DSH 0.4.0-rc.1 的 officeKit.convert 未 live 调用；legacy darwin kit 未真实转换**。插件重装 applied 0.23.0。
+- 真实库只读：601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0（与 v0.22 快照一致，本轮未写真实数据/AI）。
+- 已知边界：文本模式会丢公式/版式/图片/表格/扫描内容；能力加载中“已发请求后能力返回”的剩余理论竞态未取消请求；纯空白 TXT/按类别文本可用性/低端机 42MB 内存/Canvas 压缩真机/旧 WebView 焦点禁用 :has 仍有退化；CI 未跑；未真机验证 Android/Windows；BMP/TIFF 不在前端选择器；`@deepseek-ai/*` runtime hosts、依赖必须安装。
+
 ## 数据与隐私
 
 - 学习数据存放于 `~/.dsh/ds-learn/<profile>/`（或 `DSH_LEARN_DATA_DIR` / 插件配置 `dataDir` 覆盖）：
@@ -426,7 +462,7 @@ dsh plugin add /绝对路径/dsh-ds-learn
 - **AI 依赖**：AI 后台功能依赖当前 DSH 默认模型可用；v0.16.0 起不再有每日 AI 次数上限，`dailyAiLimit`（含 0）不再关闭/限额 AI；模型不可用时页面如实提示，不回退本地文本识别、不生成假题目。`ai.budget`/设置「今日 AI 花费」只提供今日调用次数与估算人民币花费（按当前模型价格估算，实际账单以服务商为准）。单纯代码判分的客观题仍可正常作答；智能组卷在 AI 不可用时可使用已有题库客观题（题目不足会明确报错）。
 - **导入（v0.10.0 起题目优先；v0.10.1 起公式规范化渲染）**：PDF/图片/Word/Excel 先做页面渲染（PDFKit / DSH LibreOffice / sips，只有格式转换不含语义识别），页面直接交给支持视觉的 AI；每页 1 个窗口、每块 1 次 `stage: 'questions'` 调用，只提取题目与材料已有答案（输出档位 16000 / 24000 / 32000 tokens，正常最多重试 2 次；实际按 `cfg.maxTokens` 夹取；reasoning `off → low → 不显式指定`）。TXT/MD/JSON/CSV 原文分块后同样只做题目提取。空 `questions` 必须带合法 `noQuestionsReason`（仅原数组为空）才可无题成功，否则 `AI_EMPTY_QUESTIONS`。**预览关键路径不再自动执行**全文转写、文档分类/目录、知识点与关系、答案区匹配、知识库匹配；**缺答案双解补答/AI 验证与相似题生成在 v0.12.0 提交后由后台 AI 补全阶段执行**（不是预览前，见「AI 补全与来源（v0.12.0）」；旧批次保留的字段与来源标签不受影响）。页面导入无全文转写，知识库正文为标注的题目索引文本（含已提取题目、答案与无题说明，非完整原文）。`imports.start` 返回前仍同步完成文件解码/保存与 PDF/Office 渲染，AI 提取在 Host 后台进行，不是「立即返回」。v0.10.1 起预览与题目的数学文本经 `normalizeMathMarkdown` 规范化后用 KaTeX 渲染（已存批次无需迁移）。旧 `knowledge.import` / `knowledge.generateQuestions` 仍禁用。DeepSeek 分享链接使用公开 `share/content` 接口并做失败回退提示，接口非官方 SLA，可能变化。
 - **学习模型**：掌握度是估计，不是精确测量；颜色按证据变化，证据少时会接近先验值，不作为成绩/评价依据。
-- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.22.0 离线证据**：tsc、build、45 项静态门禁、`node --test` **527/527** 通过（新增 `test/workspace-binding.test.mjs`、`test/client-workspace-binding.test.mjs`）。**v0.22.0 运行时 probe（只读）**：插件重装 applied / version 0.22.0；`app.bootstrap` 0.22.0；`workspaceStatus` = linked（workspaceId 731d487e…、title DS Learn · 我的学习区，无 path）；`workspaceOptions` 6 个；未执行真实 attach/ensure，真实绑定未变；真实库 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0（用户继续使用，非本轮写入）。**v0.21 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
+- **验证范围**：本机（macOS）安装后 live API/槽位可验证；Windows/Android 尚未真机验收。项目遵循后台验证（不进行前台 GUI/截图/点击）限制。**v0.23.0 离线证据**：tsc、build、56 项静态门禁、`node --test --test-timeout=180000 test/*.test.mjs` **584/584**（0 skipped）通过（新增 `import-cross-platform` 12、`import-cross-platform-source-mode` 14、`client-import-platform` 14、`client-mobile-compat` 17，共 57；旧 5 条 mac-only 解除 skip）。**v0.23.0 真实范围**：纯 WASM/JS 引擎 + fixture（PDF/HEIC/BMP/TIFF）在本机 macOS Node 24 实测；fake officeKit + PDFium 集成；**未做 Windows/Android 真机、未做带认证 RPC probe、未 live 调用 officeKit.convert/legacy kit、CI 未在 GitHub 运行**；本轮未写真实数据/AI；真实库只读 601/10/39/11/563 / pending 0；插件重装 applied 0.23.0；engines 已扩到 DSH 0.4.0-rc.1。**v0.22 及更早历史**保留。详见 [docs/verification.md](docs/verification.md)。
 
 ## 开发
 

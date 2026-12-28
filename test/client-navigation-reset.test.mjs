@@ -181,6 +181,8 @@ test('quiz layout :has rule adjusts only the inner page and quiz.css never hides
   assert.match(hasRule[1], /max-width\s*:\s*none/)
   assert.match(hasRule[1], /padding\s*:\s*0/)
   assert.match(hasRule[1], /animation\s*:\s*none/)
+  assert.match(quizCss, /\.dsl-root\s+\.dsl-page\.dsl-page--quiz\s*,/, 'WebView fallback selector exists')
+  assert.match(indexSource, /view === 'quiz' \? 'dsl-page--quiz' : ''/, 'shell marks quiz pages without relying on :has()')
   assert.doesNotMatch(
     quizCss,
     /\.dsl-(?:shellbar|mobile-top)\b[^{}]*\{[^{}]*(?:display\s*:\s*none|visibility\s*:\s*hidden)/,

@@ -83,7 +83,7 @@ async function waitJob(service, spaceId, jobId, pred, timeoutMs = 12000) {
   throw new Error('job wait timeout: ' + JSON.stringify(last?.job))
 }
 
-test('PDF upload is rendered to page images and sent directly to the AI page pipeline (no local text)', { skip: process.platform !== 'darwin' }, async () => {
+test('PDF upload is rendered to page images and sent directly to the AI page pipeline (no local text)', async () => {
   const { service, cleanup } = makeService()
   try {
     const fake = fakePageAi()

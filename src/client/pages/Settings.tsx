@@ -5,6 +5,7 @@ import { useDsl } from '../app.tsx'
 import { Icon, type IconName } from '../icons.tsx'
 import { Badge, Button, Card, EmptyState, Field, InlineNotice, PageHeader, Segmented, Spinner, cx } from '../ui.tsx'
 import { formatEstimatedCost } from './import-state.ts'
+import { copyTextToClipboard, saveBlobFile } from '../platform-compat.ts'
 import settingsCss from './settings.css'
 
 const MAX_TAGS = 8
@@ -758,21 +759,14 @@ export function SettingsPage() {
       const data = await api.exportBackup(activeSpace.id)
       const json = JSON.stringify(data ?? {}, null, 2)
       const blob = new Blob([json], { type: 'application/json' })
-      const url = URL.createObjectURL(blob)
       const filename = `ds-learn-${safeFilePart(activeSpace.name)}-${dayStamp(new Date())}.json`
-      const link = document.createElement('a')
-      link.href = url
-      link.download = filename
-      link.rel = 'noopener'
-      link.style.display = 'none'
-      document.body.appendChild(link)
-      try {
-        link.click()
-      } finally {
-        link.remove()
-        window.setTimeout(() => URL.revokeObjectURL(url), 1500)
+      const result = await saveBlobFile({ filename, blob, mime: 'application/json' })
+      if (result.status === 'cancelled') {
+        toast(result.message, 'info')
+        return
       }
-      toast(`数据留档已导出：${filename}`, 'success')
+      if (result.status === 'unsupported') throw new Error(result.message)
+      toast(result.message, 'success')
     } catch (error) {
       const message = errorText(error, '导出数据留档失败，请重试。')
       setExportError(message)
@@ -794,13 +788,16 @@ export function SettingsPage() {
       ...(budget ? [`今日 AI 花费：${formatEstimatedCost(budget.estimatedCost)}（今日调用 ${budget.usedToday} 次）`] : []),
     ]
     try {
-      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
-      await navigator.clipboard.writeText(lines.join('\n'))
+      const result = await copyTextToClipboard(lines.join('\n'))
+      if (!result.ok) {
+        toast(result.message, 'error')
+        return
+      }
       setCopied(true)
       toast('诊断信息已复制到剪贴板。', 'success')
       window.setTimeout(() => setCopied(false), 2400)
-    } catch {
-      toast('复制失败，请检查剪贴板权限后重试。', 'error')
+    } catch (error) {
+      toast(errorText(error, '复制诊断信息失败，请重试。'), 'error')
     }
   }
 

@@ -9,6 +9,7 @@ import { LearnStore, LearnError } from '../src/host/store.ts'
 import { LearnService } from '../src/host/service.ts'
 import { LearnAI } from '../src/host/ai.ts'
 import { chunkSourceText } from '../src/host/chunking.ts'
+import { renderPdfPages } from '../src/host/render.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const b1Dir = path.join(here, 'fixtures', 'b1-pages')
@@ -931,7 +932,7 @@ test('v0.10 synthetic B1 protocol replay: real six page PNG buffers through real
   } finally { h.cleanup() }
 })
 
-test('v0.10 synthetic B1 PDF E2E: real service renders six pages and real LearnAI replays six questions responses to preview_ready', { skip: process.platform !== 'darwin' }, async () => {
+test('v0.10 synthetic B1 PDF E2E: real service renders six pages and real LearnAI replays six questions responses to preview_ready', async () => {
   // Synthetic protocol replay only. No real provider was called and this is not real-model acceptance.
   const pdf = fs.readFileSync(path.join(b1Dir, 'source.pdf'))
   assert.equal(pdf.length, b1Manifest.source.pdfBytes)
@@ -998,10 +999,23 @@ test('v0.10 synthetic B1 PDF E2E: real service renders six pages and real LearnA
     }
     assert.deepEqual(h.savedImages.map(images => images.length), [1, 1, 1, 1, 1, 1])
     assert.deepEqual(h.savedImages.map(images => images[0].name), b1Manifest.pages.map(page => page.file))
+    // v0.23 renders PDFs with PDFium instead of macOS PDFKit, so PNG bytes no longer reproduce
+    // the historical b1-pages captures (that binding stays covered by the protocol replay test).
+    // Verify the images sent to the AI are fresh, distinct production renders of source.pdf.
+    const renderedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-learn-b1-render-'))
+    let renderedHashes
+    try {
+      const renderedPages = await renderPdfPages(path.join(b1Dir, 'source.pdf'), renderedDir, 2)
+      assert.equal(renderedPages.length, 6)
+      renderedHashes = renderedPages.map(page => sha256(fs.readFileSync(page)))
+    } finally {
+      fs.rmSync(renderedDir, { recursive: true, force: true })
+    }
+    assert.equal(new Set(renderedHashes).size, 6)
     assert.deepEqual(
       h.savedImages.map(images => images[0].sha256),
-      b1Manifest.pages.map(page => page.sha256),
-      'production PDF rendering must reproduce the captured page PNG bytes',
+      renderedHashes,
+      'saved page images must match the current production PDFium renderer output',
     )
 
     const jobs = await h.service.dispatch('ai.jobs', { spaceId: space.id })

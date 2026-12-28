@@ -1062,7 +1062,7 @@ function LearnFrame({ ctx }: { ctx: any }): React.ReactElement {
           </div>
 
           <main ref={mainRef} className={`dsl-main ${view === 'graph' ? 'dsl-main--flush' : ''}`}>
-            <div key={`${view}:${dsl.activeSpace.id}:${dsl.activeTag}`} className={`dsl-page ${view === 'graph' ? 'dsl-page--flush' : ''}`}>
+            <div key={`${view}:${dsl.activeSpace.id}:${dsl.activeTag}`} className={`dsl-page ${view === 'graph' ? 'dsl-page--flush' : ''} ${view === 'quiz' ? 'dsl-page--quiz' : ''}`}>
               <PageBoundary resetKey={`${view}:${dsl.activeSpace.id}:${dsl.activeTag}:${dsl.refreshKey}`}>{page}</PageBoundary>
             </div>
           </main>

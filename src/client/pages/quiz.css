@@ -12,7 +12,9 @@
   padding-top: 20px;
 }
 
-/* The shell wraps views in a .dsl-page; this page owns that layout itself. */
+/* The shell wraps views in a .dsl-page; this page owns that layout itself.
+   .dsl-page--quiz is the WebView fallback for browsers without :has(). */
+.dsl-root .dsl-page.dsl-page--quiz,
 .dsl-root .dsl-page:has(> .dsl-quiz-page) {
   max-width: none;
   padding: 0;
@@ -1447,6 +1449,7 @@
 .dsl-quiz-sheet-card {
   padding: 16px;
   max-height: calc(100vh - 120px);
+  max-height: calc(100dvh - 120px);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;

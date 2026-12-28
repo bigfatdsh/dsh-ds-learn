@@ -1,6 +1,6 @@
 {
   "name": "dsh-ds-learn",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "private": true,
   "type": "module",
   "description": "DeepSeek Learn — DSH 原生学习工作台：学习区、题库、错题库、测验、知识树与掌握度。",
@@ -43,16 +43,21 @@
     "test": "node --test \"test/*.test.mjs\""
   },
   "engines": {
-    "dsh": ">=0.3.0-rc.5 <0.4.0"
+    "dsh": ">=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0"
   },
   "dependencies": {
+    "@hyzyla/pdfium": "3.0.1",
     "@mozilla/readability": "0.6.0",
+    "bmp-js": "0.1.0",
     "csv-parse": "7.0.3",
+    "heic-decode": "2.1.0",
     "katex": "0.16.27",
     "linkedom": "0.18.15",
     "mammoth": "1.13.1",
+    "pngjs": "7.0.0",
     "read-excel-file": "9.3.32",
-    "unpdf": "3.1.0"
+    "unpdf": "3.1.0",
+    "utif": "3.1.0"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",

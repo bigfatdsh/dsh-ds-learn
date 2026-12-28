@@ -1,5 +1,5 @@
 import type {
-  AiBudgetInfo, AttemptAnswer, AttemptInput, ImportBatchPage, KnowledgeEdgeInput, KnowledgeNodeInput,
+  AiBudgetInfo, AttemptAnswer, AttemptInput, ImportBatchPage, ImportCapabilities, ImportSourceMode, KnowledgeEdgeInput, KnowledgeNodeInput,
   QuestionInput, QuizConfig, QuizDraftMeta, QuizSubmission, Settings, ExplanationTarget,
 } from '../shared/types.ts'
 import { RpcError, type LearnRpc, type RpcMethod, type RpcParams, type RpcResult, type RpcTransport } from '../shared/rpc.ts'
@@ -116,8 +116,9 @@ export const api = {
   listImportsPage: (spaceId: string, options?: { limit?: number; cursor?: string }): Promise<ImportBatchPage> => (
     rpc('imports.listPage', { spaceId, ...(options ?? {}) })
   ),
-  previewImport: (spaceId: string, input: { text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('imports.preview', { spaceId, ...input }),
-  startImport: (spaceId: string, input: { title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }) => rpc('imports.start', { spaceId, ...input }),
+  previewImport: (spaceId: string, input: { text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode }) => rpc('imports.preview', { spaceId, ...input }),
+  startImport: (spaceId: string, input: { title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode }) => rpc('imports.start', { spaceId, ...input }),
+  importCapabilities: (spaceId: string): Promise<ImportCapabilities> => rpc('imports.capabilities', { spaceId }),
   getImportJob: (spaceId: string, jobId: string) => rpc('imports.job', { spaceId, jobId }),
   controlImportJob: (spaceId: string, jobId: string, action: 'pause' | 'resume' | 'retry' | 'cancel') => rpc('imports.control', { spaceId, jobId, action }),
   commitImport: (

@@ -6,7 +6,7 @@ import type {
   KnowledgeImportResult, KnowledgeSearchHit, ImportJobState, ImportDeleteImpact, ImportDeleteResult,
   QuestionDeleteImpact, QuestionDeleteResult, KnowledgeDeleteImpact, KnowledgeDeleteResult, AutoConfirmResult,
   ExplanationTarget, ExplanationResult, WrongKnowledgeBackfillResult, ImportSourceRepairResult,
-  TagUsage, TagMutationResult, WorkspaceBindingInfo, WorkspaceOption,
+  TagUsage, TagMutationResult, WorkspaceBindingInfo, WorkspaceOption, ImportCapabilities, ImportSourceMode,
   GraphNodeDeleteImpact, GraphEdgeDeleteImpact,
 } from './types.ts'
 
@@ -26,7 +26,8 @@ export interface SessionOrganizeResult {
 
 export interface LearnRpc {
   'app.bootstrap': { params: Record<string, never>; result: BootstrapPayload }
-  'imports.start': { params: { spaceId: string; title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }; result: ImportJobState }
+  'imports.start': { params: { spaceId: string; title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode }; result: ImportJobState }
+  'imports.capabilities': { params: { spaceId: string }; result: ImportCapabilities }
   'imports.job': { params: { spaceId: string; jobId: string }; result: ImportJobState }
   'imports.control': { params: { spaceId: string; jobId: string; action: 'pause' | 'resume' | 'retry' | 'cancel' }; result: ImportJobState }
   'tags.select': { params: { tag: string }; result: { activeTag: string } }
@@ -90,7 +91,7 @@ export interface LearnRpc {
   'settings.update': { params: { patch: Partial<Settings> }; result: Settings }
   'imports.list': { params: { spaceId: string }; result: ImportBatch[] }
   'imports.listPage': { params: { spaceId: string; limit?: number; cursor?: string }; result: ImportBatchPage }
-  'imports.preview': { params: { spaceId: string; text?: string; url?: string; fileName?: string; mime?: string; base64?: string }; result: ImportPreview }
+  'imports.preview': { params: { spaceId: string; text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode }; result: ImportPreview }
   'imports.commit': { params: { spaceId: string; batchId: string; selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }; allowPartial?: boolean; generateAiSimilar?: boolean }; result: ImportCommitResult }
   'imports.enrich': { params: { spaceId: string; batchId: string; similarPerQuestion?: number }; result: ImportBatch }
   'imports.retryConflicts': { params: { spaceId: string; batchId: string; questionIds?: string[] }; result: ImportBatch }
