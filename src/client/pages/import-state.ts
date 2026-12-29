@@ -2,6 +2,7 @@ import type {
   AiBudgetInfo, ImportBatch, ImportBatchStatus, ImportChunkFailure, ImportDeleteImpact, ImportDeleteResult,
   ImportCapabilities, ImportEnrichment, ImportEnrichmentState, ImportPreview, ImportSourceMode, ImportSourceRepairResult,
 } from '../../shared/types.ts'
+import { unsupportedExtensionReason } from '../../shared/import-file-identity.ts'
 
 export type StatusTone = 'neutral' | 'info' | 'warning' | 'error' | 'success' | 'ai'
 export type StatusIcon = 'clock' | 'sparkles' | 'eye' | 'alert' | 'close' | 'check' | 'undo' | 'info'
@@ -892,7 +893,15 @@ export function importAcceptValue(capabilities?: ImportCapabilities | null): str
   const specs = IMPORT_FORMAT_SPECS.filter(spec => !spec.heic || heic)
   const extensions = specs.flatMap(spec => spec.extensions.map(ext => `.${ext}`))
   const mimes = specs.flatMap(spec => spec.mimes)
-  return [...extensions, ...mimes].join(',')
+  // Android providers commonly report octet-stream / WPS MIME and may hide a real suffix
+  // behind .bin/.tmp. Include those so the picker does not filter out files the Host can sniff.
+  const probeExtensions = ['.bin', '.tmp']
+  const probeMimes = [
+    'application/octet-stream',
+    'application/wps-office.docx', 'application/wps-office.xlsx', 'application/wps-office.pdf',
+    'application/vnd.wps-office.docx', 'application/vnd.wps-office.xlsx',
+  ]
+  return [...new Set([...extensions, ...probeExtensions, ...mimes, ...probeMimes])].join(',')
 }
 
 export function importFileHint(capabilities?: ImportCapabilities | null): string {
@@ -914,7 +923,15 @@ export function validateImportFileFormat(
   capabilities?: ImportCapabilities | null,
 ): string | null {
   const spec = resolveImportSpec(file)
-  if (!spec) return `不支持这种文件格式。请选择 ${importFileHint(capabilities)} 文件。`
+  if (!spec) {
+    // Android content:// providers often hide the suffix and send octet-stream. Ambiguous
+    // names (no suffix, .bin/.tmp, unknown suffix) are deferred to the host, which sees the
+    // bytes and can distinguish DOCX/XLSX/PDF by content. Clearly unsupported suffixes stay
+    // blocked before upload.
+    const extension = normalizeImportExtension(file?.name)
+    if (unsupportedExtensionReason(extension)) return `不支持这种文件格式。请选择 ${importFileHint(capabilities)} 文件。`
+    return null
+  }
   if (spec.heic && !importHeicConvertAvailable(capabilities)) return IMPORT_HEIC_UNSUPPORTED_MESSAGE
   if (capabilities) {
     if (spec.category === 'pdf' && capabilities.page?.pdf === false && capabilities.text?.pdf === false) {

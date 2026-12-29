@@ -580,7 +580,7 @@ export interface ImportPreview {
   /** Chunk-level model coverage for the AI-only import pipeline. */
   coverage?: { totalChunks: number; analyzedChunks: number; failedChunks: number[] }
   /** Full source will be saved to the knowledge base when this preview is committed. */
-  documentPlan?: { title: string; kind: 'file' | 'share' | 'text'; tags: string[]; chunkCount: number; charCount?: number; docType?: string; outline?: string[]; inputMode?: 'text' | 'pages'; pageCount?: number }
+  documentPlan?: { title: string; kind: 'file' | 'share' | 'text'; tags: string[]; chunkCount: number; charCount?: number; docType?: string; outline?: string[]; inputMode?: 'text' | 'pages'; pageCount?: number; qualityMode?: 'quality' | 'quick' }
 }
 
 export type ImportBatchStatus =
@@ -637,7 +637,7 @@ export interface ImportJobProgress {
   unanswered?: number
   matchedFile?: number
   matchedKnowledge?: number
-  stage?: 'classify' | 'analyzing' | 'matching_file' | 'matching_knowledge' | 'answering' | 'merging' | 'ready' | 'partial' | 'blocked'
+  stage?: 'classify' | 'analyzing' | 'matching_file' | 'matching_knowledge' | 'answering' | 'merging' | 'ready' | 'partial' | 'blocked' | 'paused'
   message?: string
   /** Per-chunk, redacted failure details surfaced to the UI. */
   chunkFailures?: ImportChunkFailure[]

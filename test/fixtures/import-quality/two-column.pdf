@@ -1,0 +1,58 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Length 1470 >>
+stream
+BT /F2 15 Tf 50 752 Td (Two-column text PDF - synthetic fixture) Tj ET
+BT /F1 10 Tf 50 732 Td (For text-extraction reading-order regression only. No real personal data.) Tj ET
+BT /F2 12 Tf 50 696 Td (LEFT COLUMN) Tj ET
+BT /F1 10 Tf 50 672 Td (1. Which device is an input device?) Tj ET
+BT /F1 10 Tf 50 654 Td (A. Monitor   B. Keyboard   C. Printer   D. Speaker) Tj ET
+BT /F1 10 Tf 50 636 Td (Correct answer: B) Tj ET
+BT /F1 10 Tf 50 606 Td (2. Which device is an output device?) Tj ET
+BT /F1 10 Tf 50 588 Td (A. Keyboard   B. Mouse   C. Monitor   D. Scanner) Tj ET
+BT /F1 10 Tf 50 570 Td (Correct answer: C) Tj ET
+BT /F1 10 Tf 50 540 Td (3. True or false: a byte has 8 bits.) Tj ET
+BT /F1 10 Tf 50 522 Td (Correct answer: True) Tj ET
+BT /F2 12 Tf 330 696 Td (RIGHT COLUMN) Tj ET
+BT /F1 10 Tf 330 672 Td (4. Which one is a storage device?) Tj ET
+BT /F1 10 Tf 330 654 Td (A. Monitor   B. Mouse   C. Hard disk   D. Scanner) Tj ET
+BT /F1 10 Tf 330 636 Td (Correct answer: C) Tj ET
+BT /F1 10 Tf 330 606 Td (5. Which one is an input device?) Tj ET
+BT /F1 10 Tf 330 588 Td (A. Printer   B. Microphone   C. Monitor   D. Speaker) Tj ET
+BT /F1 10 Tf 330 570 Td (Correct answer: B) Tj ET
+BT /F1 10 Tf 330 540 Td (6. Which one is an output device?) Tj ET
+BT /F1 10 Tf 330 522 Td (A. Keyboard   B. Scanner   C. Mouse   D. Printer) Tj ET
+BT /F1 10 Tf 330 504 Td (Correct answer: D) Tj ET
+BT /F1 9 Tf 50 72 Td (Synthetic fixture generated for dsh-ds-learn import-quality tests.) Tj ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000257 00000 n 
+0000000354 00000 n 
+0000000456 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1977
+%%EOF

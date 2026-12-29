@@ -1,6 +1,36 @@
 # DS Learn 验证记录（2026-12-26）
 
-> **当前状态指引（2026-12-28，v0.23.0）**：当前版本是「跨平台导入引擎与移动端兼容」（`package.json` / `APP_VERSION` = 0.23.0），离线 **584/584**（0 skipped）通过、build 成功、check **56/56**；PDF 改 `@hyzyla/pdfium` WASM、Office 优先 `officeKit.convert` + PDFium、HEIC/BMP/TIFF 纯 JS/WASM，移除系统命令依赖；新增 `imports.capabilities` 与 `sourceMode` auto/page/text；移动端下载分享/剪贴板/作答图片压缩/布局兼容；`engines` 扩到 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`。本机重装 applied / 0.23.0；纯 WASM fixture 在 macOS Node 24 实测通过，**未在 Windows/Android 真机运行、未做带认证 RPC probe、未 live 调用 officeKit.convert/legacy kit；GitHub Actions 已实际运行（Ubuntu、Windows 通过；macOS 在较早运行通过、最新一次 runner 排队超时，见 Actions）**；本轮未写真实数据/AI；真实库只读 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0；本文件旧章节保留。
+> **当前状态指引（2026-12-29，v0.24.0）**：当前版本是「导入解析质量与 Android/Windows 适配」（`package.json` / `APP_VERSION` = 0.24.0，分支 `feat/import-quality-cross-platform-v0.24.0`）。离线 **733/733**、`tsc --noEmit` exit 0、build 成功、`scripts/check.mjs` **58/58**；新增统一答案契约、表格/两栏/集中答案区解析、文件内容识别、GBK/UTF-16 解码、质量后检与分块上传。**本轮未调用真实 AI、未写真实库；Android 真机与 Windows 真实宿主未运行。** 以下旧条目为历史证据；详见下方 v0.24.0 章节。
+>
+> **历史状态指引（2026-12-28，v0.23.0）**：当前版本是「跨平台导入引擎与移动端兼容」（`package.json` / `APP_VERSION` = 0.23.0），离线 **584/584**（0 skipped）通过、build 成功、check **56/56**；PDF 改 `@hyzyla/pdfium` WASM、Office 优先 `officeKit.convert` + PDFium、HEIC/BMP/TIFF 纯 JS/WASM，移除系统命令依赖；新增 `imports.capabilities` 与 `sourceMode` auto/page/text；移动端下载分享/剪贴板/作答图片压缩/布局兼容；`engines` 扩到 `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`。本机重装 applied / 0.23.0；纯 WASM fixture 在 macOS Node 24 实测通过，**未在 Windows/Android 真机运行、未做带认证 RPC probe、未 live 调用 officeKit.convert/legacy kit；GitHub Actions 已实际运行（Ubuntu、Windows 通过；macOS 在较早运行通过、最新一次 runner 排队超时，见 Actions）**；本轮未写真实数据/AI；真实库只读 601 题 / 10 quizzes / 39 attempts / 11 wrong / 563 ai_jobs / pending 0；本文件旧章节保留。
+
+## v0.24.0 — 2026-12-29（导入解析质量与 Android/Windows 适配）
+
+- 统一答案契约：`src/shared/answer-contract.ts`；`service.ts` 质量后检/提交前/快速模式，`store.ts` 创建/更新，AI 变式/补答/相似题严格模式全部接入。
+- 多选硬约束：至少 2 个互不重复的合法选项 key；显式多选仅 1 个 key 保留原答案并标 `answerStatus='conflict'`、`status='needs_review'`，不再进入 `active + ready/autoGradable`。旧 `answerText` 与结构化答案不一致记 `ANSWER_TEXT_MISMATCH` 并阻止自动判分。
+- 来源解析：跨行/多分隔符/解析与答案分离、章节与重复题号、集中答案区、表格 `|` 行与 Word 表格整行展开；`document-text.ts` 统一 DOCX 表格、PDF 两栏、XLSX v9 与 UTF-8/UTF-16/GB18030 解码；XLSX/CSV/HTML 可回查。
+- 文件识别：`import-file-identity.ts` 魔数/OOXML 结构优先；Android 无后缀、`.bin/.tmp`、`octet-stream`、WPS MIME 可用；Host 保存规范后缀。
+- 质量后检：全部块完成后保持 `analyzing`，执行来源核对、答案契约、文本模式缺答案双解与再次校验，再置终态；`qualityMode:'quick'` 跳过来源核对/双解但仍执行契约校验。
+- Android 分块上传：`imports.uploadChunk`/`imports.cancelUpload`，客户端 ≥1MB 两遍流式读取、增量 CRC32、逐块上传；Host 分片落盘、长度/CRC/大小校验与 TTL 清理；旧 base64 RPC 兼容。
+- 取证夹具：`test/fixtures/import-quality/` 全为合成数据（最大单文件 38,012 B）；覆盖 Word 表格多选/多选单答案冲突/跨行答案、XLSX 多 sheet、GBK/UTF-16/UTF-8/CRLF 文本、Android `.bin` DOCX、两栏文字 PDF。
+
+### 已执行离线证据（2026-12-29，macOS，Node v24.22.3）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| TypeScript | `node node_modules/typescript/bin/tsc --noEmit` | exit 0 |
+| 全量测试 | `node --test --test-timeout=180000 test/*.test.mjs` | 733 tests / 733 pass / 0 fail / 0 skipped |
+| 构建 | `node scripts/build.mjs` | 成功；index.js / client.js / tools.js 已重建 |
+| 静态门禁 | `node scripts/check.mjs` | ok 58 / failures [] |
+| 空白检查 | `git diff --check` | exit 0 |
+| 新端到端测试 | `node --test test/import-quality-pipeline.test.mjs` | 5/5（多选冲突入库阻断、quick 仍校验、Android .bin 表格 DOCX 修复、GBK/UTF-16 解码、分块上传与损坏分块） |
+
+### 未验证/边界
+
+- Android 真机（文件选择器、content URI 无后缀、低内存 42MB、WebView 分块上传）与 Windows 真实 DSH 宿主（`officeKit` 转换/失败降级、文件选择器）未在本轮运行；CI/Node 测试不能替代真机/宿主验证。
+- 真实 AI provider 的新提示词效果、真实库写入/迁移未执行；本轮没有针对真实库 `choice=["A"]` 的题目做自动修复，修复需在后续用户触发的 `imports.repairSource` 或重新导入中验证。
+- 页面模式（图片/扫描件）预览前不做缺答案双解；提交后仍由 v0.12 后台 AI 补全；页面模式来源修复仅在上传原文件有可提取文本时生效。
+- 全文转写、文档分类、知识点/关系抽取、AI 答案区语义匹配、知识库答案匹配仍未默认自动执行。
 
 ## v0.23.0 — 2026-12-28（跨平台导入引擎与移动端兼容；`package.json` / `APP_VERSION` = 0.23.0）
 

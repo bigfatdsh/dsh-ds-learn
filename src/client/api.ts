@@ -116,8 +116,12 @@ export const api = {
   listImportsPage: (spaceId: string, options?: { limit?: number; cursor?: string }): Promise<ImportBatchPage> => (
     rpc('imports.listPage', { spaceId, ...(options ?? {}) })
   ),
-  previewImport: (spaceId: string, input: { text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode }) => rpc('imports.preview', { spaceId, ...input }),
-  startImport: (spaceId: string, input: { title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode }) => rpc('imports.start', { spaceId, ...input }),
+  previewImport: (spaceId: string, input: { text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode; uploadId?: string; uploadChecksum?: string; qualityMode?: 'quality' | 'quick' }) => rpc('imports.preview', { spaceId, ...input }),
+  startImport: (spaceId: string, input: { title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode; uploadId?: string; uploadChecksum?: string; qualityMode?: 'quality' | 'quick' }) => rpc('imports.start', { spaceId, ...input }),
+  uploadImportChunk: (spaceId: string, input: { uploadId: string; index: number; base64: string; checksum?: string; fileName?: string; mime?: string; size?: number; chunkSize?: number; chunkCount?: number; sourceMode?: ImportSourceMode }) => (
+    rpc('imports.uploadChunk', { spaceId, ...input })
+  ),
+  cancelImportUpload: (spaceId: string, uploadId: string) => rpc('imports.cancelUpload', { spaceId, uploadId }),
   importCapabilities: (spaceId: string): Promise<ImportCapabilities> => rpc('imports.capabilities', { spaceId }),
   getImportJob: (spaceId: string, jobId: string) => rpc('imports.job', { spaceId, jobId }),
   controlImportJob: (spaceId: string, jobId: string, action: 'pause' | 'resume' | 'retry' | 'cancel') => rpc('imports.control', { spaceId, jobId, action }),

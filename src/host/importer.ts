@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { MAX_IMPORT_FILE_BYTES } from '../shared/types.ts'
 import { LearnError } from './store.ts'
-import { extractDocxText } from './import-source-repair.ts'
+import { decodeTextBuffer, extractDocxStructuredText, extractImportDocumentByFormat } from './document-text.ts'
 
 export function stripHtml(html: string): { title: string; text: string } {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
@@ -77,41 +77,30 @@ export async function textFromBuffer(name: string, mime: string, buffer: Buffer)
     try {
       // @ts-ignore optional dependency resolved at build time
       const { parse } = await import('csv-parse/sync')
-      const rows: unknown[][] = parse(buffer.toString('utf8'), { bom: true, relax_column_count: true, skip_empty_lines: true, delimiter: ext === '.tsv' ? '\t' : ',' })
+      const rows: unknown[][] = parse(decodeTextBuffer(buffer).text, { bom: true, relax_column_count: true, skip_empty_lines: true, delimiter: ext === '.tsv' ? '\t' : ',' })
       return { text: tableToMarkdown(rows), warnings }
     } catch (error: any) {
       throw new LearnError('CSV_PARSE_FAILED', `CSV 解析失败：${error?.message ?? '未知错误'}`)
     }
   }
   if (TEXT_EXT.includes(ext) || mime.startsWith('text/')) {
-    let text = buffer.toString('utf8')
+    let text = decodeTextBuffer(buffer).text
     if (ext === '.html' || ext === '.htm' || mime.includes('html')) text = stripHtml(text).text
     return { text, warnings }
   }
   if (ext === '.docx' || mime.includes('wordprocessingml')) {
     try {
-      return { text: extractDocxText(buffer), warnings }
+      return { text: extractDocxStructuredText(buffer), warnings }
     } catch (error: any) {
       throw new LearnError('DOCX_PARSE_FAILED', `Word 文档解析失败：${error?.message ?? '未知错误'}`)
     }
   }
   if (ext === '.pdf' || mime === 'application/pdf') {
     try {
-      // @ts-ignore optional dependency resolved at build time
-      const { extractTextItems, extractText, getDocumentProxy } = await import('unpdf')
-      const pdf: any = await getDocumentProxy(new Uint8Array(buffer))
-      const totalPages = Number(pdf.numPages ?? 0)
-      if (totalPages > 1000) throw new LearnError('PDF_TOO_LONG', 'PDF 超过 1000 页，请拆分后再导入。')
-      const result: any = await extractTextItems(pdf)
-      let pages: string[] = Array.isArray(result.items) ? result.items.map((items: any[]) => reconstructPdfPageText(items)) : []
-      if (!pages.some(p => p.trim())) {
-        // Fallback for unusual PDFs where structured text items are unavailable.
-        const legacy: any = await extractText(pdf, { mergePages: false })
-        pages = Array.isArray(legacy.text) ? legacy.text : [String(legacy.text ?? '')]
-      }
-      const text = pages.map((t, i) => `\n第 ${i + 1} 页\n${t}`).join('\n').replace(/\n{3,}/g, '\n\n').trim()
-      await pdf.destroy?.()
-      if (!text.replace(/第 \d+ 页/g, '').trim()) {
+      const result = await extractImportDocumentByFormat('pdf', buffer)
+      if ((result.pages?.length ?? 0) > 1000) throw new LearnError('PDF_TOO_LONG', 'PDF 超过 1000 页，请拆分后再导入。')
+      const text = String(result.text ?? '')
+      if (!result.hasText) {
         warnings.push('这个 PDF 没有可提取的文字，可能是扫描件。请将题目截图发给 AI 导师识别，或先 OCR 后再导入。')
       }
       return { text, warnings }
@@ -122,19 +111,8 @@ export async function textFromBuffer(name: string, mime: string, buffer: Buffer)
   }
   if (ext === '.xlsx' || ext === '.xls' || mime.includes('spreadsheet')) {
     try {
-      // @ts-ignore optional dependency resolved at build time
-      const mod: any = await import('read-excel-file/node')
-      const readXlsxFile = mod.default ?? mod
-      const loaded = await readXlsxFile(buffer, { getSheets: true })
-      const lines: string[] = []
-      for (const sheet of (Array.isArray(loaded) ? loaded : [])) {
-        const sheetName = String(sheet?.sheet ?? sheet?.name ?? 'Sheet')
-        lines.push(`# ${sheetName}`)
-        const rows: any[] = Array.isArray(sheet?.data) ? sheet.data : []
-        const tabular = tableToMarkdown(rows)
-        lines.push(tabular)
-      }
-      return { text: lines.join('\n'), warnings }
+      const result = await extractImportDocumentByFormat('xlsx', buffer)
+      return { text: result.text, warnings }
     } catch (error: any) {
       throw new LearnError('XLSX_PARSE_FAILED', `表格解析失败：${error?.message ?? '未知错误'}`)
     }

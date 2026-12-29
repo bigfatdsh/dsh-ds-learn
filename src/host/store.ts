@@ -13,7 +13,9 @@ import type {
   SessionMeta, KnowledgeDoc, KnowledgeDocSummary, KnowledgeChunk, KnowledgeSearchHit,
 } from '../shared/types.ts'
 import { coerceSettings, SETTINGS_KEYS } from '../shared/defaults.ts'
-import { deriveWrongState, gradeObjective, isAutoGradable, normalizeAnswerText, normalizeChoice, parseBoolean } from '../shared/grading.ts'
+import { deriveWrongState, gradeObjective, parseBoolean } from '../shared/grading.ts'
+import { answerSpecHasContent, answerTextFromSpec, parseChoiceKeys, validateQuestionAnswer } from '../shared/answer-contract.ts'
+import type { AnswerValidation } from '../shared/answer-contract.ts'
 import { buildMasteryEvidence, computeMastery, wrongStatesByQuestion } from '../shared/mastery.ts'
 import { calculateAiCost, roundAiCost } from '../shared/ai-pricing.ts'
 import {
@@ -406,11 +408,14 @@ function normalizeOptions(raw: unknown): QuestionOption[] {
   return out.sort((a, b) => a.key.localeCompare(b.key))
 }
 
-function normalizeMultipleChoice(raw: unknown): string[] {
-  let values: string[] = []
-  if (Array.isArray(raw)) values = raw.map(v => String(v).trim().toUpperCase()).filter(Boolean)
-  else if (typeof raw === 'string') values = raw.toUpperCase().match(/[A-H]/g) ?? []
-  return [...new Set(values)].sort()
+/** Only an absent/blank choice counts as empty; malformed values stay structured so validation can reject them. */
+function isChoiceStructureEmpty(value: unknown): boolean {
+  if (value === undefined || value === null) return true
+  if (typeof value === 'string') return value.trim() === ''
+  if (Array.isArray(value)) {
+    return value.every(item => item === undefined || item === null || (typeof item === 'string' && item.trim() === ''))
+  }
+  return false
 }
 
 function inferType(raw: any, options: QuestionOption[]): QuestionType {
@@ -432,6 +437,46 @@ interface NormalizedQuestion {
   autoGradable: boolean
 }
 
+/**
+ * An objective question that cannot be normalized may be kept for editing/review, but it must
+ * never stay `active + ready` or claim to be auto-gradable (manual edits, adopt/confirm, AI).
+ */
+function enforceObjectiveAnswerState(
+  n: NormalizedQuestion,
+  status: Question['status'],
+  answerStatus: Question['answerStatus'] | null | undefined,
+): { status: Question['status']; answerStatus: Question['answerStatus'] | null | undefined } {
+  if (answerStatus === 'conflict' && status === 'active') status = 'needs_review'
+  if (!['single', 'multiple', 'true_false', 'fill', 'numeric'].includes(n.type) || n.autoGradable) {
+    return { status, answerStatus }
+  }
+  const hasAnswer = answerSpecHasContent(n.answer) || Boolean(n.answerText)
+  // Preserve an explicit conflict state (e.g. AI two-answer conflict with an empty answer field).
+  return { status: 'needs_review', answerStatus: answerStatus === 'conflict' || hasAnswer ? 'conflict' : 'needs_review' }
+}
+
+/**
+ * Validate a normalized spec with the shared answer contract. The stored answerText is always
+ * regenerated from the spec, so a stale rawAnswerText mismatch is already repaired; re-validate
+ * against the normalized text so only structural/option defects keep autoGradable false.
+ */
+function validateNormalizedSpec(
+  type: QuestionType,
+  options: QuestionOption[],
+  rawSpec: Record<string, unknown>,
+  rawText: string,
+): AnswerValidation {
+  let validation = validateQuestionAnswer(type, options, rawSpec, rawText, { allowIncomplete: true })
+  if (
+    !validation.ok && validation.hasAnswer && !validation.conflict
+    && validation.issues.length > 0
+    && validation.issues.every(issue => issue.code === 'ANSWER_TEXT_MISMATCH')
+  ) {
+    validation = validateQuestionAnswer(type, options, rawSpec, validation.answerText, { allowIncomplete: true })
+  }
+  return validation
+}
+
 function normalizeQuestionCore(input: Partial<QuestionInput> & { content?: string; answer?: any; answerText?: string; options?: any; type?: any }): NormalizedQuestion {
   let content = String(input.content ?? '').trim()
   if (!content) throw new LearnError('EMPTY_CONTENT', '题目内容不能为空。')
@@ -447,48 +492,63 @@ function normalizeQuestionCore(input: Partial<QuestionInput> & { content?: strin
   if (type !== 'single' && type !== 'multiple') options = []
   const rawAnswer = input.answer && typeof input.answer === 'object' ? input.answer : {}
   const rawText = String(input.answerText ?? rawAnswer.reference ?? '').trim()
-  const spec: AnswerSpec = { type }
-  if (type === 'single') {
-    let choice = normalizeChoice(rawAnswer.choice)
-    if (!choice && rawText) choice = rawText.trim().toUpperCase().match(/^[A-H]/)?.[0] ?? ''
-    if (choice) spec.choice = choice
-  } else if (type === 'multiple') {
-    const choice = normalizeMultipleChoice(rawAnswer.choice ?? rawText)
-    if (choice.length) spec.choice = choice
+  let spec: AnswerSpec
+  let autoGradable = false
+  if (type === 'single' || type === 'multiple') {
+    const optionKeys = options.map(option => option.key)
+    // Structured choice is authoritative. Only a genuinely empty structure falls back to
+    // strict parsing of answerText (never a letter scan over explanatory prose).
+    let rawChoice: unknown = rawAnswer.choice
+    if (isChoiceStructureEmpty(rawChoice) && rawText) {
+      const parsed = parseChoiceKeys(rawText, optionKeys)
+      if (parsed.keys.length > 0) {
+        rawChoice = type === 'single' && parsed.keys.length === 1 ? parsed.keys[0] : parsed.keys
+      }
+    }
+    const validation = validateNormalizedSpec(type, options, { type, choice: rawChoice }, rawText)
+    spec = (validation.answer ?? { type }) as AnswerSpec
+    autoGradable = validation.ok
   } else if (type === 'true_false') {
-    const b = parseBoolean(rawAnswer.choice ?? rawAnswer.boolean ?? rawText)
-    if (b !== null) spec.choice = b ? 'true' : 'false'
+    const choice = rawAnswer.choice ?? rawAnswer.boolean ?? rawText
+    const validation = validateNormalizedSpec(type, [], { type, choice }, rawText)
+    spec = (validation.answer ?? { type }) as AnswerSpec
+    autoGradable = validation.ok
   } else if (type === 'fill') {
-    const accepted = asStringArray(rawAnswer.accepted ?? [])
-    if (accepted.length === 0 && rawText) accepted.push(rawText)
-    spec.accepted = [...new Set(accepted.map(s => String(s).trim()).filter(Boolean))]
-    if (rawAnswer.caseSensitive === true) spec.caseSensitive = true
+    const rawAccepted: unknown[] = Array.isArray(rawAnswer.accepted) ? rawAnswer.accepted : []
+    const hasUsableAccepted = rawAccepted.some(item =>
+      typeof item === 'string' ? item.trim() !== '' : (typeof item === 'number' && Number.isFinite(item)))
+    const accepted = !hasUsableAccepted && rawText ? [...rawAccepted, rawText] : rawAccepted
+    const validation = validateNormalizedSpec(type, [], {
+      type,
+      accepted,
+      ...(rawAnswer.caseSensitive === true ? { caseSensitive: true } : {}),
+    }, rawText)
+    spec = (validation.answer ?? { type }) as AnswerSpec
+    autoGradable = validation.ok
   } else if (type === 'numeric') {
     const rawValue = rawAnswer.value ?? rawText
     const value = Number(String(rawValue ?? '').normalize('NFKC').replace(/[,，\s]/g, ''))
-    if (Number.isFinite(value) && String(rawValue ?? '').trim() !== '') spec.value = value
+    const numericSpec: Record<string, unknown> = { type }
+    if (Number.isFinite(value) && String(rawValue ?? '').trim() !== '') numericSpec.value = value
     const tolerance = Number(rawAnswer.tolerance)
-    if (Number.isFinite(tolerance) && tolerance >= 0) spec.tolerance = tolerance
-    if (rawAnswer.unit) spec.unit = String(rawAnswer.unit)
+    if (Number.isFinite(tolerance) && tolerance >= 0) numericSpec.tolerance = tolerance
+    if (rawAnswer.unit) numericSpec.unit = String(rawAnswer.unit)
+    const validation = validateNormalizedSpec(type, [], numericSpec, rawText)
+    spec = (validation.answer ?? { type }) as AnswerSpec
+    autoGradable = validation.ok
   } else {
-    if (rawAnswer.reference) spec.reference = String(rawAnswer.reference)
-    if (rawAnswer.rubric) spec.rubric = String(rawAnswer.rubric)
-    if (rawAnswer.rubric) spec.rubric = String(rawAnswer.rubric)
+    const subjectiveSpec: Record<string, unknown> = { type }
+    if (rawAnswer.reference) subjectiveSpec.reference = String(rawAnswer.reference)
+    if (rawAnswer.rubric) subjectiveSpec.rubric = String(rawAnswer.rubric)
+    if (subjectiveSpec.reference === undefined && rawText) subjectiveSpec.reference = rawText
+    const validation = validateQuestionAnswer(type, [], subjectiveSpec, undefined, { allowIncomplete: true })
+    const normalized = (validation.answer ?? {}) as Record<string, unknown>
+    spec = { type }
+    if (typeof normalized.reference === 'string' && normalized.reference.trim()) spec.reference = normalized.reference.trim()
+    if (typeof normalized.rubric === 'string' && normalized.rubric.trim()) spec.rubric = normalized.rubric.trim()
+    autoGradable = false
   }
-  if (spec.reference === undefined && rawText && !['single', 'multiple', 'true_false'].includes(type)) spec.reference = rawText
-  let autoGradable = isAutoGradable(type)
-  if (type === 'single') autoGradable = options.length >= 2 && Boolean(spec.choice) && options.some(o => o.key === spec.choice)
-  else if (type === 'multiple') autoGradable = options.length >= 2 && Array.isArray(spec.choice) && spec.choice.length > 0 && spec.choice.every(k => options.some(o => o.key === k))
-  else if (type === 'true_false') autoGradable = parseBoolean(spec.choice) !== null
-  else if (type === 'fill') autoGradable = (spec.accepted?.length ?? 0) > 0
-  else if (type === 'numeric') autoGradable = Number.isFinite(spec.value)
-  let answerText = rawText
-  if (!answerText) {
-    if (type === 'single' || type === 'multiple') answerText = Array.isArray(spec.choice) ? spec.choice.join('、') : String(spec.choice ?? '')
-    else if (type === 'true_false') answerText = spec.choice === 'true' ? '正确' : spec.choice === 'false' ? '错误' : ''
-    else if (type === 'fill') answerText = spec.accepted?.[0] ?? ''
-    else if (type === 'numeric' && spec.value !== undefined) answerText = `${spec.value}${spec.unit ? ' ' + spec.unit : ''}`
-  }
+  const answerText = answerTextFromSpec(spec)
   return { content, type, options, answer: spec, answerText, autoGradable }
 }
 
@@ -1334,6 +1394,9 @@ export class LearnStore {
     const n = normalizeQuestionCore(input)
     const now = nowIso()
     const fp = questionFingerprint(n)
+    const defaultStatus: Question['status'] = n.autoGradable || ['short', 'essay', 'calculation'].includes(n.type) ? 'active' : 'needs_review'
+    const enforced = enforceObjectiveAnswerState(n, input.status ?? defaultStatus, input.answerStatus ?? null)
+    const autoGradable = n.autoGradable && enforced.answerStatus !== 'conflict' && enforced.answerStatus !== 'needs_review'
     if (!opts.allowDuplicate) {
       const dup = this.one<Row>('SELECT * FROM questions WHERE space_id=? AND fingerprint=? AND status != ? ORDER BY created_at ASC LIMIT 1', input.spaceId, fp, 'archived')
       if (dup) {
@@ -1358,9 +1421,9 @@ export class LearnStore {
         id, input.spaceId, input.sessionId ?? null, n.content, n.type, JSON.stringify(n.options), JSON.stringify(n.answer), n.answerText,
         String(input.explanation ?? '').trim(), subject, JSON.stringify(tags), difficulty, JSON.stringify(source),
         aiGenerated ? 1 : 0, input.parentQuestionId ?? null, fp,
-        input.status ?? (n.autoGradable || n.type === 'short' || n.type === 'essay' || n.type === 'calculation' ? 'active' : 'needs_review'),
-        n.autoGradable ? 1 : 0,
-        input.answerSource ?? null, input.answerStatus ?? null, input.answerConfidence ?? null, input.answerVerifiedAt ?? null,
+        enforced.status,
+        autoGradable ? 1 : 0,
+        input.answerSource ?? null, enforced.answerStatus ?? null, input.answerConfidence ?? null, input.answerVerifiedAt ?? null,
         input.answerReasoning ?? null, input.answerDraft ?? null, input.answerEvidence ?? null, input.answerRef ?? null,
         now, now,
       )
@@ -1412,6 +1475,10 @@ export class LearnStore {
     mergedInput.answerEvidence = patch.answerEvidence ?? (answerEdited ? undefined : existing.answerEvidence) ?? null
     mergedInput.answerRef = patch.answerRef ?? (answerEdited ? undefined : existing.answerRef) ?? null
     const n = normalizeQuestionCore(mergedInput)
+    const enforced = enforceObjectiveAnswerState(n, mergedInput.status, mergedInput.answerStatus)
+    mergedInput.status = enforced.status
+    mergedInput.answerStatus = enforced.answerStatus
+    const autoGradable = n.autoGradable && enforced.answerStatus !== 'conflict' && enforced.answerStatus !== 'needs_review'
     const fp = questionFingerprint(n)
     const now = nowIso()
     this.tx(() => {
@@ -1424,7 +1491,7 @@ export class LearnStore {
         String(mergedInput.explanation ?? '').trim(), String(mergedInput.subject ?? '').trim(),
         JSON.stringify(normalizeTags(mergedInput.tags)), mergedInput.sessionId ?? null, clampDifficulty(mergedInput.difficulty),
         JSON.stringify(mergedInput.source ?? { kind: 'manual' }), mergedInput.aiGenerated ? 1 : 0,
-        mergedInput.parentQuestionId ?? null, fp, mergedInput.status, n.autoGradable ? 1 : 0,
+        mergedInput.parentQuestionId ?? null, fp, mergedInput.status, autoGradable ? 1 : 0,
         mergedInput.answerSource ?? null, mergedInput.answerStatus ?? null, mergedInput.answerConfidence ?? null,
         mergedInput.answerVerifiedAt ?? null, mergedInput.answerReasoning ?? null, mergedInput.answerDraft ?? null,
         mergedInput.answerEvidence ?? null, mergedInput.answerRef ?? null,

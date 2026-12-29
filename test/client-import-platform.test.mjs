@@ -44,9 +44,11 @@ test('file input accepts extensions plus MIME types, and HEIC disappears when un
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'text/csv', 'text/markdown', 'text/plain', 'application/json',
+    'application/octet-stream', 'application/wps-office.docx', 'application/wps-office.xlsx',
   ]) {
     assert.ok(accept.split(',').includes(mime), `accept should include ${mime}`)
   }
+  assert.ok(accept.split(',').includes('.bin'), 'content:// placeholder suffix stays selectable')
 
   const restricted = caps({ imageConvert: { heic: false } })
   const restrictedAccept = importAcceptValue(restricted)
@@ -71,8 +73,11 @@ test('format validation falls back to MIME for missing or unknown extensions (An
 
   const unsupported = validateImportFileFormat({ name: 'archive.zip', type: 'application/zip' }, caps())
   assert.match(unsupported, /不支持这种文件格式/)
-  const unsupportedNoMime = validateImportFileFormat({ name: 'no-extension', type: '' }, caps())
-  assert.match(unsupportedNoMime, /不支持这种文件格式/)
+  assert.equal(validateImportFileFormat({ name: 'no-extension', type: '' }, caps()), null,
+    'Android content URI without suffix/MIME is deferred to host content sniffing')
+  assert.equal(validateImportFileFormat({ name: 'opaque.bin', type: 'application/octet-stream' }, caps()), null,
+    'generic binary MIME is deferred to host content sniffing')
+  assert.match(validateImportFileFormat({ name: 'old.doc', type: 'application/msword' }, caps()), /不支持这种文件格式/)
   const unsupportedWithRestrictedHeic = validateImportFileFormat({ name: 'archive.zip', type: 'application/zip' }, caps({ imageConvert: { heic: false } }))
   assert.ok(!unsupportedWithRestrictedHeic.includes('.heic'), 'error hint should not advertise HEIC when unsupported')
   assert.ok(!unsupportedWithRestrictedHeic.includes('image/heic'))

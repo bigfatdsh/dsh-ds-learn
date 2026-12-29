@@ -4,6 +4,15 @@
 > 代码基线：**`d84b2ab`**（v0.23.0，分支 `feat/cross-platform-import-v0.23.0`，已推送并与 origin 同步）。本交接文档提交后 HEAD 会前移，**当前提交以 `git log -1` 为准**。
 > v0.9.0 的旧导入修复转接文档和 G0–G6 任务流程已移到 [archive/](./archive/README.md)，**只作历史，不要按它执行**。历史演进详见 [verification.md](./verification.md) 和 [CHANGELOG.md](../CHANGELOG.md)。
 
+## 0-A. 2026-12-29 v0.24.0 接续更新（优先阅读）
+
+- 当前分支：`feat/import-quality-cross-platform-v0.24.0`（基于 `a372c48` / v0.23.0）；`package.json` 与 `APP_VERSION` = **0.24.0**。
+- 已完成：统一答案契约（`src/shared/answer-contract.ts`）、来源解析器 v2（跨行/表格/集中答案区/章节题号）、共享文档提取（`document-text.ts`：DOCX 表格、PDF 两栏、XLSX v9、UTF-8/UTF-16/GB18030）、文件内容识别（`import-file-identity.ts`）、质量后检（来源核对 + 契约校验 + 文本模式缺答案双解）、Android 两遍流式分块上传（`import-upload.ts` + `import-upload-host.ts` + RPC/客户端）、题库写入/更新与 AI 严格校验接入契约、预览冲突 badge。
+- 离线验证：**733/733**、`tsc --noEmit` exit 0、build 成功、`scripts/check.mjs` **58/58**；未调用真实 AI、未写真实库。详细证据见 [verification.md](./verification.md) 的 v0.24.0 条款与 [CHANGELOG.md](../CHANGELOG.md)。
+- 仍待真机/宿主验证：Android 文件选择器、content URI 无后缀/low-memory 42MB、WebView 分块上传；Windows 真实 DSH 宿主 `officeKit` 转换/失败降级与文件选择器；真实 AI provider 的新提示词效果。不要因 Windows CI/Node 离线通过而写成真机已验证。
+- 旧数据：真实库中已有的 `type=multiple, choice=["A"]` 题目不会随升级自动改写；需要在用户明确触发时用 `imports.repairSource` 或重新导入验证。不要自动迁移真实库。
+- 以下 v0.23.0 及更早的“下一步建议/已确认无需重做”仅作历史参考；v0.24.0 新增边界见 [verification.md](./verification.md) 与 [HANDOFF-TASKS.md](./HANDOFF-TASKS.md) 顶部。
+
 ## 0. 先读这段
 
 **当前状态（一句话）：** DS Learn 版本 0.23.0 已完成跨平台导入修复（PDF/Office/图片不再依赖 macOS 命令）和导入界面/移动端兼容增强，并在本机 macOS 通过 584/584 测试、tsc、build、56 项静态门禁；GitHub Actions 已实际运行，最新代码提交的 Ubuntu、Windows 任务通过，macOS 任务曾在较早运行中通过，但最新两次 macOS 任务因 GitHub runner 排队 15 分钟超时被自动取消（基础设施原因，不是测试失败）。**真实数据未被本轮写入，也未调用真实 AI。**

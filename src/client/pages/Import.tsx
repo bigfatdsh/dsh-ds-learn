@@ -1,5 +1,8 @@
 import React from 'react'
 import { MAX_IMPORT_FILE_BYTES } from '../../shared/types.ts'
+import {
+  DEFAULT_IMPORT_UPLOAD_CHUNK_BYTES, createCrc32, createImportUploadSessionFromSummary, encodeImportUploadChunk,
+} from '../../shared/import-upload.ts'
 import type {
   AiBudgetInfo, ExplanationTarget, ImportBatch, ImportCapabilities, ImportCommitResult, ImportDeleteImpact, ImportJobState, ImportPreview,
   ImportProposalEdge, ImportProposalNode, ImportProposalQuestion,
@@ -40,6 +43,8 @@ interface PreviewSelection {
 }
 
 const MAX_FILE_BYTES = MAX_IMPORT_FILE_BYTES
+/** Large files use chunked RPC uploads so Android WebViews never hold a full base64 copy. */
+const CHUNK_UPLOAD_THRESHOLD_BYTES = 1024 * 1024
 
 const TEXT_PLACEHOLDER = [
   '1. 题干……',
@@ -124,7 +129,7 @@ function validateFile(file: File, capabilities?: ImportCapabilities | null): str
 
 const FILE_READ_TIMEOUT_MS = 90_000
 
-function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
+function readFileAsArrayBuffer(file: Blob): Promise<ArrayBuffer> {
   return new Promise((resolve, reject) => {
     let settled = false
     let reader: FileReader | undefined
@@ -170,6 +175,86 @@ async function readFileAsBase64(file: File): Promise<string> {
   }
 }
 
+function safeChunkUploadName(fileName: string): string {
+  let base = String(fileName || 'upload')
+    .replace(/^.*[\\/]/, '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .trim()
+    .replace(/[. ]+$/g, '')
+  if (!base) base = 'upload'
+  const dot = base.lastIndexOf('.')
+  let stem = dot > 0 ? base.slice(0, dot) : base
+  let extension = dot > 0 ? base.slice(dot) : ''
+  if (extension.length > 16) { stem = base; extension = '' }
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(stem)) stem = `_${stem}`
+  return `${stem.slice(0, Math.max(1, 160 - extension.length))}${extension}`
+}
+
+async function startImportWithChunks(
+  spaceId: string,
+  file: File,
+  options: {
+    fileName: string; mime: string; sourceMode: ImportSourceMode
+    onProgress?: (sent: number, total: number) => void
+    isStale?: () => boolean
+  },
+): Promise<ImportJobState> {
+  const chunkSize = DEFAULT_IMPORT_UPLOAD_CHUNK_BYTES
+  const crc = createCrc32()
+  for (let offset = 0; offset < file.size; offset += chunkSize) {
+    if (options.isStale?.()) throw new Error('上传已取消。')
+    const bytes = new Uint8Array(await readFileAsArrayBuffer(file.slice(offset, Math.min(offset + chunkSize, file.size))))
+    crc.update(bytes)
+  }
+  const session = createImportUploadSessionFromSummary(
+    { size: file.size, checksum: crc.hex() },
+    { fileName: options.fileName, mime: options.mime, sourceMode: options.sourceMode, chunkSize },
+  )
+  let sent = 0
+  try {
+    for (let index = 0; index < session.chunkCount; index += 1) {
+      if (options.isStale?.()) throw new Error('上传已取消。')
+      const offset = index * session.chunkSize
+      const length = Math.min(session.chunkSize, session.size - offset)
+      const bytes = new Uint8Array(await readFileAsArrayBuffer(file.slice(offset, offset + length)))
+      const encoded = encodeImportUploadChunk(bytes, 0, bytes.length)
+      const payload = {
+        uploadId: session.uploadId,
+        index,
+        base64: encoded.base64,
+        checksum: encoded.checksum,
+        ...(index === 0 ? {
+          fileName: session.fileName, mime: session.mime, size: session.size,
+          chunkSize: session.chunkSize, chunkCount: session.chunkCount, sourceMode: options.sourceMode,
+        } : {}),
+      }
+      let lastError: unknown
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          await api.uploadImportChunk(spaceId, payload)
+          lastError = undefined
+          break
+        } catch (error) {
+          lastError = error
+          if (attempt >= 3 || options.isStale?.()) break
+          await new Promise(resolve => setTimeout(resolve, 250 * attempt))
+        }
+      }
+      if (lastError) throw lastError
+      sent += 1
+      options.onProgress?.(sent, session.chunkCount)
+    }
+    if (options.isStale?.()) throw new Error('上传已取消。')
+    return await api.startImport(spaceId, {
+      uploadId: session.uploadId, uploadChecksum: session.checksum, qualityMode: 'quality',
+    })
+  } catch (error) {
+    void api.cancelImportUpload(spaceId, session.uploadId).catch(() => {})
+    throw error
+  }
+}
+
 function sourceKindMeta(kind: string): { label: string; icon: IconName } {
   return SOURCE_KIND_META[kind] ?? { label: kind || '未知来源', icon: 'file' }
 }
@@ -187,7 +272,13 @@ function engineMeta(engine: ImportPreview['engine']): { label: string; tone: Bad
   return { label: '旧版本地规则数据', tone: 'info', icon: 'file', title: '旧版本导入留下的本地规则解析数据；新导入不再使用本地语义解析。' }
 }
 
-function answerSourceMeta(source: ImportProposalQuestion['answerSource']): { label: string; tone: BadgeTone; icon: IconName; title: string } | null {
+function answerSourceMeta(
+  source: ImportProposalQuestion['answerSource'],
+  status?: ImportProposalQuestion['answerStatus'],
+): { label: string; tone: BadgeTone; icon: IconName; title: string } | null {
+  if (status === 'conflict' && source !== 'ai_conflict') {
+    return { label: '题型/答案冲突', tone: 'error', icon: 'alert', title: '题型、答案与选项集合不一致；原始标注已保留，不用于自动判分，请人工确认。' }
+  }
   if (source === 'ai_verified') return { label: 'AI 补答 · 已校验', tone: 'success', icon: 'check', title: '答案缺失，由 AI 在相同原文上下文下两次独立解答，结果一致且通过题型校验。' }
   if (source === 'ai_adjudicated') return { label: 'AI 复核确认', tone: 'success', icon: 'sparkles', title: 'AI 复核裁决高置信确认，已通过校验并写入答案；可人工编辑。' }
   if (source === 'ai_conflict') return { label: 'AI 补答 · 冲突', tone: 'error', icon: 'alert', title: '两次独立 AI 解答不一致；没有写入答案，不用于自动判分，请人工复核。' }
@@ -485,7 +576,7 @@ function QuestionPick({ question, checked, onToggle, onExplain, explainDisabled 
   explainDisabled: boolean
 }) {
   const typeLabel = QUESTION_TYPE_LABEL[String(question.type ?? '')] ?? '题目'
-  const answerMeta = answerSourceMeta(question.answerSource)
+  const answerMeta = answerSourceMeta(question.answerSource, question.answerStatus)
   const inputId = React.useId()
   return (
     <div className={cx('dsl-import-pick', 'dsl-import-pick--with-action', checked && 'is-checked')}>
@@ -1705,12 +1796,30 @@ export function ImportPage() {
     setLastResult(null)
     setBusy('file')
     setBusyLabel('正在读取文件…')
-    let base64: string
+    let base64 = ''
+    let chunkStarted: ImportJobState | null = null
     try {
-      base64 = await readFileAsBase64(current)
+      if (current.size >= CHUNK_UPLOAD_THRESHOLD_BYTES) {
+        setBusyLabel('正在校验文件完整性…')
+        chunkStarted = await startImportWithChunks(requestSpaceId, current, {
+          fileName: safeChunkUploadName(current.name),
+          mime: normalizeImportMime(current.type),
+          sourceMode: effectiveSourceMode,
+          isStale: () => seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId,
+          onProgress: (sent, total) => {
+            if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
+              setBusyLabel(`正在分块上传 ${sent}/${total}…`)
+            }
+          },
+        })
+      } else {
+        base64 = await readFileAsBase64(current)
+      }
     } catch (error) {
       if (seq === previewSeqRef.current && spaceIdRef.current === requestSpaceId) {
-        setEntryError(errorText(error, '读取本地文件失败，请重试。'))
+        setEntryError(importFailureAdvice(error, '读取本地文件失败，请重试。', {
+          sourceMode: effectiveSourceMode, capabilities,
+        }).message)
         setBusy(null)
         setBusyLabel('')
       }
@@ -1719,11 +1828,12 @@ export function ImportPage() {
     if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
     setBusyLabel('正在解析文档…')
     try {
-      const started = await api.startImport(requestSpaceId, {
-        fileName: current.name,
+      const started = chunkStarted ?? await api.startImport(requestSpaceId, {
+        fileName: safeChunkUploadName(current.name),
         mime: normalizeImportMime(current.type),
         base64,
         sourceMode: effectiveSourceMode,
+        qualityMode: 'quality',
       })
       if (seq !== previewSeqRef.current || spaceIdRef.current !== requestSpaceId) return
       const finished = await waitForImportJob(requestSpaceId, started, seq)

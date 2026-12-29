@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.24.0 — 2026-12-29
+
+导入解析质量与 Android/Windows 适配：统一题型—答案契约；Word 表格/PDF 两栏/集中答案区与章节题号解析；文件内容签名与 GBK/UTF-16 解码；默认质量后检；Android 两遍流式分块上传。**离线 733/733、tsc 0、build 成功、check 58/58；本轮未调用真实 AI、未写真实库；Android 真机与 Windows 真实宿主未在本轮验证。**
+
+### 根因
+
+- 默认题目优先路径只做单次 AI 抽取：答案区/原文核对、缺答双解校验不在质量路径中，答案来源与题型没有统一写入门禁。
+- 来源参考答案解析器取答案首行并扫描全部 `A–H` 字母，跨行/表格/解析同行会漏选或误收；显式多选只给一个 key 时仍可写成 `active + material + ready`（真实库存在 `type=multiple, choice=["A"]`）。
+- DOCX 文本提取按 `w:t`/`w:p` 流式拼接，不保留表格行列；PDF 文本提取在初次导入与来源修复使用两套逻辑；XLSX 来源修复不可读；TXT/CSV 仅按 UTF-8 解码。
+- Android `content://` 无扩展名、`.bin`、通用 MIME/WPS MIME 容易在客户端被拒或被误判；42MB 文件在客户端组装完整 base64 存在 OOM 风险；Windows 的 GBK/UTF-16 文本会变成乱码。
+
+### 统一答案契约与写入闸门
+
+- 新增 `src/shared/answer-contract.ts`：规范化选项 key、严格解析选择答案（`AC`、`A、C`、`A,C`、`A/C`、`A和C` 等；不扫描解析文字中的字母）、生成规范 `answerText`、校验所有题型。
+- 多选必须至少 2 个合法且不重复的选项 key；单选必须恰好 1 个；显式多选单答案记为 `MULTIPLE_SINGLE_CHOICE`、`conflict=true`，不静默改为单选；旧 `answerText` 与结构化答案不同记 `ANSWER_TEXT_MISMATCH`。
+- `service.ts` 的 `applyAnswerContractToImportQuestion` 在质量后检/提交前/快速模式统一执行：冲突、答案文本不一致、非法 key 不会被保留为 `active + ready`；缺答案与题型冲突分开处理，不再把冲突折成 `missing`。
+- `store.ts` 题目创建/更新接入同一契约（结构化优先、严格文本回退、规范化 `answerText`、非法答案 `autoGradable=false`）；AI 变式/补答/相似题严格模式拒绝多选单 key、单选多 key、`answerText` 不一致、解析明确引用错误选项的候选。
+
+### 来源解析与文档提取
+
+- `parseSourceQuestions` 重写：答案与解析分离，支持跨行答案、`A、C`/`AC`、`正确答案：A。解析：B项错误`（只取 A）、判断题、表格 `|` 选项/答案行；识别章节标题并隔离重复题号；解析并应用文末集中答案区（`参考答案：1.A 2.AC`、区间、`| 题号 | 答案 |` 表）；无法消歧时不串题。
+- Word 表格展开为 `题号 | 题干 | 选项A–D | 正确答案` 行后进入同一答案解析器；显式“（多选）”但只有 A 的题保留 `type=multiple, choice=["A"]` 并进入冲突。
+- 新增 `src/host/document-text.ts`：UTF-8/UTF-16LE/BE（含 BOM 与明显 NUL 交替）/GB18030 解码；DOCX 保留表格行与单元格 ` | ` 分隔；PDF 多栏保守阅读顺序（含空页 `第 N 页` 标记）；XLSX 按 read-excel-file v9 的 `[{sheet,data}]` 读取。
+- `importer.ts` 与 `import-source-repair.ts` 改用共享提取：DOCX 表格、PDF 同一阅读顺序、XLSX/CSV/HTML 来源可回查；`textFromBuffer` 解码与表格格式统一。
+
+### 文件识别、入口与 Android 分块上传
+
+- 新增 `src/shared/import-file-identity.ts`：文件头/OOXML 结构优先，其次扩展名/MIME；支持 Android 无后缀、`.bin/.tmp`、`octet-stream`、WPS MIME、伪扩展名；普通 ZIP 与旧 Office 明确拒绝。客户端对歧义文件不再提前拒绝，Host 按字节识别并保存规范扩展名。
+- Host `startImportJob`：保存前嗅探格式，替换错误后缀；文本分支使用共享解码；上传会话统一消费后再进入导入。
+- 新增 `src/shared/import-upload.ts` + `src/host/import-upload-host.ts`：默认 384KiB、3 字节对齐、增量 CRC32（第一遍 `File.slice` 算整文件 CRC，第二遍逐块上传）、严格 base64 长度/分块/整文件 CRC/大小校验、Host 分片落盘与 24h TTL 清理；`imports.start` 兼容 `uploadId`。
+- 客户端 ≥1MB 文件走 `startImportWithChunks`（不生成完整 base64；失败/取消清理已传分块）；小文件保持原 base64 RPC 兼容；RPC 类型新增 `imports.uploadChunk`/`imports.cancelUpload`。
+
+### 质量后检、UI 与提示词
+
+- `runImportJob` 全部块完成后：先保持 `analyzing`，执行 `finalizeImportQuality`（来源文档核对 → 答案契约 → 文本模式缺答案双解 → 再次契约），完成后再置 `preview_ready/partial`，避免半成品被操作。
+- 新增 `qualityMode: 'quality' | 'quick'`（默认 quality；quick 跳过来源核对/双解但**仍执行**契约校验并显示明确 warning）。
+- Import 预览对 `answerStatus='conflict'` 显示“题型/答案冲突”；`countImportAnswerStates` 把任何 `answerStatus='conflict'` 计入冲突。
+- AI `analyzeImport`/`answerQuestions` 提示词与 schema 增加多选完整数组、题型与答案区冲突不得改题型、解析只能引用最终正确答案等规则；`questions` 分支保留 `explanation`/`sourceSection` 用于冲突检测，区分“缺答案”和“给了答案但冲突”。
+
+### 验证与边界
+
+- 离线：**733/733**（0 skipped）、`tsc --noEmit` exit 0、`node scripts/build.mjs` 成功、`node scripts/check.mjs` **58/58**；新增回归夹具 `test/fixtures/import-quality/`（合成 DOCX 表格、XLSX、GBK/UTF-16/UTF-8 文本、两栏 PDF、`.bin` DOCX；全部 <200KB，无真实个人信息）。
+- 新增测试：答案契约 29、文档提取 24、文件识别 29、分块上传 16、来源解析 v2 9、AI 提示词/校验、题库契约 7、端到端导入质量流水线 5、夹具 12。
+- **未验证**：Android 真机文件选择器/低内存 42MB 表现；Windows 真实 DSH 宿主 `officeKit` 转换与文件选择器；真实 AI provider 的新提示词效果；真实库写入/迁移。Windows CI 与 Node 离线测试不等于真机/宿主验证。
+- 既有边界仍保留：扫描图片/PDF 的可提取文本有限；页面模式不做预览前缺答双解，仍走提交后后台补全；全文转写、文档分类、知识点/关系与 AI 答案区语义匹配未恢复自动执行。
+
 ## 0.23.0 — 2026-12-28
 
 跨平台导入与移动端兼容：PDF/Office/HEIC/BMP/TIFF 改为纯 WASM/JS/宿主 `officeKit`，移除系统命令依赖；导入新增 `imports.capabilities` 与 `sourceMode`（auto/page/text）；移动端上传/下载分享/剪贴板/作答图片/布局兼容；`engines` 扩到 DSH 0.4.0-rc.1。**离线 584/584、check 56/56；未做 Android 真机（Windows 由 GitHub Actions Windows runner 验证通过）；GitHub Actions 已实际运行，Ubuntu、Windows 通过，macOS 见 Actions；未写真实数据。**

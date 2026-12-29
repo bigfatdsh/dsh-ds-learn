@@ -4,6 +4,15 @@
 > 代码基线：`d84b2ab`（v0.23.0）；分支 `feat/cross-platform-import-v0.23.0`；生成时工作树干净、与 `origin` 同步。交接文档提交后 HEAD 会前移，**以 `git log -1` 为准**。
 > 这里只列当前还有价值的工作。v0.9.0 旧任务已归档到 [archive/](./archive/README.md)，不要执行。
 
+## 2026-12-29 v0.24.0 更新（旧 v0.23 任务仍保留为历史）
+
+- [x] 统一答案契约、来源解析 v2、DOCX 表格/PDF 两栏/XLSX 共享提取、GBK/UTF-16 解码、文件内容识别、质量后检、Android 分块上传、题库/AI 写入契约、预览冲突 UI 已实现。
+- [x] 离线 733/733、tsc exit 0、build 成功、check 58/58；未写真实库、未调用真实 AI。
+- [ ] 下一优先：Android 真机验证（文件选择器、content URI 无后缀、`.bin`/WPS MIME、低内存 42MB、WebView 分块上传）——当前环境无 Android 真机。
+- [ ] 下一优先：Windows 真实 DSH 宿主验证（`officeKit` 转换/失败降级、GBK/UTF-16 文件、Word 表格、文件选择器）与 Windows CI 复跑。
+- [ ] 在用户明确同意后，用临时 dataDir/fake AI 或真实样例验证 `imports.repairSource` 能修正历史 `multiple choice=["A"]`，不要自动迁移真实库。
+- [ ] 如继续版本发布：确认 commit/tag/PR 策略，重建 `index.js`/`client.js`/`tools.js`，并更新 verification 的最新 CI 证据。
+
 ## 接手第一步（必做，约 10 分钟）
 
 - [ ] 读 [HANDOFF.md](./HANDOFF.md) 的「先读这段」与「已知边界」，再读本文件。

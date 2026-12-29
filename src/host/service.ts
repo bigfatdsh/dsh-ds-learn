@@ -18,6 +18,10 @@ import { clamp, normalizeTags, nowIso, pickSubjectColor } from '../shared/util.t
 import { LearnError, LearnStore } from './store.ts'
 import { LearnAI } from './ai.ts'
 import { resolveInputText, textFromBuffer } from './importer.ts'
+import { ImportUploadStore } from './import-upload-host.ts'
+import { decodeTextBuffer } from './document-text.ts'
+import { sniffImportIdentity } from '../shared/import-file-identity.ts'
+import { validateQuestionAnswer } from '../shared/answer-contract.ts'
 import { chunkSourceText, type TextChunk } from './chunking.ts'
 import {
   extractImportSourceText, matchSourceQuestion, normalizeSourceStem, parseSourceQuestions,
@@ -40,7 +44,7 @@ export interface OrganizeSessionInput {
   source?: 'auto' | 'manual'
 }
 
-export const APP_VERSION = '0.23.0'
+export const APP_VERSION = '0.24.0'
 /** Canonical extensions for MIME-typed uploads whose file name has no usable extension. */
 const IMPORT_MIME_EXTENSIONS: Record<string, string> = {
   'application/pdf': '.pdf',
@@ -309,7 +313,7 @@ function buildQuestionIndexTranscript(
 /** Warnings produced by a previous import run; never carry them across a new snapshot. */
 function isTransientImportWarning(value: unknown): boolean {
   const text = String(value ?? '').trim()
-  return /^(?:有 \d+\/\d+ 块未完成模型分析|有 \d+\/\d+ 块因调用额度\/预算被阻断|AI 分析未成功：|AI 尚未完成解析|AI 当前不可用或全部分块分析失败|AI 未能完成任何分块分析|题目优先模式仅完成 \d+\/\d+ 块|当前为题目优先关键路径：|未生成全文转写|AI 没有返回页面转写|页面(?:导入|模式)采用分阶段|文档类型自动识别未完成|\d+ 道缺答案题)/.test(text)
+  return /^(?:有 \d+\/\d+ 块未完成模型分析|有 \d+\/\d+ 块因调用额度\/预算被阻断|AI 分析未成功：|AI 尚未完成解析|AI 当前不可用或全部分块分析失败|AI 未能完成任何分块分析|题目优先模式仅完成 \d+\/\d+ 块|当前为题目优先关键路径：|快速模式：|原始文档核对：|AI 补答校验|答案一致性校验：\d+ 道题|未生成全文转写|AI 没有返回页面转写|页面(?:导入|模式)采用分阶段|文档类型自动识别未完成|\d+ 道缺答案题)/.test(text)
 }
 
 function normalizeSimilarPerQuestion(value: unknown): number {
@@ -339,6 +343,7 @@ export class LearnService {
   readonly ai: LearnAI
   readonly dataDir: string
   private readonly importRenderer: ImportRenderer
+  private readonly importUploadStore: ImportUploadStore
   readonly workspaceErrors = new Map<string, string>()
   private workspaceErrorStates = new Map<string, 'registry_unavailable' | 'unlinked'>()
   private bridge?: WorkspaceBridge
@@ -360,6 +365,7 @@ export class LearnService {
     this.ai = new LearnAI(ctx, store, dataDir)
     this.bridge = bridge
     this.importRenderer = { renderPdfPages, renderOfficePages, convertImageToPng, getImportCapabilities, ...(renderer ?? {}) }
+    this.importUploadStore = new ImportUploadStore(dataDir)
   }
 
   setBridge(bridge: WorkspaceBridge): void {
@@ -1637,6 +1643,7 @@ export class LearnService {
   }): Promise<{ filled: number; conflicts: number; unresolved: number; lastError: string; stopped: boolean }> {
     const candidates = input.questions.filter(q =>
       (q.answerSource === 'missing' || (!q.answerSource && q.status === 'needs_review')) && Boolean(q.type)
+      && q.answerStatus !== 'conflict'
       && !isExplicitlyTruncatedQuestion(q.content))
     let filled = 0
     let conflicts = 0
@@ -1921,7 +1928,7 @@ export class LearnService {
   private countImportAnswerStates(questions: ImportProposalQuestion[]): { answered: number; conflicts: number; unanswered: number; matchedFile: number; matchedKnowledge: number } {
     return {
       answered: questions.filter(q => q.answerSource === 'ai_verified' || q.answerSource === 'ai_adjudicated').length,
-      conflicts: questions.filter(q => q.answerSource === 'ai_conflict').length,
+      conflicts: questions.filter(q => q.answerSource === 'ai_conflict' || q.answerStatus === 'conflict').length,
       unanswered: questions.filter(q => q.answerSource === 'missing').length,
       matchedFile: questions.filter(q => q.answerSource === 'material_matched').length,
       matchedKnowledge: questions.filter(q => q.answerSource === 'knowledge_matched').length,
@@ -2103,6 +2110,11 @@ export class LearnService {
 
   private sourceRepairNeeded(question: SourceRepairTarget, source: ParsedSourceQuestion | null): boolean {
     if (this.sourceRepairBasicProblem(question)) return true
+    const current = validateQuestionAnswer(
+      String(question.type ?? 'short'), question.options ?? [], question.answer ?? {},
+      String(question.answerText ?? ''), { allowIncomplete: true },
+    )
+    if (!current.ok && current.hasAnswer) return true
     if (!source) return false
     const content = String(question.content ?? '')
     const normalizedContent = normalizeSourceStem(content)
@@ -2115,7 +2127,7 @@ export class LearnService {
     return truncated || optionsShort
   }
 
-  private buildSourceRepairPatch(question: SourceRepairTarget, source: ParsedSourceQuestion): Partial<QuestionInput> | null {
+  private buildSourceRepairPatch(question: SourceRepairTarget, source: ParsedSourceQuestion): Partial<QuestionInput> & { warning?: string } | null {
     if (!sourceHasAnswer(source)) return null
     const fallbackType = (question.type ?? 'short') as QuestionType
     let type = sourceQuestionType(source, fallbackType)
@@ -2127,15 +2139,30 @@ export class LearnService {
     if (type === 'single') {
       if (letters.length === 0) return null
       answer = { type, choice: letters[0]!, ...(baseAnswer.rubric ? { rubric: baseAnswer.rubric } : {}) }
-      answerText = source.answerText.trim() || letters.join('')
+      answerText = letters[0]!
     } else if (type === 'multiple') {
       if (letters.length === 0) return null
       answer = { type, choice: letters, ...(baseAnswer.rubric ? { rubric: baseAnswer.rubric } : {}) }
-      answerText = source.answerText.trim() || letters.join('')
+      answerText = letters.join('、')
     } else if (type === 'true_false') {
       if (!source.trueFalseChoice) return null
       answer = { type, choice: source.trueFalseChoice, ...(baseAnswer.rubric ? { rubric: baseAnswer.rubric } : {}) }
       answerText = source.trueFalseChoice === 'true' ? '对' : '错'
+    } else if (type === 'fill') {
+      const reference = source.answerText.trim()
+      if (!reference) return null
+      const accepted = reference.split(/\s*[|｜；;\n]+\s*/u).map(item => item.trim()).filter(Boolean)
+      answer = { type, accepted: accepted.length > 0 ? accepted : [reference], ...(baseAnswer.rubric ? { rubric: baseAnswer.rubric } : {}) }
+      answerText = (accepted[0] ?? reference)
+    } else if (type === 'numeric') {
+      const reference = source.answerText.trim()
+      if (!reference) return null
+      const numeric = /[-+]?\d+(?:\.\d+)?/.exec(reference)
+      const value = numeric ? Number(numeric[0]) : Number.NaN
+      answer = Number.isFinite(value)
+        ? { type, value, ...(baseAnswer.tolerance !== undefined ? { tolerance: baseAnswer.tolerance } : {}) }
+        : { type }
+      answerText = Number.isFinite(value) ? String(value) : reference
     } else {
       const reference = source.answerText.trim()
       if (!reference) return null
@@ -2163,6 +2190,28 @@ export class LearnService {
         || (['short', 'calculation', 'essay'].includes(type) ? source.answerText.trim() : '')
       if (explanation) patch.explanation = explanation
     }
+    const validation = validateQuestionAnswer(type, options, answer, answerText, { allowIncomplete: true })
+    if (!validation.ok) {
+      const conflict = validation.conflict || validation.hasAnswer
+      return {
+        ...patch,
+        ...(validation.answer ? { answer: validation.answer as any } : {}),
+        ...(validation.answerText ? { answerText: validation.answerText } : {}),
+        answerSource: 'material',
+        answerStatus: conflict ? 'conflict' : 'needs_review',
+        answerConfidence: 0.4,
+        answerDraft: JSON.stringify({
+          rawAnswerText: source.answerText,
+          codes: validation.issues.map(issue => issue.code),
+          evidence: source.raw.slice(0, 500),
+          detectedAt: nowIso(),
+        }).slice(0, 2000),
+        status: 'needs_review',
+        warning: `答案一致性校验：${validation.issues.map(issue => issue.message).join('；')}。来源标注与题型/选项冲突，未自动判分。`,
+      }
+    }
+    patch.answer = validation.answer as any
+    patch.answerText = validation.answerText
     return patch
   }
 
@@ -2184,6 +2233,161 @@ export class LearnService {
 
   private countSourceRepairProblems(questions: SourceRepairTarget[]): number {
     return questions.filter(question => this.sourceRepairBasicProblem(question)).length
+  }
+
+  /**
+   * One write-side contract for every imported question, regardless of whether it came
+   * from AI extraction, a material answer key or the post-import repair pass. Valid answers
+   * are normalized; type/answer conflicts and text mismatches never remain "ready".
+   */
+  private applyAnswerContractToImportQuestion(question: ImportProposalQuestion): boolean {
+    if (!question || question.answerSource === 'manual' || question.answerSource === 'ai_conflict') return false
+    const before = JSON.stringify([
+      question.type, question.answer, question.answerText, question.answerSource,
+      question.answerStatus, question.status, question.warning, question.answerDraft,
+    ])
+    const questionType = String(question.type ?? 'short')
+    const optionList = question.options ?? []
+    const rawAnswerSnapshot = JSON.stringify(question.answer ?? null)
+    const rawAnswerTextSnapshot = String(question.answerText ?? '')
+    let v = validateQuestionAnswer(
+      questionType, optionList, question.answer ?? {}, rawAnswerTextSnapshot, { allowIncomplete: true },
+    )
+    // Some models leave structured answer empty and keep the extracted material answer in
+    // answerText. Accept it only if the shared contract can prove it is a valid answer.
+    if (!v.hasAnswer && rawAnswerTextSnapshot.trim()) {
+      const text = rawAnswerTextSnapshot.trim()
+      const textSpec = questionType === 'single' || questionType === 'multiple' || questionType === 'true_false'
+        ? { choice: text }
+        : questionType === 'fill' ? { accepted: [text] }
+          : questionType === 'numeric' ? { value: Number(text) } : { reference: text }
+      const fromText = validateQuestionAnswer(questionType, optionList, textSpec, undefined, { allowIncomplete: true })
+      if (fromText.ok) v = fromText
+    }
+    const hadOwnValidationWarning = String(question.warning ?? '').startsWith('答案一致性校验：')
+    if (v.ok) {
+      question.answer = v.answer as any
+      question.answerText = v.answerText
+      if (hadOwnValidationWarning && !String(question.answerDraft ?? '').trim()) {
+        question.warning = undefined
+        if (question.answerStatus === 'conflict') question.answerStatus = 'ready'
+        if (question.status === 'needs_review') question.status = 'active'
+      }
+    } else if (v.hasAnswer) {
+      if (v.answer) question.answer = v.answer as any
+      question.answerText = v.answerText || String(question.answerText ?? '')
+      if (!question.answerDraft) {
+        question.answerDraft = JSON.stringify({
+          rawAnswerText: rawAnswerTextSnapshot,
+          rawAnswer: rawAnswerSnapshot,
+          codes: v.issues.map(issue => issue.code),
+          detectedAt: nowIso(),
+        }).slice(0, 2000)
+      }
+      question.status = 'needs_review'
+      question.answerStatus = 'conflict'
+      if (question.answerConfidence === undefined || Number(question.answerConfidence) > 0.4) question.answerConfidence = 0.4
+      question.warning = `答案一致性校验：${v.issues.map(issue => issue.message).join('；')}。该题不会用于自动判分。`
+    } else if (answerSpecHasContent(question.answer) || rawAnswerTextSnapshot.trim()) {
+      // Raw answer content exists but cannot be normalized (e.g. a key outside the option list).
+      // Keep it as conflict evidence instead of pretending the question has no answer.
+      if (!question.answerDraft) {
+        question.answerDraft = JSON.stringify({
+          rawAnswerText: rawAnswerTextSnapshot,
+          rawAnswer: rawAnswerSnapshot,
+          codes: v.issues.map(issue => issue.code),
+          detectedAt: nowIso(),
+        }).slice(0, 2000)
+      }
+      if (!question.answerSource || question.answerSource === 'missing') question.answerSource = 'material'
+      question.status = 'needs_review'
+      question.answerStatus = 'conflict'
+      question.answerConfidence = 0.4
+      question.warning = `答案一致性校验：${v.issues.map(issue => issue.message).join('；')}。原始答案已保留，需人工确认，且不会用于自动判分。`
+    } else {
+      question.answer = (v.answer ?? question.answer) as any
+      question.answerText = ''
+      if (question.answerSource !== 'missing') question.answerSource = 'missing'
+      question.status = 'needs_review'
+      question.answerStatus = 'needs_review'
+      question.warning = `答案一致性校验：${v.issues.map(issue => issue.message).join('；') || '缺少答案'}。`
+    }
+    return before !== JSON.stringify([
+      question.type, question.answer, question.answerText, question.answerSource,
+      question.answerStatus, question.status, question.warning, question.answerDraft,
+    ])
+  }
+
+  private enforceImportPreviewAnswerContracts(preview: ImportPreview): { changed: number; unresolved: number } {
+    let changed = 0
+    let unresolved = 0
+    for (const question of preview.questions) {
+      if (this.applyAnswerContractToImportQuestion(question)) changed += 1
+      if (question.status === 'needs_review' && question.answerStatus === 'conflict') unresolved += 1
+    }
+    if (unresolved > 0 && changed > 0) {
+      const warning = `答案一致性校验：${unresolved} 道题存在题型/答案冲突或答案文本不一致，已标记待复核，不用于自动判分。`
+      preview.warnings = [...new Set([...(preview.warnings ?? []).filter(item => !/^答案一致性校验：\d+ 道题/.test(item)), warning])]
+    }
+    return { changed, unresolved }
+  }
+
+  /**
+   * Quality-first post-pass: repair from the original document, enforce the shared
+   * answer contract, then independently fill only genuinely missing answers from text.
+   * Page-only sessions intentionally skip the two-solve pass: their answer context is
+   * the image chunks, which are not available to this text-context helper.
+   */
+  private async finalizeImportQuality(spaceId: string, batchId: string, pageMode: boolean, shouldStop?: () => boolean): Promise<void> {
+    if (shouldStop?.()) return
+    let preview = this.getImportPreviewIfReady(spaceId, batchId)
+    if (!preview) return
+    const notes: string[] = []
+    try {
+      const repaired = await this.repairPreviewQuestionsFromSource(spaceId, batchId, true)
+      if (repaired.updated > 0) notes.push(`原始文档核对：修复 ${repaired.updated} 道题。`)
+    } catch (error: any) {
+      notes.push(`答案一致性校验：原始文档核对未完成（${String(error?.message ?? error).slice(0, 120)}）。`)
+    }
+    preview = this.getImportPreviewIfReady(spaceId, batchId)
+    if (!preview) return
+    let { changed } = this.enforceImportPreviewAnswerContracts(preview)
+    if (!pageMode) {
+      const row = this.store.db.prepare('SELECT source_text FROM import_batches WHERE id=? AND space_id=?').get(batchId, spaceId) as any
+      const fullText = String(row?.source_text ?? '')
+      const candidates = preview.questions.filter(q =>
+        q.answerSource === 'missing' && q.answerStatus !== 'conflict' && q.status !== 'archived' && Boolean(q.type),
+      )
+      if (fullText.trim() && candidates.length > 0 && typeof (this.ai as any).answerQuestions === 'function') {
+        try {
+          const chunks = chunkSourceText(fullText)
+          if (chunks.length > 0) {
+            const fill = await this.fillMissingAnswers({
+              spaceId, sourceName: preview.sourceName, questions: preview.questions, chunks, fullText,
+              shouldStop,
+            })
+            if (fill.filled > 0) notes.push(`AI 补答校验：两次独立解答一致并补齐 ${fill.filled} 道题。`)
+            if (fill.conflicts > 0) notes.push(`AI 补答校验：${fill.conflicts} 道题两次独立解答不一致，已标记待复核。`)
+            if (fill.unresolved > 0) notes.push(`AI 补答校验：${fill.unresolved} 道题未能可靠补答，保持待确认。`)
+            if (fill.lastError && fill.filled === 0 && fill.conflicts === 0) {
+              notes.push(`AI 补答校验未完成：${fill.lastError.slice(0, 120)}`)
+            }
+          }
+        } catch (error: any) {
+          notes.push(`AI 补答校验未完成：${String(error?.message ?? error).slice(0, 120)}`)
+        }
+        const second = this.enforceImportPreviewAnswerContracts(preview)
+        changed += second.changed
+      }
+    }
+    const persistent = [...new Set([
+      ...(preview.warnings ?? []).filter(item => !/^(?:原始文档核对：|AI 补答校验|答案一致性校验：原始文档核对未完成)/.test(item)),
+      ...notes,
+    ])]
+    preview.warnings = persistent
+    if (changed > 0 || notes.length > 0) {
+      this.store.updateImportJob(spaceId, batchId, { proposal: preview })
+    }
   }
 
   private async repairPreviewQuestionsFromSource(spaceId: string, batchId: string, audit = false): Promise<ImportSourceRepairResult> {
@@ -2419,12 +2623,53 @@ export class LearnService {
   }
 
   /** Start a background import job: decode → save full source/chunks → 题目优先逐块提取 → preview. */
+  private acceptImportUploadChunk(p: any): { uploadId: string; index: number; received: number; chunkCount: number; complete: boolean } {
+    this.getSpaceId(p)
+    try {
+      return this.importUploadStore.acceptChunk({
+        uploadId: String(p.uploadId ?? '').trim(),
+        index: Number(p.index),
+        base64: String(p.base64 ?? ''),
+        ...(p.checksum !== undefined ? { checksum: String(p.checksum) } : {}),
+        ...(p.fileName !== undefined ? { fileName: String(p.fileName) } : {}),
+        ...(p.mime !== undefined ? { mime: String(p.mime) } : {}),
+        ...(p.size !== undefined ? { size: Number(p.size) } : {}),
+        ...(p.chunkSize !== undefined ? { chunkSize: Number(p.chunkSize) } : {}),
+        ...(p.chunkCount !== undefined ? { chunkCount: Number(p.chunkCount) } : {}),
+        ...(p.sourceMode !== undefined ? { sourceMode: p.sourceMode } : {}),
+      })
+    } catch (error: any) {
+      throw new LearnError('IMPORT_UPLOAD_INVALID', String(error?.message ?? '上传分块无效，请重新上传。'))
+    }
+  }
+
+  private cancelImportUpload(p: any): { ok: boolean } {
+    this.getSpaceId(p)
+    try { return { ok: this.importUploadStore.cancel(String(p.uploadId ?? '').trim()) } }
+    catch (error: any) { throw new LearnError('BAD_REQUEST', String(error?.message ?? '上传会话 ID 非法。')) }
+  }
+
   private async startImportJob(spaceId: string, p: any): Promise<ImportJobState> {
+    // Low-memory mobile uploads are fully assembled and CRC-checked before any AI or renderer runs.
+    let uploadBuffer: Buffer | null = null
+    let importUploadId: string | null = null
+    if (p.uploadId) {
+      try {
+        importUploadId = String(p.uploadId)
+        const consumed = this.importUploadStore.consume(
+          importUploadId, p.uploadChecksum ? String(p.uploadChecksum) : undefined,
+        )
+        p = { ...p, fileName: consumed.fileName, mime: consumed.mime, sourceMode: consumed.sourceMode }
+        uploadBuffer = consumed.buffer
+      } catch (error: any) {
+        throw new LearnError('IMPORT_UPLOAD_INVALID', String(error?.message ?? '上传文件校验失败，请重新上传。'))
+      }
+    }
     const batchId = `imp_${randomUUID()}`
     const activeTag = this.store.getActiveTag()
     const tags = [...new Set([...normalizeTags(Array.isArray(p.tags) ? p.tags : []), ...(activeTag ? [activeTag] : [])])]
     let sourceName = String(p.fileName || '粘贴的文本')
-    let sourceKind: 'file' | 'share' | 'text' = p.url ? 'share' : p.base64 ? 'file' : 'text'
+    let sourceKind: 'file' | 'share' | 'text' = p.url ? 'share' : (p.base64 || uploadBuffer) ? 'file' : 'text'
     let sourceText = ''
     let sourceHash = ''
     let warnings: string[] = []
@@ -2432,30 +2677,43 @@ export class LearnService {
     let pageFiles: string[] = []
     let originalFile: string | null = null
     const rawExt = path.extname(sourceName).toLowerCase()
-    const rawMime = String(p.mime || '').split(';')[0]!.trim().toLowerCase()
+    let rawMime = String(p.mime || '').split(';')[0]!.trim().toLowerCase()
     // Android content URIs may omit the extension or use a placeholder (.bin/.tmp)
     // while keeping a useful MIME type. Only trust known extensions.
     const mimeExt = IMPORT_MIME_EXTENSIONS[rawMime] || ''
-    const effectiveExt = IMPORT_KNOWN_EXTENSIONS.has(rawExt) ? rawExt : (mimeExt || rawExt)
+    let effectiveExt = IMPORT_KNOWN_EXTENSIONS.has(rawExt) ? rawExt : (mimeExt || rawExt)
     const rawSourceMode = p.sourceMode === undefined || p.sourceMode === null || p.sourceMode === '' ? 'auto' : p.sourceMode
     if (rawSourceMode !== 'auto' && rawSourceMode !== 'page' && rawSourceMode !== 'text') {
       throw new LearnError('BAD_REQUEST', 'sourceMode 必须是 auto、page 或 text。')
     }
     const sourceMode: 'auto' | 'page' | 'text' = rawSourceMode
-    if (p.base64) {
+    if (p.base64 || uploadBuffer) {
       // Save original bytes; page rendering is preferred, with explicit/local text extraction as compatibility fallback.
-      const buffer = Buffer.from(String(p.base64).replace(/^data:[^,]*,/, ''), 'base64')
+      const buffer = uploadBuffer ?? Buffer.from(String(p.base64).replace(/^data:[^,]*,/, ''), 'base64')
       if (buffer.length > MAX_IMPORT_FILE_BYTES) throw new LearnError('FILE_TOO_LARGE', '文件超过 42MB，请拆分后再导入。')
       if (buffer.length === 0) throw new LearnError('EMPTY_FILE', '文件为空。')
+      // Android content:// providers often hide the real extension behind .bin/octet-stream,
+      // and Windows files may carry misleading MIME. The bytes are the source of truth.
+      const identity = sniffImportIdentity({
+        name: sourceName, mime: rawMime, head: buffer.subarray(0, 65536),
+      })
+      if (!identity.accept || !identity.extension) {
+        throw new LearnError('UNSUPPORTED_FILE', `无法识别或不支持该文件：${identity.reason}`)
+      }
+      effectiveExt = `.${identity.extension}`
+      if (identity.format === 'pdf') rawMime = 'application/pdf'
       const uploadDir = path.join(this.dataDir, 'imports', batchId)
       const pagesDir = path.join(uploadDir, 'pages')
       fs.mkdirSync(uploadDir, { recursive: true })
       try {
       const baseName = path.basename(sourceName).replace(/[\\/:*?"<>|]/g, '_') || 'upload'
       let safeName = baseName.slice(0, 160)
-      if (!IMPORT_KNOWN_EXTENSIONS.has(rawExt) && mimeExt) {
-        const stem = rawExt ? (baseName.slice(0, -rawExt.length) || 'upload') : baseName
-        safeName = `${stem.slice(0, Math.max(1, 160 - mimeExt.length))}${mimeExt}`
+      if (identity.extension) {
+        const stem = rawExt && baseName.toLowerCase().endsWith(rawExt)
+          ? (baseName.slice(0, -rawExt.length) || 'upload')
+          : baseName
+        const suffix = `.${identity.extension}`
+        safeName = `${stem.slice(0, Math.max(1, 160 - suffix.length))}${suffix}`
       }
       originalFile = path.join(uploadDir, safeName)
       fs.writeFileSync(originalFile, buffer)
@@ -2465,7 +2723,7 @@ export class LearnService {
         rawMime.includes('wordprocessingml.document') || rawMime.includes('spreadsheetml.sheet')
       const imageExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.heic', '.heif', '.bmp', '.tif', '.tiff']
       const imageLike = rawMime.startsWith('image/') || imageExts.includes(effectiveExt)
-      const textLikeExts = ['.csv', '.txt', '.md', '.markdown', '.json']
+      const textLikeExts = ['.csv', '.tsv', '.txt', '.md', '.markdown', '.json', '.html', '.htm']
       const extractTextFile = async (pageError?: unknown): Promise<void> => {
         const pageDetail = pageError ? importErrorMessage(pageError).replace(/[。.\s]+$/, '') : ''
         try {
@@ -2530,7 +2788,9 @@ export class LearnService {
         }
       } else if (textLikeExts.includes(effectiveExt) || rawMime.startsWith('text/')) {
         // Container is already plain text: hand the original text to AI untouched (no CSV/Markdown parsing).
-        sourceText = buffer.toString('utf8')
+        sourceText = effectiveExt === '.html' || effectiveExt === '.htm'
+          ? (await textFromBuffer(safeName, rawMime, buffer)).text
+          : decodeTextBuffer(buffer).text
         if (!sourceText.trim()) throw new LearnError('EMPTY_TEXT', '没有可解析的文本内容。')
         sourceHash = this.importSourceHash(sourceText)
       } else {
@@ -2572,9 +2832,11 @@ export class LearnService {
         ...c, kind: 'text', textHash: createHash('sha1').update('import-text-v2\n' + c.text).digest('hex'),
       }))
     }
+    const qualityMode: 'quality' | 'quick' = p.qualityMode === 'quick' ? 'quick' : 'quality'
     const docPlan = {
       title, kind: sourceKind, tags, chunkCount: chunks.length, charCount: pageMode ? 0 : sourceText.length,
       inputMode: pageMode ? 'pages' as const : 'text' as const, pageCount: pageMode ? pageFiles.length : undefined,
+      qualityMode,
     }
     const waiting = pageMode ? `等待 AI 按题目优先模式提取 ${pageFiles.length} 页…` : '等待 AI 按题目优先模式提取题目…'
     const initialProposal: ImportPreview = {
@@ -2588,6 +2850,9 @@ export class LearnService {
       sourceText: pageMode ? '' : sourceText, sourceHash, documentPlan: docPlan, chunks,
       initialProposal, summary: initialProposal.summary, inputMode: pageMode ? 'pages' : 'text', originalFile,
     })
+    if (importUploadId) {
+      try { this.importUploadStore.remove(importUploadId) } catch { /* stale cleanup will retry */ }
+    }
     const created = this.store.getImportBatch(spaceId, batchId)
     const budgetLimit = Math.max(3, chunks.length * 3)
     this.store.updateImportJob(spaceId, batchId, {
@@ -2741,8 +3006,7 @@ export class LearnService {
       }
       const handle = this.importJobHandles.get(jobId)
       const resumeRows = this.store.listImportChunks(jobId)
-      if (resumeRows.length > 0 && resumeRows.every(c => c.status === 'done')) {
-        if (handle) handle.pauseRequested = false
+      if (!handle && resumeRows.length > 0 && resumeRows.every(c => c.status === 'done')) {
         this.store.updateImportJob(spaceId, jobId, {
           status: 'preview_ready', stage: 'ready', paused: false, error: null,
           progress: this.importProgressSnapshot(jobId, job, {
@@ -3036,7 +3300,7 @@ export class LearnService {
     const pageMode = row?.input_mode === 'pages' || job.inputMode === 'pages'
     const sourceText = String(row?.source_text ?? '')
     const initialPreview = this.store.getImportPreview(spaceId, batchId)
-    const plan = initialPreview.documentPlan ?? { title: job.sourceName, kind: job.sourceKind as any, tags: [], chunkCount: 0 }
+    const plan = initialPreview.documentPlan ?? { title: job.sourceName, kind: job.sourceKind as any, tags: [], chunkCount: 0, qualityMode: 'quality' as const }
     const scopeTags = normalizeTags(Array.isArray(plan.tags) ? plan.tags : [])
     const chunkRows0 = this.store.listImportChunks(batchId)
     const totalChunks = chunkRows0.length
@@ -3088,7 +3352,12 @@ export class LearnService {
       if (done.length > 0 && merged.questions.length === 0) {
         warnings.push(`已完成 ${done.length}/${rows.length} 块的题目优先分析，但提取到 0 道题${transcript ? '' : '；将保存逐块无题说明索引（非全文转写）'}，不代表资料没有内容。`)
       }
-      warnings.push('当前为题目优先关键路径：未自动执行全文转写、文档分类、知识点/关系抽取、答案区/知识库匹配或双解补答；需要时请另行处理。')
+      warnings.push(plan.qualityMode === 'quick'
+        ? '当前为题目优先关键路径：未自动执行全文转写、文档分类、知识点/关系抽取、AI 答案区/知识库匹配或双解补答；需要时请另行处理。'
+        : '当前为题目优先关键路径：未自动执行全文转写、文档分类、知识点/关系抽取、AI 答案区/知识库匹配；质量后检将核对原始文档并执行答案契约（文本模式补做缺答双解）。')
+      if (plan.qualityMode === 'quick') {
+        warnings.push('快速模式：跳过原始文档核对与双解补答，仍执行题型/答案一致性校验。')
+      }
       if (!transcript && indexText) warnings.push('未生成全文转写；知识库正文将保存由题目、答案与无题说明拼成的索引文本（非完整原文）。')
       if (!transcript && !indexText) warnings.push('未生成全文转写或题目；资料原文/页面图片已保留，可稍后重试。')
       const summary = summaryForRows(rows, merged.questions.length)
@@ -3218,6 +3487,47 @@ export class LearnService {
       message = '题目优先模式提取失败。'
     }
     saveSnapshot(rows, outcome, outcome === 'preview_ready' ? 'ready' : outcome, error, message)
+    if (done > 0 && (outcome === 'preview_ready' || outcome === 'partial')) {
+      if (plan.qualityMode !== 'quick') {
+        // Keep the job non-terminal while the quality pass runs so waiters never mutate a
+        // "preview_ready" job that is still being repaired/validated.
+        this.store.updateImportJob(spaceId, batchId, { status: 'analyzing', stage: 'analyzing', paused: false })
+        try {
+          // Pause is deferred until the quality pass finishes (a resume must never publish a
+          // half-validated preview); cancel stops remaining answer-fill calls immediately.
+          await this.finalizeImportQuality(spaceId, batchId, pageMode, () => handle.cancelRequested)
+        } catch (qualityError: any) {
+          this.noteAiWarning(spaceId, 'import.quality', `导入质量后检未完成：${importErrorMessage(qualityError).slice(0, 200)}`, { batchId }, 'import', batchId)
+        } finally {
+          if (handle.cancelRequested) {
+            const doneRows = this.store.listImportChunks(batchId).filter(c => c.status === 'done').length
+            const cancelledStatus = doneRows > 0 ? 'partial' : 'cancelled'
+            this.store.updateImportJob(spaceId, batchId, {
+              status: cancelledStatus, stage: 'cancelled', paused: false,
+              error: doneRows > 0
+                ? `导入已取消；已完成 ${doneRows}/${rows.length} 块并保留，可打开预览显式确认部分导入。`
+                : '导入已取消',
+            })
+          } else if (handle.pauseRequested) {
+            this.store.updateImportJob(spaceId, batchId, {
+              status: 'paused', stage: 'paused', paused: true, error: null,
+              progress: this.importProgressSnapshot(batchId, this.store.getImportBatch(spaceId, batchId), {
+                budgetBlocked: false, stage: 'paused', message: '已暂停，可继续。',
+              }),
+            })
+          } else {
+            this.store.updateImportJob(spaceId, batchId, {
+              status: outcome, stage: outcome === 'preview_ready' ? 'ready' : outcome, paused: false, error,
+            })
+          }
+        }
+      } else {
+        const preview = this.getImportPreviewIfReady(spaceId, batchId)
+        if (preview && this.enforceImportPreviewAnswerContracts(preview).changed > 0) {
+          this.store.updateImportJob(spaceId, batchId, { proposal: preview })
+        }
+      }
+    }
   }
 
   private async uploadFile(spaceId: string, params: any): Promise<FileInfo> {
@@ -3588,16 +3898,21 @@ export class LearnService {
   private async commitImportJob(
     spaceId: string, batchId: string, selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }, allowPartial = false,
   ): Promise<ImportCommitResult> {
-    try {
-      await this.repairPreviewQuestionsFromSource(spaceId, batchId, true)
-    } catch (error: any) {
-      this.noteAiWarning(spaceId, 'import.source_repair', `提交前原始文档修复失败，继续使用当前预览：${importErrorMessage(error).slice(0, 160)}`, {
-        batchId,
-      }, 'import', batchId)
+    const previewBeforeCommit = this.getImportPreviewIfReady(spaceId, batchId)
+    if (previewBeforeCommit?.documentPlan?.qualityMode !== 'quick') {
+      try {
+        await this.repairPreviewQuestionsFromSource(spaceId, batchId, true)
+      } catch (error: any) {
+        this.noteAiWarning(spaceId, 'import.source_repair', `提交前原始文档修复失败，继续使用当前预览：${importErrorMessage(error).slice(0, 160)}`, {
+          batchId,
+        }, 'import', batchId)
+      }
     }
     const job = this.store.getImportBatch(spaceId, batchId)
     const preview = this.getImportPreviewIfReady(spaceId, batchId)
     if (preview) {
+      const contract = this.enforceImportPreviewAnswerContracts(preview)
+      if (contract.changed > 0) this.store.updateImportJob(spaceId, batchId, { proposal: preview })
       const questionKeys = new Set(preview.questions.map(q => q.key))
       const nodeKeys = new Set(preview.nodes.map(n => n.key))
       const edgeKeys = new Set(preview.edges.map(e => e.key))
@@ -4682,6 +4997,8 @@ export class LearnService {
         this.getSpaceId(p)
         return this.importRenderer.getImportCapabilities(this.ctx)
       }
+      case 'imports.uploadChunk': return this.acceptImportUploadChunk(p)
+      case 'imports.cancelUpload': return this.cancelImportUpload(p)
       case 'imports.start': return this.startImportJob(this.getSpaceId(p), p)
       case 'imports.job': return this.getImportJob(this.getSpaceId(p), String(p.jobId ?? ''))
       case 'imports.control': return this.controlImportJob(this.getSpaceId(p), String(p.jobId ?? ''), String(p.action ?? ''))

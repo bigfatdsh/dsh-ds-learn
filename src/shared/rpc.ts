@@ -26,7 +26,9 @@ export interface SessionOrganizeResult {
 
 export interface LearnRpc {
   'app.bootstrap': { params: Record<string, never>; result: BootstrapPayload }
-  'imports.start': { params: { spaceId: string; title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode }; result: ImportJobState }
+  'imports.start': { params: { spaceId: string; title?: string; tags?: string[]; text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode; uploadId?: string; uploadChecksum?: string; qualityMode?: 'quality' | 'quick' }; result: ImportJobState }
+  'imports.uploadChunk': { params: { spaceId: string; uploadId: string; index: number; base64: string; checksum?: string; fileName?: string; mime?: string; size?: number; chunkSize?: number; chunkCount?: number; sourceMode?: ImportSourceMode }; result: { uploadId: string; index: number; received: number; chunkCount: number; complete: boolean } }
+  'imports.cancelUpload': { params: { spaceId: string; uploadId: string }; result: { ok: boolean } }
   'imports.capabilities': { params: { spaceId: string }; result: ImportCapabilities }
   'imports.job': { params: { spaceId: string; jobId: string }; result: ImportJobState }
   'imports.control': { params: { spaceId: string; jobId: string; action: 'pause' | 'resume' | 'retry' | 'cancel' }; result: ImportJobState }
@@ -91,7 +93,7 @@ export interface LearnRpc {
   'settings.update': { params: { patch: Partial<Settings> }; result: Settings }
   'imports.list': { params: { spaceId: string }; result: ImportBatch[] }
   'imports.listPage': { params: { spaceId: string; limit?: number; cursor?: string }; result: ImportBatchPage }
-  'imports.preview': { params: { spaceId: string; text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode }; result: ImportPreview }
+  'imports.preview': { params: { spaceId: string; text?: string; url?: string; fileName?: string; mime?: string; base64?: string; sourceMode?: ImportSourceMode; uploadId?: string; uploadChecksum?: string; qualityMode?: 'quality' | 'quick' }; result: ImportPreview }
   'imports.commit': { params: { spaceId: string; batchId: string; selected?: { questions?: string[]; nodes?: string[]; edges?: string[] }; allowPartial?: boolean; generateAiSimilar?: boolean }; result: ImportCommitResult }
   'imports.enrich': { params: { spaceId: string; batchId: string; similarPerQuestion?: number }; result: ImportBatch }
   'imports.retryConflicts': { params: { spaceId: string; batchId: string; questionIds?: string[] }; result: ImportBatch }
