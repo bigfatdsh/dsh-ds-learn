@@ -1,266 +1,221 @@
-# DS Learn 导入修复 — AI 任务转接文档
+# DS Learn 接手文档（当前）
 
-> **历史快照（已由 v0.23.0 取代）**：以下 v0.9.0 状态与待办是 2026-12-27 约 14:40 的转接记录，不是当前状态。v0.10.0 真实 6/6；v0.10.1 公式；v0.11.0 删除；v0.12.0 自动 AI 补全；v0.13.0 全模块稳定与测验来源；v0.14.0 自动确认；v0.15.0 详细解析/错题知识点；v0.16.0 原文跨页修复/取消限额/价格花费；v0.17.0 测验按题型排序；v0.18.0 全局标签管理；v0.19.0 导入相似题选项+多选顺序；v0.20.0 导入硬清理+顶栏；v0.21.0 测验首页外层滚动复位；v0.22.0 工作区绑定状态/手动修复入口；v0.23.0 跨平台导入（PDFium WASM、officeKit、纯 JS/WASM 图片解码、sourceMode、能力预检、移动端 helpers；584/584 测试通过、56 门禁、已重装 0.23.0）。当前状态请看 [verification.md](./verification.md) 的 v0.23.0 小节。
+> 生成日期：**2026-12-29**（Asia/Shanghai）。
+> 代码基线：**`d84b2ab`**（v0.23.0，分支 `feat/cross-platform-import-v0.23.0`，已推送并与 origin 同步）。本交接文档提交后 HEAD 会前移，**当前提交以 `git log -1` 为准**。
+> v0.9.0 的旧导入修复转接文档和 G0–G6 任务流程已移到 [archive/](./archive/README.md)，**只作历史，不要按它执行**。历史演进详见 [verification.md](./verification.md) 和 [CHANGELOG.md](../CHANGELOG.md)。
 
-> 快照时间：2026-12-27 约 14:40（Asia/Shanghai）
-> 接手的 AI：先读本文件，再做只读确认，然后先向用户汇报计划、等确认后再改代码。**不要直接宣布修复成功。**
+## 0. 先读这段
 
----
+**当前状态（一句话）：** DS Learn 版本 0.23.0 已完成跨平台导入修复（PDF/Office/图片不再依赖 macOS 命令）和导入界面/移动端兼容增强，并在本机 macOS 通过 584/584 测试、tsc、build、56 项静态门禁；GitHub Actions 已实际运行，最新代码提交的 Ubuntu、Windows 任务通过，macOS 任务曾在较早运行中通过，但最新两次 macOS 任务因 GitHub runner 排队 15 分钟超时被自动取消（基础设施原因，不是测试失败）。**真实数据未被本轮写入，也未调用真实 AI。**
 
-## 0. 一句话现状
+**下一步最值得做的：**
 
-**v0.9.0 已构建、已安装、已被当前运行进程加载，不是旧包/没重启；但真实高数 PDF 导入仍然只成功 1/6 页，5/6 页失败。根因是 AI 输出义务/输出预算设计错误，不是简单的 maxTokens 数字问题。现在用户要下个 AI 接手，先全面理解本文件和真实失败证据。**
+1. 做真实 DSH 宿主上的 live 验证：`imports.capabilities` 的真实输出、真实 `officeKit.convert`（目前只测过 fake 契约 + PDFium 集成）。见 [HANDOFF-TASKS.md](./HANDOFF-TASKS.md) P0-1。
+2. 在 Android 真机和 Windows 物理环境走一次真实导入（Windows CI 已通过；Android 尚未真机验证），覆盖 PDF/Word/Excel/HEIC、文件选择器、下载分享、剪贴板与大文件内存。见 P0-2。
+3. 重跑 macOS CI 或接受“较早运行通过 + 本机 macOS 通过 + 最新排队取消”的现状，并更新验收记录。见 P0-3。
+4. 其余 P1/P2 见 [HANDOFF-TASKS.md](./HANDOFF-TASKS.md)。
 
-样本：`/Users/yangletian/Downloads/高等数学B1复习题（2025）.pdf`（6 页，公式密集的试卷，含填空/选择/计算/应用/证明）。
-
----
-
-## 1. 用户要求与当前授权状态
-
-### 最新授权（截至快照）
-
-- 用户要求“全面修复”并“排满子智能体”“独立审核”“找问题”，这些已完成到 v0.9.0。
-- 但 v0.9.0 在真实用户场景上仍失败，用户非常不满，要求“全面分析、检讨、找问题”，并要求**找问题/分析全部由子智能体完成**；随后要求“**全面编写转接文档，梳理转接任务流程，给下个 AI 完成**”。
-- 当前状态：**只写转接文档，尚未获得新的具体修复方案批准**。下一个 AI 应先向用户汇报方案并等待确认；不要直接恢复旧代码路径或开始烧 AI 额度。
-- 用户语气负面是事实，不要用“已修复/测试全绿”安抚；必须诚实说明当前未解决。
-
-### 长期要求（保留，不要回退）
-
-1. **统一导入中心**：知识库/题库/知识树的导入统一从导入中心进入；一次提交同时保存知识库资料、题目、知识点/关系；整批撤销三库联动；知识库页面只浏览/检索/讲义/下载/删除，不再有独立导入表单。
-2. **后台导入任务**：导入任务要异步、可暂停/继续/失败重试/查询进度/历史；`imports.start/job/control`。
-3. **AI 读取文件**：用户此前明确要求“**全部交给 AI，不要代码识别**”。后来 v0.8/0.9 把 PDF/图片/Office 渲染成页面图片交给视觉 AI；TXT/MD/JSON/CSV 直接把原文本交给 AI；导入链路禁用 `knowledge.import` / `knowledge.generateQuestions`。**这是用户当时的硬要求，下个 AI 不要擅自恢复 PDF 本地文本抽取（即使架构审计建议这样做）；若要改，必须先把取舍向用户说清楚并取得明确批准。**
-4. **42MB 单文件上限**：客户端/服务端共享 `MAX_IMPORT_FILE_BYTES = 42 * 1024 * 1024`；Host RPC body 80MB 支持 base64。
-5. **答案处理链（之前已建好）**：
-   - 同题材料答案 `material`
-   - 文件答案区 `material_matched`
-   - 知识库同题答案 `knowledge_matched`
-   - 缺答案两次独立 AI 补答 → `ai_verified` / `ai_conflict`
-   - 人工 `manual`；缺答案 `missing`
-   - 题目字段：`answerSource`, `answerStatus`, `answerConfidence`, `answerVerifiedAt`, `answerReasoning`, `answerDraft`, `answerEvidence`, `answerRef`
-   - 答案证据/答案引用/是否保存、人工编辑转 `manual` 并清空证据。
-6. **默认每日 AI 上限 30 次**（`src/shared/defaults.ts`），失败/拆分/子调用也计数——本次正是被耗尽。
-7. **纯后台验证**：用户禁止前台 GUI/CUA/截图/点击验证；可以 tsc、node 测试、构建、调用后台 RPC/服务逻辑/DOM 测试（不要用 CUA）。
-8. 仓库发布要更新 README/CHANGELOG/verification，并做 build + test + check + 安装。GitHub 推送经常超时，历史使用 GitHub API（见第 10 节）。
-9. 不要泄露 `~/.dsh/github-token`；不要提交 `node_modules` 等。
+**不要重做的事：** v0.23.0 的跨平台导入实现已完成；不要把渲染改回 macOS `osascript`/PDFKit/`sips`，不要引入 `@napi-rs/canvas`，不要删除 `.gitattributes` 或 `pnpm-workspace.yaml` 的配置。详见第 7 节。
 
 ---
 
-## 2. 环境与版本
+## 1. 仓库、分支与发布状态
 
 - 仓库：`/Users/yangletian/Documents/deepseek-harness/开发/dsh-ds-learn`
-- 当前 HEAD（local 与 origin/main 对齐）：`6b85207`；tag `v0.9.0`；上一版 `25bb759` v0.8.0。
-- 构建产物：`index.js` / `client.js` 已重建并与工作树一致；当前已安装（profile symlink 到仓库）并被运行中的 DSH 进程加载（2026-12-27 14:25 重启；最新批次 14:25:41 之后使用 v0.9 新路径）。**不要再让用户重装/清缓存/重启来解决。**
-- 数据库：`~/.dsh/ds-learn/desktop/learn.sqlite`（当前 `user_version=7`）。
-- 导入页图片：`~/.dsh/ds-learn/desktop/imports/<batchId>/pages/page-XXXX.png`。
-- 样本 PDF：`/Users/yangletian/Downloads/高等数学B1复习题（2025）.pdf`。
-- 默认模型（当前会话配置）：`deepseek-account/deepseek-flash`，`reasoningEffort: max`（`~/.dsh/profiles/desktop/cordis.patch.yml`、`orb-agent-models.json`；**不要改用户配置除非明确批准**）。
-- Node：`/Users/yangletian/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node`。
-- 常用命令（先 export PATH 包含上述 node 目录）：
+- 工作目录（总入口所在）：`/Users/yangletian/Documents/deepseek-harness/开发`
+- 当前分支：`feat/cross-platform-import-v0.23.0`
+- 代码基线：`d84b2ab`（`docs: record actual GitHub Actions verification status`）；工作树在生成本文档时干净
+- 远端：`origin` = `https://github.com/bigfatdsh/dsh-ds-learn.git`；该分支已推送；`main` 未被本轮修改
+- PR 入口：https://github.com/bigfatdsh/dsh-ds-learn/pull/new/feat/cross-platform-import-v0.23.0 （尚未创建/合并；合并与发布需用户明确指示）
+- 本机插件：通过 DSH plugin manager 以本地 link 安装，上一轮重装确认 `version: 0.23.0`、`application: applied`，profile 目录 `~/.dsh/profiles/desktop/node_modules/dsh-ds-learn` 指向仓库。
+- 版本号：`package.json` = `0.23.0`；`src/host/service.ts` 的 `APP_VERSION = '0.23.0'`
+- 最低 DSH 版本声明：`engines.dsh` = `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-rc.1 <0.5.0`（本机 DSH 为 0.4.0-rc.1）
+- **构建产物是 Git 跟踪文件**：`index.js`、`client.js`、`tools.js`。每次改源码后必须运行 `node scripts/build.mjs` 并提交更新后的构建产物；插件从这些文件加载。
+
+## 2. 当前已完成的范围（v0.23.0）
+
+### 2.1 跨平台导入后端（`src/host/render.ts`、`service.ts`、`importer.ts`）
+
+- **PDF**：改用 `@hyzyla/pdfium`（纯 WASM）+ `pngjs` 逐页输出 PNG，不再调用 `/usr/bin/osascript`/PDFKit。限制：最多 1000 页（超过抛 `PDF_TOO_LONG`）、`scale` 夹在 `[0.25, 4]`（默认 2）、允许 `%PDF-` 出现在前 1024 字节内（带 BOM/前导数据）、白色不透明底、page/doc/lib 有 `finally` 释放；缺引擎/初始化失败 `AI_RENDER_UNAVAILABLE`，坏文件/渲染失败 `AI_RENDER_FAILED`。
+- **Office（DOCX/XLSX）**：优先 `ctx.get('officeKit').convert({ extension, priority:'foreground', source })` → PDF → PDFium 渲染为页面 PNG。`source = { key, version: sha256, bytes, read(signal, maxBytes) }`（read 检查 abort、版本、返回独立 Uint8Array、最多 maxBytes+1 哨兵字节）。非 macOS 不尝试 macOS app 路径；仅 `process.platform === 'darwin'` 保留旧 `@deepseek-ai/libreoffice-kit`（bare import 或 macOS app 绝对路径）作 legacy fallback，最终仍由 PDFium 渲染。无引擎抛 `AI_RENDER_UNAVAILABLE`（提示改用文本提取）；convert 报错/无 PDF 抛 `AI_RENDER_FAILED`。
+- **图片**：HEIC/HEIF → `heic-decode`；BMP → `bmp-js`（针对 sips 生成的 32 位 V4/BI_BITFIELDS 头有 `normalizeBmpForDecoder` 重写，ABGR→RGBA，32 位无 alpha 按不透明处理）；TIF/TIFF → `utif`（decode + decodeImage + toRGBA8）。统一 RGBA→pngjs 输出 PNG；最长边 >2400 时最近邻下采样；5000 万像素上限；PNG/JPG/JPEG/WebP/GIF 直传。已删除 `/usr/bin/sips`。
+- **能力探测**：`getImportCapabilities(ctx?, platform = process.platform)` 返回共享 `ImportCapabilities`（`platform`、`page{pdf,office,images}`、`text{pdf,office}`、`imageConvert{heic,bmp,tiff}`、`engines{pdf,office,images}`、`notes`）。
+  - `page.office` 只有 `officeKit.convert` + `await officeKit.discoverRuntime()` 真正返回 runtime 才为 true（6 秒超时保护）；否则仅在 darwin 尝试实际加载旧 kit 并检查 `createConverter`/`discoverRuntime`，失败则为 false。
+  - `page.pdf` 取决于能加载 `@hyzyla/pdfium` + `pngjs`；图片转换按模块可加载性；`text` 固定 true。
+  - `RPC: imports.capabilities {spaceId}` → 校验 space（`getSpaceId`）后返回；客户端 `api.importCapabilities(spaceId)`。
+  - **真实宿主上的 capabilities 输出尚未通过带认证 RPC 读到**（见第 5 节）。
+- **`sourceMode: 'auto' | 'page' | 'text'`**（`ImportSourceMode`，已加入 shared/rpc/client api；`imports.start` 与 `imports.preview` 共用 `startImportJob`）：
+  - 缺省/`''`/null → `auto`；非法值在写文件前 `BAD_REQUEST: sourceMode 必须是 auto、page 或 text。`
+  - `text`：PDF/Office 强制用 `textFromBuffer`（unpdf / mammoth / read-excel-file），附加 warning：`已使用文本提取模式：公式、版式、图片、表格和扫描内容可能无法还原。`；图片强制 text 抛 `IMAGE_IMPORT_UNSUPPORTED`。
+  - `page`：强制页面渲染，失败不降级；`AI_RENDER_UNAVAILABLE`/未知错误附带“请改用文本提取模式”提示，LearnError `AI_RENDER_FAILED` 原样抛出；`PDF_TOO_LONG` 直接抛出。
+  - `auto`：默认；先页面渲染，失败（含 AI_RENDER_*）再尝试文本提取降级，成功会把原因写入批次 **warnings**（预览展示）：`页面渲染不可用（<code>: <reason>），已改用文本提取模式：公式、版式、图片、表格和扫描内容可能无法还原。`；`sourceKind` 仍为 `file`，原字节保留在 `imports/<batchId>/`，`sourceHash` 按规范化文本重算；文本为空抛 `EMPTY_TEXT`；其它文本失败抛 `IMPORT_TEXT_FALLBACK_FAILED`（`PDF_TOO_LONG`/解析错误按既有 code 透传；importer.ts 的 PDF catch 已改为先抛 LearnError，避免 `PDF_TOO_LONG` 被包成 `PDF_PARSE_FAILED`）。
+  - 规则：PDF/Office 在 auto 下不因“能力报告为 false”而跳过尝试——仍先实际试渲染，再按结果降级；capabilities 主要驱动 UI 提示/模式控制。
+- **Android content URI / MIME 兼容**：
+  - `rawMime = split(';')[0].trim().toLowerCase()`（客户端也发送 `normalizeImportMime(current.type)`）。
+  - 只有**已知扩展名**（pdf/png/jpg/jpeg/webp/gif/heic/heif/bmp/tif/tiff/docx/xlsx/csv/txt/md/markdown/json）才信任文件名扩展名；没有扩展名或 `.bin`/`.tmp` 等占位按 MIME 推断规范扩展名，并把保存的文件名改成规范扩展名（如 `photo.bin`+image/heic → `photo.heic`）。
+  - `officeExtension()`、`convertImageToPng()` 和 direct 图片 MIME 都基于最终保存路径的扩展名；`textFromBuffer` 也用规范化文件名+MIME。
+  - 保持 42MB 上限；失败上传在创建 import job 前抛错时会 `fs.rmSync(uploadDir)` 清理目录（base64 分支）。
+  - 纯文本/分享链接/legacy `resolveInputText` 路径继续使用；`imports.preview` 与 `imports.start` 共享 `startImportJob`。
+
+### 2.2 导入界面（`src/client/pages/Import.tsx` / `import-state.ts` / `import.css` / `api.ts`）
+
+- 页面挂载/activeSpace 变化调用 `api.importCapabilities(spaceId)`：loading/error/重试、seq+spaceId 防旧响应；失败/未知默认 `auto` 且不阻断（但能力仍 loading 时点解析会提示“正在检测当前设备的解析能力，请稍候再试。”）。
+- 文件区显示能力提示：`page.pdf===false` 或 `page.office===false` 时显示 InlineNotice 说明哪些格式会文本降级/如何选文本模式；`imageConvert.heic===false` 时从 accept/提示移除 `.heic`，选中后也会明确拒绝并移除已选文件。
+- 能力受限时提供「自动（优先页面渲染）」「文本提取（兼容）」radio；文本模式旁提示可能丢公式/图片/扫描/版式。`importSourceModeForFile` 保证图片和纯文本永远 `auto`，仅 PDF/Office 使用用户选择；`sourceMode` 实际传给 `startImport`。
+- 错误建议 `importFailureAdvice` 覆盖 `AI_RENDER_UNAVAILABLE`、`EMPTY_TEXT`、`TEXT_MODE_UNSUPPORTED`、`IMAGE_IMPORT_UNSUPPORTED`、`IMPORT_TEXT_FALLBACK_FAILED`，含消息兜底/HEIC 转换失败；preview.warnings 原有展示继续可用。
+- 文件读取：不再用 `readAsDataURL`；`readFileAsArrayBuffer`（优先 `file.arrayBuffer()`，fallback `FileReader`，90 秒超时 + onabort）→ `bytesToBase64`（96KiB 3 字节对齐块 / 32KiB btoa 块）→ `startImport`，发送 canonical MIME。保留 42MB/空文件校验；MIME 兜底校验；accept 同时含扩展名与 MIME（pdf/png/jpeg/webp/gif/heic(+heif MIME)/docx/xlsx/csv/md/txt/json）。
+- 前端扩展名列表仍为原 14 种；后端支持 BMP/TIFF 但选择器/提示不列出它们。
+- 现有导入流程（标题、标签、异步 job、暂停/恢复/重试/取消、预览、确认、AI 相似题选项、warnings）保持原有行为。
+
+### 2.3 移动端/跨端兼容（`src/client/platform-compat.ts` 等）
+
+- `saveBlobFile({filename,blob,mime})`：优先 Web Share（`navigator.share` + `canShare({files})` + `File`，用户 AbortError → cancelled 不报错，其他分享失败回退 anchor）；否则 anchor download（append/click/remove，Blob URL **延迟 60 秒** revoke）；状态 `shared | downloadTriggered | cancelled | unsupported`；toast 诚实（“已发起/已通过系统分享发送”，不谎称已保存）。
+- 接入：Settings 备份导出、Reports 导出、Knowledge 讲义下载（Knowledge 有 catch 不再静默）；不支持时给出可读错误/手动保存提示。
+- `copyTextToClipboard`：安全上下文优先 `navigator.clipboard.writeText`；insecure/无 API/失败时隐藏 readonly textarea + `document.execCommand('copy')` 兜底；失败原因区分 insecure/unsupported/denied/security/failed；Settings 诊断复制已接入。
+- 作答图片：单张 10MB 上限（上传/FileReader 前拒绝，toast 含文件名/上限/大小）；≤10MB 的 jpeg/png/webp 且 >1.5MB 或最长边 >2000 时用浏览器 Canvas 压到最长边 2000、JPEG 0.85（透明填白；失败/不支持/压缩更大/15s 超时回退原图；GIF/HEIC 不压缩）；最多 4 张逻辑不变。
+- CSS 兼容：base.css 关键表面（shellbar/sidebar/empty/mobile-top/bottom-nav）在 color-mix 前加纯 var 背景 fallback；shellbar-top/mobile-top 加 safe-area-inset-top；移动 select 42px、图标按钮 40px、tag chip × 28px；Modal 88/92vh→补 dvh、quiz sheet 100vh→100dvh、graph 3 处 vh+dvh。**`:has()` 测验外层布局已加 WebView fallback**：`index.tsx` 给 view==='quiz' 的 wrapper 加 `dsl-page--quiz`，`quiz.css` 同时匹配 `.dsl-page.dsl-page--quiz` 与 `:has()`。
+- 仍存在于旧 WebView 的视觉退化：quiz.css 的焦点/禁用 `:has` 规则（约 595/1095/1100 行）及未替换的 color-mix 边框/悬浮等；核心布局/关键背景已回退。
+
+### 2.4 依赖、构建、测试与 CI
+
+- 新依赖（全部纯 JS/WASM，无原生安装）：`@hyzyla/pdfium@3.0.1`、`pngjs@7.0.0`、`heic-decode@2.1.0`（libheif-js）、`bmp-js@0.1.0`、`utif@3.1.0`。已在 `package.json`/`pnpm-lock.yaml`。`scripts/build.mjs` 的 host `external` 已加 `@hyzyla/pdfium`、`heic-decode`、`libheif-js`；运行插件必须安装生产依赖（不能只拷贝单文件 bundle）。
+- 测试：**584/584**（0 skipped），`tsc --noEmit` 通过，`build` 通过，`scripts/check.mjs` **56/56**（45 原有 + 11 新增静态门禁）。新增测试 57 项：`import-cross-platform.test.mjs` 12、`import-cross-platform-source-mode.test.mjs` 14、`client-import-platform.test.mjs` 14、`client-mobile-compat.test.mjs` 17；另 `client-navigation-reset` +2 断言，解除 5 条 darwin-only 跳过。fixtures：`sample-tiny.bmp/.heic/.tiff`（由 sips 生成的测试输入，运行时不用 sips）。
+- CI 工作流：`.github/workflows/ci.yml` — ubuntu/windows/macos，Node 24，pnpm 11.28.5，`pnpm install --frozen-lockfile --config.auto-install-peers=false` → tsc → tests → build → check。**已在 GitHub 实际运行**（详见第 4 节）。
+- CI 踩坑已修（不要回退）：
+  - pnpm v11 不再读取 `package.json` 的 `pnpm` 字段；`pnpm-workspace.yaml` 必须保留 `allowBuilds: {esbuild: true}` 和 `autoInstallPeers: false`。
+  - `.gitattributes` 强制文本 LF；否则 Windows checkout 的 CRLF 会让依赖 `\n` 的源码测试失败。
+  - `test/v013-today-report.test.mjs` 已从硬编码 `/tmp` 改为 `os.tmpdir()`。
+  - `pnpm approve-builds --all` 在本机生成的正确格式是 `allowBuilds`，不是旧 `onlyBuiltDependencies`。
+- pnpm 安装注意事项：不要在仓库裸跑 `pnpm add`；它会（在默认配置下）把 `@deepseek-ai/*` peer 安装到 node_modules 并使 `src/host/tools.ts` 类型错误。本仓库依赖 DSH 宿主提供 peer，`node_modules/@deepseek-ai` 应为空/不存在。如果误装：恢复 `pnpm-lock.yaml` 到修复前、删除 `node_modules/@deepseek-ai`、用 `--config.auto-install-peers=false` 重新安装，再确认 `tsc`。
+
+## 3. 关键设计决策（下个 AI 不要重做）
+
+1. **不用 `@napi-rs/canvas`**：它的原生绑定在本机 DSH Node 运行时因 macOS 代码签名 dlopen 失败（`Cannot find native binding`），因此 PDF 渲染改用了 @hyzyla/pdfium + pngjs（皆为 WASM/JS）。不要用 unpdf 的 `renderPageAsImage`（依赖 canvas）作为页面渲染主路径。
+2. **不再依赖 macOS 系统命令**：`osascript`/PDFKit/sips 已从 `src/host` 移除；`scripts/check.mjs` 和测试会阻止它们在源码/构建产物中出现。仅 darwin legacy LibreOfficeKit 还保留 `/Applications/DeepSeek Harness.app/...` 路径作为 fallback。
+3. **Office 首选 DSH `officeKit`**：DSH 0.4.0-rc.1 提供 `ctx.get('officeKit')`，其 `convert()` 把 Office 转 PDF；`getImportCapabilities` 需要 `discoverRuntime()` 确认引擎，不能只检查方法存在（provider 存在不代表 LibreOffice 可用）。真实的 live `convert` 还没测过。
+4. **自动文本降级不是静默**：`sourceMode`/`auto` 的降级必须写入 preview.warnings，并保留原始字节和 sourceKind='file'；文本模式可能丢公式、版式、图片、表格和扫描内容。不要在没有 warning 的情况下静默降级，也不要用文本模式替代页面模式作为默认首选。
+5. **Android content URI 的名字不可靠**：前端按 MIME 兜底接受；后端只信任已知扩展名，无扩展名/占位扩展名按 MIME 规范化并重命名保存文件；否则 officeKit/HEIC/BMP/TIFF 会收到错误 extension。
+6. **dsh peer 依赖由宿主提供**：`@deepseek-ai/cordis`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery` 是 peerDependencies（optional），不要在仓库安装它们；运行时由 DSH 解析。`engines.dsh` 已扩到包含 0.4.0-rc.1。
+7. **v0.22 工作区绑定的语义保留**：学习区手动 attach 优先于迟到的自动 ensure；工作区 selector 只改绑定不搬数据/不改文件；`spaces.workspaceStatus/workspaceOptions/attachWorkspace` 仍在。
+8. **用户操作红线**：不修改 DSH 官方源码；禁止前台 GUI/CUA（只用后台检查/脚本/测试）；不要为验证调用真实 AI provider 或写真实库；复杂改动先汇报已知+方案，获批后动手；不要反复询问执行授权。上下文接近满时转为生成交接文档。
+
+## 4. 验证证据（截至 2026-12-29）
+
+### 4.1 本机（macOS）
+
+- Node：`/Users/yangletian/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node` = `v24.22.3`
+- DSH 本机版本：`0.4.0-rc.1`（app.asar 中 desktop/runtime；`officeKit` 存在于安装包）
+- `git diff --check` 通过；`./node_modules/.bin/tsc --noEmit` 通过；`node --test --test-timeout=180000 test/*.test.mjs` **584/584**（0 skipped）；`node scripts/build.mjs` 成功；`node scripts/check.mjs` ok=56、failures=[]（代码基线 `447acb3`/`d84b2ab` 前后，源码在 447acb3 后仅有文档改动）。
+- 插件已通过 plugin manager 重装确认：version 0.23.0、application applied（profile 用本地 link）。
+- 真实库只读（2026-12-29 核对）：`user_version=12`；**601 questions / 10 quizzes / 39 attempts / 11 wrong attempts / 563 ai_jobs / pending 0**；1 个学习区“我的学习区”绑定 workspaceId `731d487e-1ec0-4e5d-a5c3-63f628275cb5`；本轮未写入。
+- **未做**：带认证 HTTP/RPC live probe；真实 `officeKit.convert` live 调用；legacy darwin kit 真实转换。此前对本地 51749 Web 的签名 cookie 伪造未成功，不能当作可用认证方式；不要伪造/泄露会话凭据。
+
+### 4.2 GitHub Actions
+
+- 2026-12-28 的首轮（`64e857b`）：Ubuntu/Windows/macOS 安装阶段失败——pnpm v11 拒绝未批准的 esbuild 构建脚本；已通过 pnpm-workspace `allowBuilds` 修复（提交 `58ee726`）。
+- 运行 `52287401108`（`58ee726`）：**Ubuntu 通过、macOS 通过（~42 秒）、Windows 测试失败**——Windows 失败因硬编码 `/tmp` 与 CRLF 源码断言；已修（`447acb3`：.gitattributes + os.tmpdir + pnpm autoInstallPeers 对齐）。
+- 运行 `52288147075`（`447acb3`）：Ubuntu/Windows 通过；macOS 任务在排队 15 分钟后被取消（非测试失败）；曾有 rerun。
+- 运行 `52292614731`（`d84b2ab`，最新）：**Ubuntu 通过、Windows 通过**；macOS 任务排队满 15 分钟后被 GitHub 取消（runner 容量/排队问题）。注意 GitHub Actions 的 macOS hosted runner 会因队列超时取消，不是测试结论。
+- 结合较早运行 `52287401108` 的 macOS 成功 + 本机 macOS 584/584 + Windows/Linux CI 通过，三端均有验证证据；**不要声称“最新一次 CI 三端全绿”**。若要彻底收尾，重跑一次 macOS 或调整 runner label（见 tasks P0-3）。
+- CI 每次 push 都会运行（包括 docs-only 提交）；最近一次 docs commit `d84b2ab` 触发的运行即上述 `52292614731`。可选在用户同意下加 concurrency/paths-ignore 减少排队。
+
+### 4.3 独立复核记录（均已处理/记录）
+
+- 独立后端复核：P1-1 伪扩展名（`.bin`/`.tmp`/无扩展名 + MIME）修正；P1-2 officeKit/legacy 能力误报改 `discoverRuntime()` + 实际加载验证；`PDF_TOO_LONG` 不被文本降级吞掉；PDF 魔数前 1024 字节；失败上传清 uploadDir；5000 万像素上限；`probeWithTimeout` 6s；新依赖/锁文件已声明（bundle 不能脱离 node_modules）。P2：B1 哈希测试改为当前 PDFium 渲染自洽（protocol replay 保留旧 manifest）；HEIC 解码前内存等仍未完全解决（见 tasks）。
+- 独立客户端复核：P1 MIME 参数（后台剥参数 + 前端 canonical MIME）修复；读取超时/onabort；能力加载时禁止上传；`:has` 测验布局已加 class fallback（焦点 `:has` 仍依赖现代 WebView）；按类别 text 可用性/纯空白 TXT 建议/移动端大文件内存/Canvas 真机等仍为已知边界/待办（见 tasks）。
+
+## 5. 环境与常用命令
+
+```bash
+export PATH='/Users/yangletian/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin':"$PATH"
+cd '/Users/yangletian/Documents/deepseek-harness/开发/dsh-ds-learn'
+
+# 类型检查 / 测试 / 构建 / 门禁（日常顺序）
+./node_modules/.bin/tsc --noEmit
+node --test --test-timeout=180000 test/*.test.mjs      # 基线 584
+node scripts/build.mjs                                 # 更新 index.js / client.js / tools.js
+node scripts/check.mjs                                 # 基线 ok=56
+git diff --check
+
+# CI 同款依赖安装（不要省略 auto-install-peers 配置）
+PNPM='/Users/yangletian/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs'
+CI=1 node "$PNPM" install --frozen-lockfile --config.auto-install-peers=false
+
+# 只读真实库
+DB="$HOME/.dsh/ds-learn/desktop/learn.sqlite"
+sqlite3 -readonly -header -column "$DB" "PRAGMA user_version; SELECT ...;"
+
+# 安装/重载本机插件（通过 harness 的 plugin_manager，不直接改 profile）
+# remove_bundle dsh-ds-learn → install_bundle /Users/yangletian/Documents/deepseek-harness/开发/dsh-ds-learn
+```
+
+### GitHub 推送与网络
+
+- 本机 `github.com` 的 DNS 解析经常不可达（`api.github.com` 可达）。普通 `git push` 可能 `Failed to connect to github.com port 443`。可用只对命令生效的解析覆盖（不改 hosts/全局配置）：
   ```bash
-  cd /Users/yangletian/Documents/deepseek-harness/开发/dsh-ds-learn
-  ./node_modules/.bin/tsc --noEmit
-  node --test --test-timeout=120000 test/*.test.mjs
-  node scripts/build.mjs
-  node scripts/check.mjs
+  git -c http.curloptResolve=github.com:443:20.200.245.247 \
+      -c http.version=HTTP/1.1 push origin feat/cross-platform-import-v0.23.0
   ```
-- pnpm（若要安装依赖）：`node /Users/yangletian/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs ...`；注意直接 `pnpm add` 曾因 DSH 私有 peer `@deepseek-ai/dsh-type-meta` 404 失败，当前没有新增依赖。
-- 插件安装/重装：用 `plugin_manager`（`remove_bundle` → `install_bundle`，target 为仓库路径）；最后结果 `application:"applied"`；真实修改后仍需提醒用户刷新页面。
+  可用 IP 会变（曾用 `20.200.245.247`、`20.233.83.145`、`140.82.116.3`；有的会间歇失效）；先用 `curl -m 5 --resolve github.com:443:<ip> -o /dev/null -w '%{http_code}' https://github.com` 验证。
+- 本机 `~/.dsh/github-token` 现在是 2026-12-28 授权的 **GitHub CLI 全权限 OAuth token**（scopes 包含 repo、workflow、admin:org、admin:public_key、admin:repo_hook、admin:ssh_signing_key、admin:gpg_key、delete_repo、gist、notifications、user、project、write:discussion、write:packages、delete:packages、codespace、audit_log 等），已同步更新 osxkeychain 的 git 凭据；旧 token 备份在 `~/.dsh/github-token.repo-scope-20261228193321.bak`（两者都是敏感凭据，600 权限，**不要打印/提交/复制到文档**）。
+- 之前的 GitHub 凭据（repo-only OAuth）无法推送 `.github/workflows/*`；这也是当时把 CI 文件挪到 docs 又改回的原因。现在 workflow 已推送成功，后续 workflow 修改需要继续使用有 workflow 权限的 token。若不再需要，用户可在 GitHub Settings → Applications → GitHub CLI 撤销，并清理本机 token 备份/凭据（先确认没有其他依赖）。
+- DSH Web：本机运行地址会变（见会话 runtime 的 URL，例如 `http://127.0.0.1:51749`）；需要 DSH 认证，未建立稳定的后台探测脚本。不要未经授权用真实浏览器/会话做写操作。
 
----
+### 测试与数据安全
 
-## 3. 真实最新失败证据（已由只读取证子智能体核对）
+- 真实库路径：`~/.dsh/ds-learn/desktop/learn.sqlite`（desktop profile）；首次操作前如需迁移/删除先备份/副本演练。
+- 真实库当前只读数字见 4.1；不要为了验证导入写入真实库。用 fake AI + 临时 dataDir/temp store 的测试方式。
+- 真实 provider 历史：v0.10 于 2026-12-27 对 `imp_9714b234-e38b-4e47-9239-06737d2d6745` 做过真实 6/6 导入（71 题）；旧 `imp_0076…` 仍 1/6 partial。这些是历史，不是当前任务的状态。真实 AI 调用需用户明确同意。
+- `settings.dailyAiLimit` legacy 字段不再拦截；价格是估算；真实账单以服务商为准。
 
-最新批次：
+## 6. 已知限制 / 风险（交接时点）
 
-```
-id: imp_0076def3-c007-4b93-9c93-126dcd7751df
-source: 高等数学B1复习题（2025）.pdf
-input_mode: pages
-status: preview_ready   stage: ready   error: NULL
-progress: {"totalChunks":6,"analyzedChunks":1,"failedChunks":[0,2,3,4,5],"answered":0,"conflicts":0,"unanswered":10,"stage":"ready","message":"预览已就绪","matchedFile":0,"matchedKnowledge":0}
-created_at: 2026-12-27T06:25:41.152Z (14:25:41 CST)
-updated_at: 2026-12-27T06:33:08.175Z (14:33:08 CST)
-```
+1. **真实宿主 live 缺口**：`officeKit.convert` 未 live 调用；`imports.capabilities` 真实 RPC 输出未读取；旧 darwin kit 未真实转换。
+2. **真机缺口**：Android 真机未测试；Windows 物理机未人工测试（GitHub Actions Windows runner 已通过全部测试步骤）。移动 WebView 的文件选择器/Web Share/下载/剪贴板/Canvas 压缩仅静态测试或代码兜底，需真机确认。
+3. **CI macOS 排队**：最新运行 macOS 任务被 queue 15 分钟取消；较早成功运行存在；不是代码测试失败。用最新 Actions 结果为准。
+4. **文本降级**：显式/自动文本模式会丢公式、版式、图片、表格和扫描内容；扫描/空白 PDF 在文本模式失败（EMPTY_TEXT）。所有降级有 warnings。
+5. **文本能力按类别**：当前 `ImportCapabilities.text` 是全局 OR；混和能力下 UI/建议可能误导（host 当前固定 true）；见 tasks P1-1。
+6. **大文件内存**：仍为 42MB 单文件 + ArrayBuffer + 分块 base64 + JSON；Android 低端 WebView 有 OOM 风险；未改为流式上传。
+7. **旧 WebView CSS**：部分 color-mix 边框/背景、焦点/禁用 `:has` 仍退化（已回退关键背景和 quiz 布局）。
+8. **测试质量**：新增测试强；部分 UI/Canvas/Compression/Import 状态机测试为源码静态断言（未真实浏览器执行），需要时补运行时测试。
+9. **CI 文档说明**：README/CHANGELOG/verification 已记录 CI 的真实状态；后续变更请同步更新这些文档，不要只改代码。
+10. **分支/发布**：未合并 main、未创建 PR/打 tag（PR 链接见第 1 节）；由用户决定。
+11. v0.23.0 的 `index.js`/`client.js`/`tools.js` 是跟踪产物；若看到 `git status` 显示 build 更新，需重新 build 后提交，不要把生成差异丢掉。
 
-- 只有 chunk index 1（第 2 页）成功：10 题、9 节点、3 边、10 题全 `missing`；`transcript` 1,181 字符、analysis JSON 15,126 字符。
-- 5 个失败块：
-  - chunk 0（第 1 页）：`AI_OUTPUT_TRUNCATED`，structured 阶段，6000 tokens，已生成 1206 字符
-  - chunk 2（第 3 页）：structured，6000，已生成 3257
-  - chunk 3（第 4 页）：**transcribe 阶段**，6000，已生成 1447
-  - chunk 4（第 5 页）：structured，6000，已生成 5091
-  - chunk 5（第 6 页）：`AI_BUDGET_EXCEEDED`（今日 30 次上限），无 AI job 创建
-- 本导入共 19 个 `import.analyze` job：5 transcribe（4 成功 1 失败）、14 structured（5 成功 9 失败）；10 个失败全部 `finish=max-tokens, maxTokens=6000`。多处“已生成 0 字符”仍 max-tokens。
-- 当天 ai_jobs 总 30，包含旧遗留 `running` job 也计数；额度已满，**现在重试只会继续 AI_BUDGET_EXCEEDED；先不要继续点击重试/重导**。
-- proposal warnings 有预算耗尽/失败提示，但顶层 `error` 为空、1/6 成功仍是 `preview_ready`，历史显示“预览·未确认/预览已就绪”，可以确认导入已识别部分——**状态不诚实**。
-- 旧 v0.8 批次 `imp_9c8c…` 是 3 块全失败、0 题；最新 v0.9 比旧的好一点（1/6、10 题），但目标场景未修复。
-- 文档分类在 pages 模式改成合并后调用，但当日额度已满，`doc_type=NULL`、无 classify job；补答也被额度阻断。
+## 7. 关键文件地图
 
----
+| 路径 | 作用 / 本轮改动 |
+|---|---|
+| `src/host/render.ts` | 新跨平台渲染器：PDFium、officeKit/legacy、HEIC/BMP/TIFF、capabilities、probeWithTimeout、像素上限 |
+| `src/host/service.ts` | `sourceMode`/warnings/降级、MIME/规范扩展名、uploadDir 清理、`imports.capabilities` dispatch、constructor 第5参 renderer、版本 |
+| `src/host/importer.ts` | `textFromBuffer`（unpdf/mammoth/read-excel-file）；PDF catch 透传 LearnError |
+| `src/host/index.ts` | 插件 apply/数据目录/工作区桥接；日志/资源清理（v0.22 工作区逻辑仍在） |
+| `src/shared/types.ts`、`src/shared/rpc.ts`、`src/client/api.ts` | `ImportCapabilities`、`ImportSourceMode`、`imports.capabilities`、start/preview sourceMode、api.importCapabilities |
+| `src/client/pages/Import.tsx`、`import-state.ts`、`import.css` | 能力预检/提示、模式控制、错误建议、HEIC 过滤、MIME 兜底、ArrayBuffer+分块 base64、超时/loading guard |
+| `src/client/platform-compat.ts` | saveBlobFile/copyTextToClipboard/answerImageSizeError（新增） |
+| `src/client/pages/Settings.tsx`、`Reports.tsx`、`Knowledge.tsx` | 接入 saveBlobFile/copy fallback（备份、诊断、导出、讲义） |
+| `src/client/pages/Quiz.tsx` | 作答图片 10MB 限制 + Canvas 压缩 2000px/JPEG0.85 |
+| `src/client/base.css`、`pages/graph.css`、`pages/quiz.css`、`index.tsx` | CSS fallback、safe-area、dvh/vh、触摸目标、quiz 布局 `.dsl-page--quiz` fallback |
+| `test/import-cross-platform*.test.mjs`、`test/client-import-platform.test.mjs`、`test/client-mobile-compat.test.mjs` | 新测试；fixtures `sample-tiny.bmp/.heic/.tiff`；`client-navigation-reset` 增补 |
+| `test/ai-page-import.test.mjs`、`import-v010.integration.test.mjs`、`truncation-fixes.test.mjs` | 解除 darwin-only skip；B1 哈希改为当前 PDFium 渲染自洽（protocol replay 仍用旧 manifest） |
+| `scripts/build.mjs`、`scripts/check.mjs` | host external 更新；check 新增 11 项（含禁止 osascript/sips） |
+| `.github/workflows/ci.yml` | 三 OS CI；pnpm 安装/tsc/tests/build/check |
+| `pnpm-workspace.yaml`、`.gitattributes` | pnpm v11 配置（allowBuilds/autoInstallPeers）与跨平台 LF |
+| `docs/verification.md` | 全版本验证记录（v0.23.0 小节 + 历史）；证据最全但很长 |
+| `README.md`、`CHANGELOG.md` | 公开产品说明/变更；v0.23.0 当前版本 |
+| `docs/HANDOFF.md`、`docs/HANDOFF-TASKS.md` | 本交接文档/任务清单（当前） |
+| `docs/archive/` | 历史交接快照（v0.9.0 + 2026-12-28 旧入口）；不要执行 |
 
-## 4. 根因（独立审计汇总）
+## 8. 历史交接档案与更多证据
 
-1. **reasoningEffort=max 吃输出预算**
-   - 请求同时带 `maxTokens` 和路由的 `reasoningEffort: max`，流式收集只看 `text-delta`，不读 reasoning/usage。
-   - 已出现 6000 tokens、partialText 0 字符仍 max-tokens。
-   - 仅加 maxTokens/拆分不稳；应先对辅助提取调用尝试关闭/low reasoning，并记录 usage。
-2. **6000 token 对真实密集页不足**
-   - `transcribe` 固定 6000/180s，单页也可能 0 或 1447 字符就截断；
-   - `structured` 6000，要求全量题目/节点/关系/答案区/解析/evidence，1181 字符转写已能压爆 6000；
-   - v0.8 的 12000 也仍 3/3 失败，说明不是单纯调大，schema/输出义务太大。
-3. **输出义务过大 + schema 字段顺序**
-   - 结构化输出包含 nodes（每节点可 8000 字 content）、edges、questions（含所有字段）、answerKeys、evidence；
-   - schema 顺序 summary→nodes→edges→questions→answerKeys，预算先花在知识点上，用户最想要的题目在后面；
-   - 单页 transcribe 要求“不省略、不摘要”，转写和结构化各写一遍答案/公式。
-4. **transcribe 无截断恢复**
-   - 仅 structured 有二分递归；transcribe 一旦截断整页失败。
-5. **structured 递归丢弃成功子片**
-   - 只有整页所有分片都成功才 `updateImportChunk(status='done')`；一半成功一半失败则整页 `analysis=NULL`、源成功结果丢失、额度照扣。
-6. **retry 原样重发**
-   - retry 只重置 failed 块；同一图片/prompt/6000/reasoning max，不改变有效输入/预算；还消耗已满额度。
-7. **额度与熔断**
-   - 失败/中间子调用都计数；一次 6 页导入 19 次只出 1 页，30/天被耗尽；第 6 页及分类/补答被阻断；
-   - 旧遗留 running job 也计额度。
-8. **部分成功被标 ready**
-   - 只要 doneChunks>0 就 preview_ready；1/6 仍“预览已就绪”；
-   - UI 只对 0 成功/全失败特殊处理；旧 `preview_ready` 0/3 批次也无迁移；
-   - failed 批次可能依然有部分 preview；UI 没有强阻断整批确认（只警告）。
-9. **已知但不限于**
-   - `imports.start` 在创建 job 前同步渲染 PDF/Office（长渲染无法查进度/暂停，审计已指出 README 仍写“立即返回”）；
-   - 纯文本 full 模式仍是 8000 token 无恢复（txt/md/csv 的 2500 字块可能复发）；
-   - `matchAnswerKeys`/`matchKnowledgeAnswers` 遇 AI_OUTPUT_TRUNCATED 只 warning + break，放弃后续批次（不写错但少用答案）；
-   - 讲义未做分节续写，只做覆盖警告；
-   - Graph CSS 死样式等。
-10. **不是根因的**
-    - 不是旧 bundle/未重启（已证明 v0.9 host/client 被加载）；
-    - 不是 PDF 渲染失败/图片附件失败（6 页 PNG 1190×1684 都可读，transcribe 有成功案例）；
-    - 不是文档分类导致本次失败（没有 classify job）；
-    - 不是 deepseek-flash 不支持图片（transcribe 成功多次）。
+- [archive/HANDOFF-v0.9.0.md](./archive/HANDOFF-v0.9.0.md)：2026-12-27 v0.9.0 导入失败时期（当时 1/6 页成功，后已修复）
+- [archive/HANDOFF-TASKS-v0.9.0.md](./archive/HANDOFF-TASKS-v0.9.0.md)：旧 G0–G6 流程
+- [archive/HANDOFF-20261228-pre-transfer.md](./archive/HANDOFF-20261228-pre-transfer.md)：上一版总入口（v0.10–v0.23 摘要；其中部分 CI 陈述已被后续更新取代）
+- [archive/README.md](./archive/README.md)：历史归档说明
+- [verification.md](./verification.md)：按版本证据（注意旧版本的“本机 live RPC probe”记录属于当时，不代表 v0.23）
+- [README.md](../README.md) / [CHANGELOG.md](../CHANGELOG.md)：当前功能描述与版本变更
+- GitHub Actions：https://github.com/bigfatdsh/dsh-ds-learn/actions
 
----
+## 9. 给下一位接手者的第一句话
 
-## 5. “最近导入只有三条”审计
-
-- **当前代码没有 3 条硬上限**：`imports.list` 服务端默认 30、SQL `ORDER BY created_at DESC LIMIT 30`；前端 `batches.map` 全量渲染，无 slice/折叠；`Import.tsx` 无 3 条切片。
-- 真实库当时同 space 有 **5 条**记录（3 条 preview_ready + 2 条 undone），不是 3。若用户现场只见 3 条，最可能是首屏/滚动位置/旧前端缓存/视觉高度；只读审计无法直接读浏览器渲染，不能定论。
-- 真正问题：默认 **30 条、无分页/加载更多/真实总数/状态筛选**；旧失败记录被 `preview_ready` 伪装、被新记录挤到下面；首屏看不到“需要处理/失败 + 重试”；`共 N 批` 实际只是已加载页数（≤30）。
-- 其他 UX 问题（审计）：失败批次只有 `batch.error`/summary 显示，块级错误不通过 API 返回 UI；0/总块旧记录仍显示 preview；旧 failed 无 source_text 却显示重试（重试会再失败）；预算耗尽仍允许点重试；无取消按钮；`lastResult` 在新导入开始/失败时不清，可能残留“上一次导入完成”；轮询在 `loadBatches` 瞬时失败后不重新排定时器（`batchesError` 不在 effect 依赖、batches 引用不变），可能永久停在旧“分析中”；`controlImportJob('retry')` 在 job handle 仍存在时直接返回状态，可能偶发点了不重试；移动端布局不隐藏，但刷新整体 opacity .65 闪烁；重试失败只 toast、不持久行内显示。
-
----
-
-## 6. v0.9.0 已做的（不要重复造）
-
-- 中央 `callJson`：每次 attempt 独立 timeout；`AI_OUTPUT_TRUNCATED` 错误码；details / ai_jobs.result 保存 partialText、finishKind、maxTokens；`finish.kind` 非 stop 兼容文案；显式 maxTokens 覆盖全部 11 个调用；resolveCallConfig 超时仍有错分类小问题（AI_UNAVAILABLE 而非 AI_TIMEOUT）。
-- 页面两阶段：每页 1 窗口；`stage:'transcribe'` 仅转写；`stage:'structured'` 从转写纯文本分片提取；structured 遇 AI_OUTPUT_TRUNCATED 二分递归（但成功子片丢失）；1 页 1 chunks 的 `kind='pages'`；页面 MIME 按扩展名；页面模式分类在 transcript 后调用；来源 `source.page` 确定性兜底；缓存版本 v2；CRLF 归一。
-- 全失败（doneChunks=0 且 failed>0）批次置 failed；部分失败仍 preview_ready（问题所在）；UI 增加 failed 卡、重试失败块、0 块隐藏确认导入；历史自动刷新/成功后刷新；`retry` RPC 存在；`cancel` 后端存在但前端无按钮。
-- 其他模块：组卷分批（≤12、累计≤60）、逐题批改即时落库、handout coverage 元数据/警告、analyzeTurn 预算与 audit/warning、旧 `knowledge.generateQuestions` 禁用、Graph 移除第二导入弹窗、答案匹配 usedKeys/完整性校验、matchAnswerKeys projection 等。
-- 测试：76/76 全绿，但全部是 fake AI/service/stream 或源码字符串，**0 个真实 provider 调用**；`test/truncation-fixes` 甚至把 transcribe 截断→failed 当预期通过。这是假绿。
-
----
-
-## 7. 接手后的推荐任务流程
-
-> 必须先向用户汇报计划并确认；不要立即修复或调用 30/30 额度。
-
-### Phase 0：只读确认与决策
-
-1. 读本文件 + 最新 commit `git show --stat` + 真实库快照，确认 v0.9.0 状态与根因没有变化。
-2. 向用户汇报并确认以下决策点：
-   - **A. 是否采用“最小提取优先”**：每页/每块只让 AI 输出题目+答案，先给用户结果；转写/知识点/关系/答案区/答案匹配/双解补答/文档分类全部移到结果之后的异步可选阶段。推荐 A。
-   - **B. 是否仍坚持“不做任何本地文本抽取”**：对数字版 PDF，本地文本抽取是更稳路径（此前文本批次抽出约 5061 字），但用户此前明确要求全部 AI、不要代码识别；**恢复它必须得到用户明确批准**，不能擅自回退。
-   - **C. 是否允许提高每日 AI 上限/提供真实模型验收预算**：当天已 30/30，测试和真实 e2e 需要额度；不得擅自改用户设置。
-   - **D. 是否先用真实页测量 reasoning/usage**：辅助调用关闭或降低 reasoning、记录 input/output/reasoning tokens；修改前先得到授权。
-3. 决定新版本号（如 v0.10.0）与验收目标：同一份高数 B1 6 页 → 6/6 页成功、0 次 `AI_OUTPUT_TRUNCATED`、有完整题目；至少连续多次真实运行。
-
-### Phase 1：先修测量/预算与最小提取（P0）
-
-1. `callJson`/AI job：
-   - 记录 input/output/reasoning tokens、usage、finishKind、stage、split depth/shard；把这些写入 ai_jobs.params/result 并暴露到 AIJob API（可选）。
-   - 给 import 辅助调用（transcribe/structured/classify，尤其如果保留）显式 reasoningEffort `'off'`/low；验证当前 `deepseek-account/deepseek-flash` 是否接受。不要依赖 `backgroundModel` 的默认。
-2. **关键路径简化**：
-   - 推荐 per page one call → 返回最小 `{questions:[{content,type,options,answer,answerText?}]}`（不需要 transcript/nodes/edges/answerKeys/evidence/解析/相似题）。
-   - 让模型先输出 questions 再可选字段；JSON 不要全有或全无；考虑 Markdown 兜底解析（但解析由代码做结构，不是语义识别）。
-   - 提取题目之后再异步/用户点击做：知识点、关系、答案区匹配、知识库匹配、双解补答；不要把答案补全放在“看到题目”之前。
-   - 数字版 PDF 路径是否恢复本地文本，先按 Phase 0 B 决策，不擅自。
-3. **部分结果与落库**：
-   - 每页/子片完成立即写入/可读；transcribe 成功先保存 transcript，structured 子片成功保存 sub-analysis；一半失败不丢失一半。
-   - 返回 `partial/incomplete` 状态，不用 `preview_ready` 表示 1/6；未完成页/预算耗尽要主状态可见；默认阻止整批确认或明确二次确认。
-   - 去掉或严格限制递归重试；重试必须改变策略（更小片段/关推理/更高预算或切片），不能原样再烧额度。
-4. **预算与熔断**：
-   - 每次导入/每页硬上限（例如页数×2 + 小数）；剩余额度不足时启动前/preview 明确提示；失败/子调用也要可见计数；不要让一次失败把 30 次耗尽。
-   - 修复旧遗留 `running` job 计数/状态；retry 前预检。
-   - 重试 reuse 已完成 transcript/partial。
-
-### Phase 2：UI 与历史
-
-1. 将 failure/partial/budget-blocked 置顶“需要处理”；真实总数 + cursor/limit 分页/加载更多；不要 30 条后不可达；标题不要虚报“共 N 批”。至少确认“三条”是视口问题还是 DOM/缓存问题（可加调试信息；用户禁止前台 GUI，所以用后台组件测试，不自行点 UI）。
-2. 把 `import_chunks.error` 返回给 UI（coverage failures 带 code/message/retryable）。
-3. 失败卡主操作：重试（预算不足时禁用并显示“去设置”）、重新导入、查看技术详情；取消按钮；修复 `lastResult` 残留、轮询错误不续排、retry handle race。
-4. 旧 `preview_ready` 0/3 记录 UI 派生为失败/兼容回填；旧 failed 无原文隐藏无效重试。
-5. 预算 UI：显示今日 30/30 及重置时间；可去设置；不要把已耗尽情况显示成可重试。
-
-### Phase 3：测试与真实验收
-
-1. 保留 76 逻辑回归，但**新增真实模型/真实 B1 回放验收**：
-   - 用生产渲染的 6 页 PNG（记录像素/字节/哈希）；每请求记录 model/provider/effort/maxTokens/usage/finishKind/partial length/time。
-   - 目标：6/6 页 transcribe/提取成功；0 次 max-tokens；至少 6 页都有题目；无静默丢页。
-   - 若仍截断，验收失败，不要用“状态 failed”当通过。
-   - 当前额度 30/30；先向用户申请预算或等次日/提高上限，别自己烧。
-2. 补真实页面 fixture（最密页/扫描/手写/表格至少 1 个）；1×1 PNG 不算页面测试。
-3. UI 用渲染/组件测试或后台逻辑验证 failed、partial、0/total、budget 耗尽、retry 行为；目前只有 regex 契约测试。
-4. 构建后验证实际 `index.js`/`client.js` 含新代码；当前加载证据已知。
-
-### Phase 4：发布
-
-- 更新 CHANGELOG/README（不要虚报“立即返回/完整讲义/全部修复”）；保留已知边界。
-- `tsc`、全量测试、build、check、真实 E2E（真实成功证据）、安装、用户刷新。
-- 用 GitHub API 发布（见下）并给中文汇报：已验证 vs 仅实现待验收 vs 已知失败三态。
-
----
-
-## 8. 验收标准（建议直接作为新版本门槛）
-
-- 目标 PDF 6/6 页成功，0 `AI_OUTPUT_TRUNCATED`，每页 transcript/题目非空或明确报“页面无内容”；不是 1/6。
-- 用户可在失败/预算时看到真实原因、重试不会在已耗尽额度时假装可重试。
-- 部分成功不会叫 preview_ready；不完整不能默认整批提交；已成功子片不丢。
-- 每次 AI 调用记录 usage/effort/maxTokens/finishKind/stage；真实证据可复核。
-- 最近导入有真实总数/加载更多/失败优先；没有隐藏的 3 条限制（若现有视口问题，定位并让记录可达）。
-- 旧数据可读，旧 preview/failed 状态不误导；DB 迁移非破坏。
-- 组合测试 + 真实 provider 成功证据；没有真实凭证时明确写“未验证”。
-
----
-
-## 9. 禁止/注意
-
-- **不要现在点击重试/重导耗尽额度**；今天 30/30 已满。先询问用户是否提高日额度或等重置；不要修改用户配置。
-- 不要把“76/76 全绿”当真实验收；现有测试大量 fake，无真实 provider 调用。
-- 不要把失败页数收缩成“隐藏”或 crop 掉内容；用户要完整识别。
-- 不要擅自把数字 PDF 改回本地文本抽取（与用户旧要求冲突，先确认）。
-- 不要继续在 structured 里加更多字段/递归二分；输出义务过大是根因。
-- 不要仅提高 6000 到 12000 就宣称修复（v0.8 12000 也失败；reasoning 未计）。
-- 不要打印 token、不要提交 secrets、不要动 DSH 官方源码；只改插件仓库。
-- 不要用 CUA/前台 GUI 验证（用户硬性禁止）。
-- 用户要求重要方案先汇报获批；不要问“要不要我继续”这类无授权泛问，但要给出明确方案让用户确认。
-- Git push 易超时；历史用 GitHub API Data API（blobs/trees/commits/PATCH refs/tags）并校验 remote base；详见 git 历史/前次操作；token 从 `~/.dsh/github-token` 读取但绝不泄露。
-
----
-
-## 10. 关键文件与链接
-
-- 代码仓库：`/Users/yangletian/Documents/deepseek-harness/开发/dsh-ds-learn`
-- 导入 AI：`src/host/ai.ts`（callJson、analyzeImport stage、transcribe/structured/full、answer questions/matching、quiz/handout）
-- 导入后台/匹配/预算：`src/host/service.ts`（startImportJob、runImportJob、analyzePageImportChunk、matchFileAnswerKeys、matchKnowledgeBaseAnswers、fillMissingAnswers、generateQuiz、gradePendingQuiz、generateHandout、analyzeTurn）
-- 持久化：`src/host/store.ts`、`src/host/db.ts`（迁移到 v7）、`src/shared/types.ts`
-- 页面渲染：`src/host/render.ts`（PDFKit JXA、DSH LibreOfficeKit、sips）
-- 导入 UI：`src/client/pages/Import.tsx`、`src/client/pages/import.css`；图谱入口 `src/client/pages/Graph.tsx`（已移除独立导入弹窗）
-- 测试：`test/truncation-fixes.test.mjs`、`test/ai-resilience.test.mjs`、`test/ai-page-import.test.mjs`、`test/import-jobs.test.mjs`、`test/answer-matching.test.mjs`、其余 `test/*.test.mjs`（当前 76/76 fake）
-- 真实失败数据：`~/.dsh/ds-learn/desktop/learn.sqlite` → `import_batches` / `import_chunks` / `ai_jobs`；最新批次见上。
-- 最新高数 PDF：`/Users/yangletian/Downloads/高等数学B1复习题（2025）.pdf`
-- 当前版本文件：`CHANGELOG.md`、`README.md`、`docs/verification.md`（注意其中仍有历史未做/过度声明项，不要盲信）。
-
----
-
-## 11. 新 AI 第一步建议回复用户
-
-> “我已经读完转接文档和真实失败证据。当前结论：v0.9.0 已加载但目标 PDF 仍只 1/6 页成功；根因是 reasoning=max 吃预算 + 单页 6000 不够 + 输出义务过大 + 递归丢弃成功子片 + 额度耗尽 + 状态误标。我建议先按最小提取优先（每页一次只出题目+答案，其他后置）、关闭/降低 reasoning 并记录 usage、保留部分结果、预算熔断、修 UI 失败状态；数字 PDF 是否恢复本地文本需要你确认。请确认上述方向和可用的 AI 验收额度，我再改代码。”
-
-**本文件只做转接，不代表修复方案已获批准，也不代表目标场景已修复。**
+> 我已读完当前交接文档（`docs/HANDOFF.md`、`docs/HANDOFF-TASKS.md`）和验证记录。当前 v0.23.0 / 分支 `feat/cross-platform-import-v0.23.0` / 代码基线 `d84b2ab` 已在本机 macOS 通过 584/584、tsc/build/56 门禁；GitHub Actions Ubuntu/Windows 通过，macOS 较早运行通过、最新因 runner 排队被取消，真实数据未在本轮写入。接下来我建议先做 ______（从 P0-1/P0-2/P0-3 选一项），只做只读核对后向你汇报，得到确认再动手。

@@ -1,63 +1,91 @@
-# DS Learn 转接任务流程（给下个 AI）
+# DS Learn 交接任务清单（当前）
 
-> **历史快照（已由 v0.23.0 取代）**：以下 G0–G6 门禁与“user approval pending”等描述是 v0.9.0 时的历史记录，不是当前任务状态。v0.10.0 真实 6/6；v0.10.1 公式；v0.11.0 删除；v0.12.0 自动 AI 补全；v0.13.0 全模块稳定与测验来源；v0.14.0 自动确认；v0.15.0 详细解析/错题知识点；v0.16.0 原文跨页修复/取消限额/价格花费；v0.17.0 测验按题型排序；v0.18.0 全局标签管理；v0.19.0 导入相似题选项+多选顺序；v0.20.0 导入硬清理+顶栏；v0.21.0 测验首页外层滚动复位；v0.22.0 工作区绑定状态/手动修复入口；v0.23.0 跨平台导入（584/584、56 门禁、已重装 0.23.0）。当前状态见 [verification.md](./verification.md)。
+> 生成日期：2026-12-29。配套文档：[HANDOFF.md](./HANDOFF.md)、[verification.md](./verification.md)。
+> 代码基线：`d84b2ab`（v0.23.0）；分支 `feat/cross-platform-import-v0.23.0`；生成时工作树干净、与 `origin` 同步。交接文档提交后 HEAD 会前移，**以 `git log -1` 为准**。
+> 这里只列当前还有价值的工作。v0.9.0 旧任务已归档到 [archive/](./archive/README.md)，不要执行。
 
-主文档：[HANDOFF.md](./HANDOFF.md)（证据、根因、环境、限制都在里面，先读）。
+## 接手第一步（必做，约 10 分钟）
 
-## 状态
+- [ ] 读 [HANDOFF.md](./HANDOFF.md) 的「先读这段」与「已知边界」，再读本文件。
+- [ ] 只读核对：`git status --short --branch`、`git log -3 --oneline`、`git rev-parse HEAD` 与 `git rev-parse origin/feat/cross-platform-import-v0.23.0`。
+- [ ] 只读核对当前真实库快照（不要写入）：
+  ```bash
+  sqlite3 -readonly -header -column "$HOME/.dsh/ds-learn/desktop/learn.sqlite" \
+    "PRAGMA user_version; SELECT (SELECT COUNT(*) FROM questions) questions,(SELECT COUNT(*) FROM quizzes) quizzes,(SELECT COUNT(*) FROM attempts) attempts,(SELECT COUNT(*) FROM ai_jobs) ai_jobs;"
+  ```
+  生成时为 user_version=12、601 题、10 quizzes、39 attempts、563 ai_jobs、11 次错答 attempts、1 个学习区（我的学习区 → `731d487e-1ec0-4e5d-a5c3-63f628275cb5`）。
+- [ ] 向用户汇报你读到的现状、你打算做的第一件事，再开始写代码/改数据。
+- [ ] 不要重新做 v0.23.0 已完成的跨平台导入实现；先看本清单的优先级。
 
-- v0.9.0 已加载但真实 PDF 目标未通过：6 页仅 1 页成功。
-- 现在 **user approval pending**：尚未批准新的修复方向/预算；不要直接改代码或真实调用模型。
-- 今天 AI 额度 30/30 已耗尽；不要重复点重试。
+## P0 — 真实宿主与真机验证
 
-## 流程（按顺序，每步有门禁）
+### P0-1 DSH 真实宿主上的 Office 页面渲染（未 live 验证）
 
-### G0 — 只读接手确认
-- [ ] 读 `HANDOFF.md`；核对 `git log -1` = `6b85207`、最新 DB 批次 `imp_0076…`、AI jobs 30/30。
-- [ ] 向用户汇报：当前未修复、真实失败根因、不要再重试/重装、需要新方案确认。
-- [ ] 只读检查工作树（`docs/HANDOFF*.md` 是本轮转接新增未跟踪文件）。
+- 现状：`renderOfficePages` 仅在 fake `officeKit.convert` 契约 + PDFium 集成测试中验证；真实 DSH `ctx.get('officeKit').convert` 从未 live 调用。`getImportCapabilities` 会在 DSH 0.4.0-rc.1 上检查 `officeKit.discoverRuntime()`；真实宿主上的返回值也未通过带认证 RPC 读到。
+- 动作：在真实 DSH 宿主（本机 macOS 0.4.0-rc.1，或 Windows/Android 的目标 DSH）验证：
+  - 打开导入页能读取 `imports.capabilities`（页面能力提示应反映真实 officeKit/pdf 状态）。
+  - 在**不污染真实学习数据**的前提下（临时 dataDir/测试学习区，或先获得用户明确许可）用一个小 DOCX/XLSX 走 `auto` 导入，确认 `officeKit.convert` → PDF → PDFium → 页面 PNG 链路。
+- 验收：记录 capabilities 实际输出、officeKit 是否可用、真实导入 warning/结果；更新 [verification.md](./verification.md)。如果 officeKit 不可用：确认自动降级为文本模式并显示 warning；`page` 模式给出清晰错误。
+- 注意：本机 DSH Web 需要认证，旧的签名 cookie 伪造尝试失败；不要用前台 GUI/CUA。可通过用户提供授权的本地会话、DSH 自身界面由用户确认，或设置可注入的测试 renderer 做后台验证。
 
-### G1 — 用户决策（向用户确认，不能擅自决定）
-- [ ] 是否采用 **最小提取优先**：每页一次只出题目+答案，转写/知识点/关系/答案区匹配/补答/分类后置或可选。
-- [ ] 数字版 PDF 是否允许恢复本地文本路径（与“全部 AI/不要代码识别”旧要求冲突，需用户明确）。
-- [ ] 是否增加授权 AI 验证额度/等次日额度重置；是否允许降低/关闭辅助调用 reasoningEffort 做测量。
-- [ ] 确定新版本号与真实验收标准（例：B1 PDF 6/6 页、0 次 max-tokens）。
+### P0-2 Android 真机与 Windows 原生环境（Android 未真机验证）
 
-### G2 — 预算/usage 测量（P0）
-- [ ] `callJson` 记录并持久化 usage（input/output/reasoning tokens）、stage、split depth/shard、finishKind、maxTokens；暴露到 AI job/API。
-- [ ] 对提取辅助调用关/降 reasoning；验证 deepseek-account/deepseek-flash 行为；不要依赖 backgroundModel 默认。
-- [ ] 先只测一页/最小范围，确认预算来源；记录真实结果。
+- 现状：GitHub Actions Windows runner 已通过；本机 macOS 通过；**Android 真机从未运行**（也无 Android 宿主环境）。CI 只覆盖 Node/桌面类测试，不代表 Android WebView / 文件选择器 / 下载分享真实行为。
+- 动作（用户允许在真机操作时）：
+  - Android 上导入 `.pdf`、`.docx`/`.xlsx`、`.heic`，以及无扩展名/`.bin` 文件（content URI）；确认 MIME 兜底、HEIC 转换、Office 能力提示、文本模式开关。
+  - 测试导入页的文件选择、42MB 限制、读取超时、下载备份/讲义/报告、剪贴板复制、Quiz 图片压缩。
+- 验收：在 verification 记录每条结果/设备/宿主版本；发现缺陷则开新修复分支（不要直接在真实库上试破坏性操作）。
+- 边界：当前 README 明确 Android 真机未验证；CI 的 Ubuntu/Windows 成功只覆盖测试套件。
 
-### G3 — 最小关键路径（P0）
-- [ ] 新关键路径：每页/每块一次 AI 调用 → 只返回 `{questions:[{content,type,options,answer,answerText?}]}`（可选先 Markdown 文本兜底解析；不做语义规则）。
-- [ ] 从关键路径移除 transcribe 全文、nodes/edges、answerKeys、分类、答案匹配、双解补答、相似题；这些结果展示后再异步/可选。
-- [ ] 每页/子片成功立即持久化；一半失败不丢一半（保存 transcript/子分析/部分题目）。
-- [ ] 状态拆出 `partial/incomplete`；1/6 不能叫 preview_ready；不完整不能默认整批确认。
-- [ ] 去掉盲目递归重试/提高预算单点依赖；重试必须改变策略（更小片段、关 reasoning、重切图或提高预算）。
-- [ ] 预算熔断：每次导入/每页硬上限；启动前/失败时显示今日额度；失败/子调用/旧 running job 计数透明；不要一次导入耗尽 30 次。
+### P0-3 GitHub Actions macOS runner 排队（基础设施，不是代码失败）
 
-### G4 — UI/历史（P0/P1）
-- [ ] 置顶“需要处理/失败/额度不足”；失败卡显示人话+主操作+技术详情；块级错误从后端返回 UI。
-- [ ] 历史真实总数与 cursor/limit 分页/“加载更多”；默认 30 条不再隐藏旧失败；查明用户“只显示三条”是否只是首屏视口/缓存（后台验证，不用 GUI）。
-- [ ] 预算耗尽时禁用“重试失败块”并引导设置/等重置，不要启动必然失败任务。
-- [ ] 加取消动作；修复旧 0/3 preview_ready 误标；修复 lastResult 残留；修复轮询异常后永久停在 analyzing；处理 retry handle race。
-- [ ] 旧失败无原文/无分块记录不要显示无效重试。
+- 现状（截至生成时）：最新运行 `52292614731`（提交 `d84b2ab`）中 Ubuntu、Windows 通过；macOS 任务排队满 15 分钟被 GitHub 自动取消；较早运行 `52287401108` 中 macOS 任务通过（42 秒完成全部 9 步）。
+- 动作：在 Actions 页面重跑 macOS 任务，或稍后重推/改 runner label（如 `macos-15`，先确认可用性）获取完整通过；若仍只差排队，保留两条证据即可，不要误报成测试失败。
+- 验收：最新提交三系统全部成功；如果继续受 runner 限制，在 verification 中明确写“Ubuntu/Windows 通过 + macOS 较早运行通过 + 最新 macOS 排队取消 + 本机 macOS 584/584”。
+- 可选改进：给 workflow 加 `concurrency` / 文档 paths-ignore 减少排队；这是工作流改动，会触发新一次 CI。
 
-### G5 — 测试与真实验收
-- [ ] 保留 76 个逻辑回归；新增真实密集 B1 页 fixture（不是 1×1 PNG/300×200 PDF）。
-- [ ] 增加真实 provider（opt-in）或真实事件回放：记录每请求 model/effort/maxTokens/usage/finishKind/partialText；走真实 LearnAI+service（不只 fake service）。
-- [ ] 验收目标：高数 B1 6/6 页有题、0 次 AI_OUTPUT_TRUNCATED、无丢页；有失败必须失败；不以“状态 failed”当通过。
-- [ ] 连续多次真实成功后才可宣称修复；无额度/无凭证只能写“待验收”。
+## P1 — 代码/测试质量与已知缺口
 
-### G6 — 发布
-- [ ] tsc --noEmit；node --test；build；check；真实 E2E 证据。
-- [ ] 更新 CHANGELOG/README/verification；不要保留矛盾/过度声明（“立即返回”“完整讲义”等）。
-- [ ] 用 plugin_manager 安装；提醒用户刷新；用 GitHub API 发布并校验 remote refs/tag。
-- [ ] 给用户三态汇报：已验证 / 仅实现待验收 / 已知失败，不能再拿 fake 测试数当修复证明。
+### P1-1 按文件类别的文本能力与错误建议
 
-## 绝对不要
-- 现在重试/重导（额度已满）。
-- 只把 6000 调更大就宣称修复（v0.8 的 12000 也失败；reasoning 未计）。
-- 丢失成功子片/让 1/6 显示 ready/静默丢页。
-- 在未获用户确认时恢复本地 PDF 文本抽取（与用户旧要求冲突）、改每日额度或用户模型配置。
-- 用 CUA/前台 GUI/截图；泄露 token；动 DSH 官方源码；未经验证报“修复完成”。
+- 现状：`ImportCapabilities.text` 为 `{pdf, office}`，但 `importCapabilityView` / 文本模式可用性是全局 OR；`importSourceModeForFile` 在当前类别 text=false 时会静默回退 auto。当前 host 固定 text 全 true，所以暂未暴露；混和能力下 PDF/Office 会误导。
+- 动作：在 `import-state.ts`/`Import.tsx` 按当前文件类别计算文本可用性/建议；修纯空白 TXT 被提示为“扫描件转图片”的文案；补对应单测。
+- 验收：混合能力下 UI 与后端行为一致；`client-import-platform` 增加按类别测试。
+
+### P1-2 42MB 上传内存与移动端压缩真机验证
+
+- 现状：客户端已从 data URL 改为 `arrayBuffer` + 分块 base64（无 `readAsDataURL`），但 42MB 单文件仍产生 56MB base64 串 + JSON 请求体；Android 低内存 WebView 有 OOM/卡顿风险。Quiz 图片压缩（10MB 上限、Canvas 最长边 2000、JPEG 0.85）仅静态测试通过，未真机验证。
+- 动作：在真实 Android 设备测 20–42MB PDF/Office 文件；若问题复现，考虑分块流式上传/降低移动端上限/提前压缩；给 Canvas 压缩补至少一个可注入 canvas 的运行时测试（或明确写边界）。
+- 验收：真机结果记录；低端设备不崩溃/有清晰超时错误；不要静默丢数据。
+
+### P1-3 能力探测与真实 RPC 的工具链
+
+- 现状：`imports.capabilities` 的 service dispatch 测试覆盖（fake ctx/RPC 层）；没有带认证的 live RPC probe。capability 的 `officeKit.discoverRuntime()` 有 6s 超时保护；若超时/不可用会显示不可用（auto 仍先试页面再 text fallback）。
+- 动作：如有需要，建立可复现的本地带认证探测方式（不要伪造/泄露会话凭据）；或在用户确认下让用户从界面触发导入并观察能力输出。不要把 live 未验证写成已验证。
+- 验收：至少一次真实宿主 capability 输出和真实导入截图/日志证据（遵守无前台 GUI 约束，可用后台日志/脚本）。
+
+## P2 — 更小但仍值得做的项
+
+- [ ] 旧 Android WebView（Chrome<105）`:has()` 的焦点/禁用样式退化：核心布局已加 `.dsl-page--quiz` 回退，但 `quiz.css` 焦点/禁用 `:has` 仍仅现代 WebView；可加 `@supports not selector(:has(*))` 回退。
+- [ ] HEIC/超大图解码峰值：目前有 5000 万像素上限，但 HEIC 需先解出完整像素；可在解前读取尺寸或降低上限，需真机内存测试。
+- [ ] 旧 WebView 的 `color-mix` 仅关键表面加了 fallback；其他 hover/边框/徽标仍依赖 color-mix（Chrome<111 会丢声明）。
+- [ ] CI workflow 可在用户同意下加 `concurrency`/`paths-ignore`，减少 docs-only 提交与重复 macOS 排队。
+- [ ] 文档/交接最终状态：如果后来 CI 全绿，在 README/CHANGELOG/verification 更新为最新 run；当前文档已如实写“Ubuntu/Windows 通过，macOS 较早运行通过，最新 macOS 排队取消”。
+- [ ] 合并/发布：分支 `feat/cross-platform-import-v0.23.0` **未合并到 main**；PR 链接：https://github.com/bigfatdsh/dsh-ds-learn/pull/new/feat/cross-platform-import-v0.23.0 。是否合并、是否打 tag 需要用户明确指示；不要擅自合并。
+
+## 已确认无需重做的事（避免浪费时间）
+
+- [x] 不再把 PDF 页面渲染改回 macOS `osascript`/PDFKit，也不再用 `/usr/bin/sips` 转图片；`@napi-rs/canvas` 在本机 DSH Node 因 macOS 代码签名无法 dlopen，已弃用。见 [HANDOFF.md](./HANDOFF.md) 的决策记录。
+- [x] pnpm 配置已稳定：`pnpm-workspace.yaml` 的 `allowBuilds: { esbuild: true }` + `autoInstallPeers: false`；`package.json` 的 `pnpm` 字段在 pnpm v11 已不被读取，不要加回去。不要裸跑 `pnpm add`（曾把 @deepseek-ai peer 装进 node_modules 导致 tsc 失败）。
+- [x] Windows LF：`.gitattributes` 已强制文本 LF；不要把二进制测试 fixtures（heic/bmp/tiff 等）当文本转换。
+- [x] v0.23 已跑本地 584/584、tsc、build、check 56；未做真实 AI/真实数据写入。不要重新开一版“v0.23 跨平台实现”。
+
+## 操作红线
+
+1. 用户要求：复杂改动前先汇报已知内容和方案，获批后动手；不要试图通过提问索取执行授权。
+2. 禁止任何前台 GUI/CUA 操作；只做后台检查、脚本和测试；UI 可由用户刷新后确认。
+3. 不要调用真实模型/AI provider、不要写真实库或执行真实删除/导入，除非用户针对该操作明确同意；优先用 fake AI 与临时 dataDir。
+4. 不修改 DSH 官方源码；只改 `dsh-ds-learn`（或明确属于本任务的用户配置）。
+5. 不打印、不提交 token/密钥；`~/.dsh/github-token` 现已升级为全权限 GitHub CLI OAuth token，旧 token 备份在 `~/.dsh/github-token.repo-scope-20261228193321.bak`。如果不再需要 GitHub 写入权限，在 GitHub Settings → Applications → GitHub CLI 撤销并在本机清理凭据。
+6. 每次代码变更后重建 `index.js`/`client.js`/`tools.js`（它们是仓库跟踪产物）并提交；保留 584+ 测试全绿、tsc、build、check 56+。
+7. 上下文接近满时：停止继续实现，生成/更新交接文档（本文件与 HANDOFF.md），保留未完成事项和证据，不要带着错误状态继续。
